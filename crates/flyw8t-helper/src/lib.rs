@@ -16,6 +16,11 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(feature = "native-media-test")]
+mod media;
+#[cfg(feature = "native-media-test")]
+pub use media::SyntheticVideo;
+
 /// What the helper's own file name says: `flyw8t-helper-<token>.<base64url(server URL)>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -272,10 +277,13 @@ pub enum Outcome {
     ControlContextEnded,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerMsg {
     Hello {
+        #[cfg(feature = "native-media-test")]
+        #[serde(default)]
+        session_id: Option<uuid::Uuid>,
         technician_name: String,
         technician_email: String,
         organization: String,
@@ -286,6 +294,10 @@ enum ServerMsg {
     Ended {
         state: String,
         label: String,
+    },
+    #[cfg(feature = "native-media-test")]
+    Signal {
+        data: media::Signal,
     },
     #[serde(other)]
     Other,
@@ -306,6 +318,34 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
 
 /// Pair with the server, ask the person, and follow the session until it ends.
 pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> {
+    pair(
+        launch,
+        consent,
+        #[cfg(feature = "native-media-test")]
+        None,
+    )
+    .await
+}
+
+/// Exercise native, read-only WebRTC with synthetic pixels against a loopback test server.
+#[cfg(feature = "native-media-test")]
+pub async fn run_synthetic_video(
+    launch: &Launch,
+    consent: Arc<dyn Consent>,
+    video: SyntheticVideo,
+) -> Result<Outcome> {
+    launch.check()?;
+    if !launch.server_url.starts_with("http://") {
+        bail!("synthetic native media requires a plaintext loopback fixture");
+    }
+    pair(launch, consent, Some(video)).await
+}
+
+async fn pair(
+    launch: &Launch,
+    consent: Arc<dyn Consent>,
+    #[cfg(feature = "native-media-test")] video: Option<SyntheticVideo>,
+) -> Result<Outcome> {
     launch.check()?;
     let mut request = launch
         .socket_url()
@@ -331,22 +371,30 @@ pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> 
     let mut incoming = messages(rx);
 
     // The server introduces the session first.
+    #[cfg(feature = "native-media-test")]
+    let media_session;
     let hello = loop {
         match incoming.next().await {
             Some(ServerMsg::Hello {
+                #[cfg(feature = "native-media-test")]
+                session_id,
                 technician_name,
                 technician_email,
                 organization,
                 capabilities,
                 ..
             }) => {
+                #[cfg(feature = "native-media-test")]
+                {
+                    media_session = session_id;
+                }
                 break ConsentRequest {
                     technician_name: shown(&technician_name, 80),
                     technician_email: shown(&technician_email, 120),
                     organization: shown(&organization, 80),
                     server_host: launch.server_host().to_string(),
                     control: capabilities.iter().any(|c| c == "control_input"),
-                }
+                };
             }
             Some(ServerMsg::Ended { state, label }) => return Ok(Outcome::Ended { state, label }),
             Some(_) => continue,
@@ -384,6 +432,16 @@ pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> 
         } else {
             Outcome::Declined
         });
+    }
+
+    #[cfg(feature = "native-media-test")]
+    if let Some(video) = video {
+        anyhow::ensure!(
+            hello.control,
+            "native media requires attended helper consent"
+        );
+        let session = media_session.context("the server did not identify the media session")?;
+        return media::follow(&mut incoming, &mut tx, consent.as_ref(), session, video).await;
     }
 
     let outcome = follow_session(&mut incoming, hello.control, consent.as_ref()).await;

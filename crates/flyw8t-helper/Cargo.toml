@@ -12,6 +12,9 @@ rust-version.workspace = true
 name = "flyw8t-helper"
 path = "src/main.rs"
 
+[features]
+native-media-test = ["dep:hex", "dep:rcgen", "dep:ring", "dep:uuid", "dep:webrtc"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -24,6 +27,11 @@ base64.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 tokio-tungstenite.workspace = true
+hex = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+webrtc = { version = "=0.17.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

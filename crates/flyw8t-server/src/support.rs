@@ -155,6 +155,7 @@ enum Out {
     },
     /// To a helper that has just attached: everything its consent window must show.
     Hello {
+        session_id: Uuid,
         technician_name: String,
         technician_email: String,
         organization: String,
@@ -1955,6 +1956,7 @@ async fn helper_hello(state: &Shared, id: Uuid) -> anyhow::Result<Out> {
         .map_or(state.config.public_url.as_str(), |(_, h)| h)
         .to_string();
     Ok(Out::Hello {
+        session_id: id,
         technician_name,
         technician_email,
         organization: organization.unwrap_or_default(),

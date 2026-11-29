@@ -10,6 +10,9 @@
 //! the participant's Allow click is a trusted input event, as browsers require.
 
 mod common;
+#[cfg(feature = "native-media-test")]
+#[path = "support_browser/native_media.rs"]
+mod native_media;
 #[path = "support_browser/screenshot.rs"]
 mod screenshot;
 

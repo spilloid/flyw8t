@@ -12,6 +12,9 @@ rust-version.workspace = true
 name = "flyw8t-server"
 path = "src/main.rs"
 
+[features]
+native-media-test = ["flyw8t-helper/native-media-test"]
+
 [dependencies]
 flyw8t-protocol.workspace = true
 flyw8t-domain.workspace = true
