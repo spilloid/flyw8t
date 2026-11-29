@@ -61,7 +61,15 @@ impl CaptureConsent {
             selected,
             active: Cell::new(true),
         };
-        grant.current_window()?;
+        // Wait only for the original pinned window to regain focus after the local dialog closes.
+        // Acquisition starts after the full context check passes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1250);
+        let mut context = grant.current_window();
+        while context.is_err() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            context = grant.current_window();
+        }
+        context.context("the selected window did not regain focus after consent")?;
         Ok(grant)
     }
 
@@ -373,8 +381,11 @@ fn captures_one_consented_window_and_stops_on_local_revocation() -> Result<()> {
     assert!(capture.next().is_err());
     assert!(capture.pipeline.is_none());
     eprintln!(
-        "{}x{}: {frames} frames, {exact} marker pixels, {near} near-marker pixels, +         {nonzero} nonzero-color pixels in frames without the marker. Revocation released capture.",
+        "{}x{}: {frames} frames, {exact} marker pixels, {near} near-marker pixels.",
         expected.width, expected.height
+    );
+    eprintln!(
+        "{nonzero} nonzero-color pixels in frames without the marker. Revocation released capture."
     );
     ensure!(
         exact >= 1024,
