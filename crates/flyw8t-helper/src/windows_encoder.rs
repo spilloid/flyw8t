@@ -363,11 +363,25 @@ fn encodes_synthetic_bgra_and_nv12_as_chrome_compatible_annex_b() -> Result<()> 
         .all(|frame| !frame.bytes.is_empty() && frame.bytes.len() <= MAX_ACCESS_UNIT_BYTES));
     // Re-check the exact emitted frame boundaries, with no out-of-band parameter state.
     let mut receiver = AnnexBOutput::default();
-    for frame in frames {
+    for frame in &frames {
         let verified = receiver
             .access_unit(&frame.bytes)?
             .context("encoded frame contains no picture")?;
         assert_eq!(verified.keyframe, frame.keyframe);
+    }
+    if std::env::var("FLYW8T_EXPORT_SYNTHETIC_H264").as_deref() == Ok("1") {
+        // Export a single verified keyframe from the generated colors above. There is
+        // no input file or window-capture path in this test.
+        let keyframe = &frames[0].bytes;
+        ensure!(
+            keyframe.len() <= 16 * 1024,
+            "synthetic fixture keyframe exceeds the export limit"
+        );
+        println!(
+            "FLYW8T_SYNTHETIC_H264_V1 {} {}",
+            keyframe.len(),
+            hex::encode(keyframe)
+        );
     }
     Ok(())
 }

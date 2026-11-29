@@ -22,6 +22,24 @@ impl Consent for FixtureWindow {
 // baseline at level 3.1 and filter_units=remove_types=6. Contains no captured screen data.
 const BLUE_FRAME: &str = "000000016742c01fda11ec0440000003004000000423c60ca80000000168ce0fc80000016588843a118a00023171c00043ca38000805c9c9c9d75d75d75d75e0";
 
+fn synthetic_keyframe() -> (&'static str, Vec<u8>) {
+    use std::env::{var, VarError};
+    match var("FLYW8T_TEST_SYNTHETIC_H264_HEX") {
+        Ok(value) => {
+            assert!(
+                (2..=32 * 1024).contains(&value.len()),
+                "invalid synthetic H.264 fixture size"
+            );
+            (
+                "supplied",
+                hex::decode(value).expect("invalid synthetic H.264 fixture hex"),
+            )
+        }
+        Err(VarError::NotPresent) => ("reference", hex::decode(BLUE_FRAME).unwrap()),
+        Err(VarError::NotUnicode(_)) => panic!("invalid synthetic H.264 fixture encoding"),
+    }
+}
+
 async fn observe_support_socket(cdp: &mut Cdp, tab: &str) {
     cdp.call(
         Some(tab),
@@ -43,6 +61,9 @@ async fn observe_support_socket(cdp: &mut Cdp, tab: &str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "launches Google Chrome and needs an isolated PostgreSQL database"]
 async fn consented_native_peer_reaches_the_real_technician_viewer() {
+    let (keyframe_source, keyframe) = synthetic_keyframe();
+    let keyframe_size = keyframe.len();
+    let keyframe_sha256 = hex::encode(ring::digest::digest(&ring::digest::SHA256, &keyframe));
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), b"MZ").unwrap();
     let mut config = test_config(&fresh_database().await);
@@ -163,7 +184,7 @@ async fn consented_native_peer_reaches_the_real_technician_viewer() {
             &launch,
             participant,
             SyntheticVideo {
-                keyframe: hex::decode(BLUE_FRAME).unwrap(),
+                keyframe,
                 shown_code,
                 confirmed,
             },
@@ -218,4 +239,5 @@ async fn consented_native_peer_reaches_the_real_technician_viewer() {
         Outcome::ControlContextEnded
     );
     cdp.wait_for(&tech, "cleared video after window revocation", "document.querySelector('#remote')?.srcObject === null && document.querySelector('#support')?.dataset.state === 'ended'", Duration::from_secs(15)).await;
+    println!("Decoded synthetic H.264 source={keyframe_source} bytes={keyframe_size} sha256={keyframe_sha256}");
 }
