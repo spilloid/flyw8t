@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [features]
 native-capture-test = ["dep:windows"]
+native-encoder-test = ["dep:windows", "windows/Win32_Media_MediaFoundation", "windows/Win32_System_Com"]
 native-media-test = ["dep:hex", "dep:rcgen", "dep:ring", "dep:uuid", "dep:webrtc"]
 
 [dependencies]

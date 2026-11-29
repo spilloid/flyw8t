@@ -8,8 +8,12 @@ use std::sync::Arc;
 
 #[cfg(all(test, feature = "native-capture-test"))]
 mod capture_layout;
+#[cfg(all(test, feature = "native-encoder-test"))]
+mod encoder_formats;
 #[cfg(all(test, windows, feature = "native-capture-test"))]
 mod windows_capture;
+#[cfg(all(test, windows, feature = "native-encoder-test"))]
+mod windows_encoder;
 #[cfg(windows)]
 mod windows_surface;
 
