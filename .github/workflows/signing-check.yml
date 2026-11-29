@@ -6,6 +6,11 @@ name: Signing check
 # are kept as a private artifact for one day.
 on:
   workflow_dispatch:
+    inputs:
+      upgrade_rehearsal:
+        description: Sign a private next-patch Windows agent for an upgrade and rollback rehearsal
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,6 +51,45 @@ jobs:
         with:
           name: signed-binaries
           path: dist/*.exe
+          retention-days: 1
+      - name: Build a private next-patch agent from this main commit
+        id: upgrade
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python scripts/prepare-upgrade-rehearsal.py)
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-agent
+          mv dist baseline-signed
+          mkdir dist
+          cp target/x86_64-pc-windows-msvc/release/flyw8t-agent.exe dist/
+      - name: Sign and verify the private upgrade rehearsal agent
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/sign-release
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          account: ${{ vars.SIGNING_ACCOUNT }}
+          profile: ${{ vars.SIGNING_PROFILE }}
+          expected-subject: ${{ vars.SIGNING_EXPECTED_SUBJECT }}
+      - name: Verify signed rehearsal agent version
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          FLYW8T_EXPECTED_REHEARSAL_VERSION: ${{ steps.upgrade.outputs.version }}
+        run: |
+          $version = & ./dist/flyw8t-agent.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne "flyw8t-agent $env:FLYW8T_EXPECTED_REHEARSAL_VERSION") {
+            throw 'Unexpected signed rehearsal agent version.'
+          }
+      - uses: actions/upload-artifact@v5
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        with:
+          name: signed-upgrade-rehearsal-${{ steps.upgrade.outputs.version }}
+          path: dist/flyw8t-agent.exe
           retention-days: 1
 
   intune-install:

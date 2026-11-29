@@ -92,3 +92,9 @@ The executable also accepts `--register-protocol` and `--unregister-protocol` fo
 The signing check downloads the signed agent onto a clean Windows runner and verifies its publisher. A loopback console generates a site-specific Intune bundle using that exact executable. The test runs quiet installation, detection, uninstall, and retries of the spent one-use package as LocalSystem. It checks detector exit and output, installed bytes, site, device ID, key, and token use count.
 
 Complete the Intune pilot in an authorized tenant with the published candidate. Record the app upload, the assignment to a pilot device, and the managed results for installation, detection, and uninstall. Keep enrollment bundles out of the evidence archive because they contain a credential.
+
+## Signed agent replacement rehearsal
+
+Run **Signing check** on reviewed `main` with `upgrade_rehearsal` enabled. The protected workflow signs the baseline at the checked-in version and a second agent built from the same commit with the next patch version embedded. For example, the 0.3.0 baseline produces a 0.3.1 rehearsal image. GitHub stores the images as separate private workflow artifacts for one day.
+
+Use the second artifact only on the isolated Windows acceptance endpoint. Record both artifact digests and versions, and prepare separate update manifests with the offline rehearsal key pinned on that endpoint. Keep `v*` tags for the release workflow.

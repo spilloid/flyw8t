@@ -514,3 +514,9 @@ The local updater verifies the installed image against its signed fallback, prep
 Workspace formatting, Windows GNU x64 Clippy, and the Windows agent cross-build passed on 10t7. The unsigned diagnostic executable SHA-256 was `f8ee1781b8549717340755af89e8d20e48866f7760aa7e0c79fce07b4f15d9e8`. The reconnect receipt regression passed in a Linux scratch crate using the same matcher. Removing the matching device requirement failed the regression. Restoring the check passed again.
 
 Native replacement and rollback with two publisher-signed builds, automatic update delivery, and offline catch-up remain open on AnchorDesk #10212.
+
+## Private signed update rehearsal, 2026-11-29
+
+The protected signing check on reviewed `main` can produce a private next-patch agent alongside the exact release-version baseline. The normal signing artifact stays separate. The added steps use the existing publisher checks and require an explicit workflow input. The tag-triggered publication workflow is unchanged.
+
+The staging helper updated all nine workspace package records and preserved all external lockfile records. An inconsistent agent entry was refused before either input was written. The generated 0.3.1 checkout passed a locked, offline Cargo check on 10t7. A local YAML check verified that all four added steps require `main` and the input defaults to off. The protected run and installed-service rehearsal remain open.
