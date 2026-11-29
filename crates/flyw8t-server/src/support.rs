@@ -757,14 +757,19 @@ pub async fn create(
     if control {
         p.require(Permission::RunControlSessions)?;
     }
+    if !p.can_see_org(organization) {
+        return Err(AppError::NotFound);
+    }
+    if control && !helper_available(state).await {
+        return Err(AppError::Conflict(
+            "This server has no available Windows support helper. You can create a screen-share invitation.".into(),
+        ));
+    }
     let capabilities: Vec<&str> = if control {
         vec!["view_screen", "control_input"]
     } else {
         vec!["view_screen"]
     };
-    if !p.can_see_org(organization) {
-        return Err(AppError::NotFound);
-    }
     let code = nine_digit_code();
     let code_hash = code_digest(code.clone()).await?;
     let invite = auth::random_secret(32);
@@ -1107,12 +1112,14 @@ async fn list(
         minutes: state.config.support_invite_ttl.as_secs() / 60,
     });
     let orgs = crate::queries::org_refs(state, p).await?;
+    let control_available = p.can(Permission::RunControlSessions) && helper_available(state).await;
     let mut resp = Html(flyw8t_web::support_list_page(
         &crate::web::ctx(p, None),
         sessions,
         orgs,
         revealed,
         device,
+        control_available,
     ))
     .into_response();
     resp.headers_mut()
@@ -1831,6 +1838,16 @@ const AWAITING_HELPER_TIMEOUT_SECS: f64 = 5.0 * 60.0;
 /// Where the participant's browser fetches the helper. It carries no secret: the launch token
 /// is minted when the bound browser downloads, and travels only in the file's name.
 const HELPER_DOWNLOAD: &str = "/s/helper/download";
+
+/// A control invitation must have a helper to offer before the person spends it.
+async fn helper_available(state: &Shared) -> bool {
+    let Some(path) = &state.config.helper_path else {
+        return false;
+    };
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|file| file.is_file() && file.len() > 0)
+}
 
 /// Whether a session requests control. Errors are errors: a failed lookup must never be read
 /// as "view only", which would let the browser page signal or skip the helper's consent.

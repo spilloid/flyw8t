@@ -17,6 +17,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Return a device-scoped browser link to the connection options with the `device_terminal_handoff` MCP tool.
 - Clarify device connection actions and distinguish recorded screen-share media connections from Windows desktop launches in Device Activity.
 - Record browser screen-share connections after the transport and security-code checks finish and the technician receives a frame.
+- Check that the Windows support helper is available before creating a control invitation. Keep screen-share invitations available.
 
 - Record the participant's screenshot permission before enabling capture for the named MCP client. Revocation stops capture immediately.
 - Check local PowerShell input, output, interruption, and cleanup on Windows with `flyw8t-agent terminal-check --powershell`, including forced cleanup while PowerShell waits for input.

@@ -1140,6 +1140,8 @@ async fn control_needs_the_helper_and_its_own_consent() {
     let server = start(cfg).await;
     let admin = server.admin_sudo().await;
     let org = admin.create_org(&server, "Org").await;
+    let form = admin.get(&server, "/support").await;
+    assert!(form.body.contains(r#"name="capability" value="control""#));
     let inv = create_invite_with(&server, &admin, org, "control").await;
     let mut tech = ws(
         &server,
@@ -1330,6 +1332,26 @@ async fn view_sessions_never_issue_a_helper_and_control_is_permissioned() {
     let server = start_fresh().await;
     let admin = server.admin_sudo().await;
     let org = admin.create_org(&server, "Org").await;
+    let form = admin.get(&server, "/support").await;
+    assert!(!form.body.contains(r#"name="capability" value="control""#));
+    let organization = org.to_string();
+    let refused = admin
+        .post(
+            &server,
+            "/support",
+            &[("organization", &organization), ("capability", "control")],
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert!(refused.body.contains("no available Windows support helper"));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_sessions")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "an unavailable helper cannot create an invitation"
+    );
     let inv = create_invite_with(&server, &admin, org, "view").await;
     let cookie = spend_code(&server, &inv.code).await.unwrap();
     let mut part = ws(

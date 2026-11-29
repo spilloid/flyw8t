@@ -520,3 +520,11 @@ Native replacement and rollback with two publisher-signed builds, automatic upda
 The protected signing check on reviewed `main` can produce a private next-patch agent alongside the exact release-version baseline. The normal signing artifact stays separate. The added steps use the existing publisher checks and require an explicit workflow input. The tag-triggered publication workflow is unchanged.
 
 The staging helper updated all nine workspace package records and preserved all external lockfile records. An inconsistent agent entry was refused before either input was written. The generated 0.3.1 checkout passed a locked, offline Cargo check on 10t7. A local YAML check verified that all four added steps require `main` and the input defaults to off. The protected run and installed-service rehearsal remain open.
+
+## Control invitation helper availability, 2026-11-29
+
+The Support form offered control invitations when the Windows helper was absent. The server now checks for a regular, nonempty helper file before creating a control invitation, after checking the operator's role and organization. Without the helper, the form offers a screen share and a direct control request returns a conflict before creating an invitation.
+
+On 10t7 with isolated PostgreSQL, all 19 support and five helper tests passed. The configured helper still pairs with its own consent. Removing the new server check made the missing-helper regression receive HTTP 200 where it expected HTTP 409. A separate Chromium run exercised the MCP executable against a consented browser screenshot using a synthetic capture. All 32 browser support unit tests passed on the Mac. Native screen capture, input transport and enrolled Network node selection remain open on AnchorDesk #10211.
+
+Workspace formatting, Clippy and 430 tests passed. The separate Chromium visual suite passed after switching to an isolated Cargo target. The Support screenshot showed the unavailable-helper explanation and the screen-share invitation.

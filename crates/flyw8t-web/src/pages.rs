@@ -2660,6 +2660,7 @@ pub fn support_list_page(
     orgs: Vec<OrgRef>,
     invite: Option<SupportInvite>,
     device: Option<SupportDevice>,
+    control_available: bool,
 ) -> String {
     let now = ctx.now;
     let invite = invite.map(|i| {
@@ -2703,8 +2704,13 @@ pub fn support_list_page(
         }
         .into_any()
     };
-    let control_choice = ctx.can_control.then(|| view! {
+    let control_choice = control_available.then(|| view! {
         <label class="inline"><input type="radio" name="capability" value="control"/>" View and control (needs the helper)"</label>
+    });
+    let control_explanation = (ctx.can_control && !control_available).then(|| {
+        view! {
+            <p class="muted">"Windows helper pairing is unavailable on this server."</p>
+        }
     });
     let no_orgs = orgs.is_empty().then(|| view! { <p class="flash bad">"You are not assigned to any organization, so you cannot start a session. Ask an administrator."</p> });
     let org_options = orgs
@@ -2723,7 +2729,8 @@ pub fn support_list_page(
             </form>
         }.into_any(),
         None => view! {
-            <p>"The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. With "<strong>"view"</strong>" you can see it and nothing more. With "<strong>"control"</strong>" they also run the flyw8t helper and allow it there, and you can use their mouse and keyboard. Nothing is installed, and the session ends when either of you ends it."</p>
+            <p>"The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. Either person can end the session."</p>
+            {control_explanation}
             <form method="post" action="/support" class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <label>"Organization"<select name="organization" required=true>{org_options}</select></label>
