@@ -19,11 +19,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
@@ -57,8 +57,52 @@ const FRAME_LIMIT: usize = 32 * 1024;
 const QUEUE: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSOLE_CHECK: Duration = Duration::from_millis(250);
-const LOGOFF_RECHECK: Duration = Duration::from_millis(1500);
+const LOGOFF_RECHECK: Duration = Duration::from_secs(4);
 const LOGOFF_POLL: Duration = Duration::from_millis(100);
+
+fn windows_logoffs() -> &'static broadcast::Sender<u32> {
+    static LOGOFFS: OnceLock<broadcast::Sender<u32>> = OnceLock::new();
+    LOGOFFS.get_or_init(|| broadcast::channel(16).0)
+}
+
+/// The SCM callback runs outside the agent runtime. Publish without waiting on
+/// the terminal; only a current attended subscriber can observe the event.
+pub(crate) fn note_windows_logoff(session: u32) {
+    if session != 0 && session != u32::MAX {
+        let _ = windows_logoffs().send(session);
+    }
+}
+
+async fn matching_logoff(logoffs: &mut broadcast::Receiver<u32>, session: u32) {
+    loop {
+        match logoffs.recv().await {
+            Ok(ended) if ended == session => {
+                tracing::debug!(
+                    windows_session = session,
+                    "Windows reported the attended terminal logoff"
+                );
+                return;
+            }
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+#[tokio::test]
+async fn logoff_evidence_is_fresh_and_matches_the_attended_session() {
+    let (events, _earlier) = broadcast::channel(4);
+    assert!(events.send(1).is_ok());
+    let mut current = events.subscribe();
+    assert!(events.send(2).is_ok());
+    assert!(
+        time::timeout(Duration::ZERO, matching_logoff(&mut current, 1))
+            .await
+            .is_err()
+    );
+    assert!(events.send(1).is_ok());
+    matching_logoff(&mut current, 1).await;
+}
 
 const PARTICIPANT_FAILURE: u32 = 0x3d00_0000;
 
@@ -414,6 +458,9 @@ async fn serve_participant(
     stream: &LocalStream,
     processes: &mut Processes,
 ) -> Result<End> {
+    // Subscribe freshly before selecting and launching the participant, so a
+    // sign-out during startup cannot be missed and old session IDs are not replayed.
+    let mut logoffs = windows_logoffs().subscribe();
     let (token, identity) =
         active_console().context("checking the physical desktop before consent")?;
     if cancel.is_cancelled() {
@@ -426,6 +473,7 @@ async fn serve_participant(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(End::Closed),
+        _ = matching_logoff(&mut logoffs, identity.session) => return Ok(End::UserSessionEnded),
         result = time::timeout(Duration::from_secs(5), pipe.connect()) => result??,
     }
     let child = processes.participant.as_ref().unwrap();
@@ -439,6 +487,7 @@ async fn serve_participant(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(End::Closed),
+            _ = matching_logoff(&mut logoffs, identity.session) => return Ok(End::UserSessionEnded),
             _ = window.tick() => {
                 if !same_console(&identity) {
                     return Ok(End::UserSessionEnded);
@@ -463,13 +512,13 @@ async fn serve_participant(
                     _ => return Ok(End::InvalidInput),
                 }
                 if let Err(error) = send(&mut pipe, &command).await {
-                    return after_participant_exit(error, processes, &identity, cancel).await;
+                    return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await;
                 }
             }
             message = recv::<_, Observation>(&mut pipe) => {
                 let message = match message {
                     Ok(message) => message,
-                    Err(error) => return after_participant_exit(error, processes, &identity, cancel).await,
+                    Err(error) => return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await,
                 };
                 let notice = match message {
                     Observation::Decision { allowed: false } if !approved => return Ok(End::ConsentDeclined),
@@ -482,7 +531,7 @@ async fn serve_participant(
                         if !same_console(&identity) { return Ok(End::UserSessionEnded) }
                         processes.shell = Some(match verify_shell(pid, &identity) {
                             Ok(shell) => shell,
-                            Err(error) => return after_participant_exit(error, processes, &identity, cancel).await,
+                            Err(error) => return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await,
                         });
                         Notice::Ready
                     }
@@ -533,6 +582,7 @@ async fn after_participant_exit(
     processes: &Processes,
     identity: &Identity,
     cancel: &CancellationToken,
+    logoffs: &mut broadcast::Receiver<u32>,
 ) -> Result<End> {
     if !processes.asked_to_start
         || (!participant_pipe_closed(&error)
@@ -551,6 +601,7 @@ async fn after_participant_exit(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(End::Closed),
+            _ = matching_logoff(logoffs, identity.session) => return Ok(End::UserSessionEnded),
             _ = &mut deadline => return Err(error),
             _ = ticker.tick() => {
                 if console_logon_lost(identity) {

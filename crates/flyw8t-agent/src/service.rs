@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType, SessionChangeReason,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -262,6 +262,15 @@ fn run_service() -> Result<()> {
             stop.cancel();
             ServiceControlHandlerResult::NoError
         }
+        ServiceControl::SessionChange(change) => {
+            if matches!(
+                change.reason,
+                SessionChangeReason::SessionLogoff | SessionChangeReason::SessionTerminate
+            ) {
+                crate::terminal::note_windows_logoff(change.notification.session_id);
+            }
+            ServiceControlHandlerResult::NoError
+        }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
@@ -297,7 +306,9 @@ fn run_service() -> Result<()> {
                 let agent = crate::Agent::new(cfg)?;
                 handle.set_service_status(status(
                     ServiceState::Running,
-                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    ServiceControlAccept::STOP
+                        | ServiceControlAccept::SHUTDOWN
+                        | ServiceControlAccept::SESSION_CHANGE,
                     0,
                 ))?;
                 agent.run(shutdown).await.map_err(anyhow::Error::from)

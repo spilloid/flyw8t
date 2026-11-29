@@ -148,7 +148,7 @@ mod windows_identity;
 #[cfg(windows)]
 pub use attended::run_participant;
 #[cfg(windows)]
-pub(crate) use attended::signed_in_available;
+pub(crate) use attended::{note_windows_logoff, signed_in_available};
 #[cfg(windows)]
 pub(crate) use live::Runtime;
 #[cfg(windows)]
