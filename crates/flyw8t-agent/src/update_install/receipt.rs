@@ -17,6 +17,23 @@ pub(super) struct Receipt {
     pub(super) pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CandidateProgress {
+    Staged,
+    Moved,
+    Unknown,
+}
+
+impl CandidateProgress {
+    pub(super) fn inspect(staged: bool, recorded_move: bool) -> Self {
+        match (staged, recorded_move) {
+            (true, _) => Self::Staged,
+            (false, true) => Self::Moved,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
 impl Receipt {
     pub(super) fn matches(&self, attempt: &Attempt, device: Uuid, pid: u32) -> bool {
         self.attempt == attempt.id
@@ -30,6 +47,26 @@ impl Receipt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_record_or_move_intent_alone_never_establishes_candidate_replacement() {
+        assert_eq!(
+            CandidateProgress::inspect(true, false),
+            CandidateProgress::Staged
+        );
+        assert_eq!(
+            CandidateProgress::inspect(true, true),
+            CandidateProgress::Staged
+        );
+        assert_eq!(
+            CandidateProgress::inspect(false, false),
+            CandidateProgress::Unknown
+        );
+        assert_eq!(
+            CandidateProgress::inspect(false, true),
+            CandidateProgress::Moved
+        );
+    }
 
     #[test]
     fn reconnect_must_match_the_attempt_device_version_and_service_process() {

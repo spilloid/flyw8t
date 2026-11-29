@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const QUEUED: &str = "queued.json";
+const QUEUE_ORIGIN: &str = "queue-origin.json";
 const CONTROLLER: &str = "controller.exe";
 static POLL: Mutex<Poll> = Mutex::new(Poll::new());
 
@@ -106,8 +107,10 @@ fn publish_queue(
     let staged = (|| {
         prepare_controller(installation, plan, staging)?;
         let prepared = staging.join(QUEUED);
+        let receipt = serde_json::to_vec(plan)?;
         ensure!(
-            winsec::publish_private_file_once(&prepared, &serde_json::to_vec(plan)?)?,
+            winsec::publish_private_file_once(&staging.join(QUEUE_ORIGIN), &receipt)?
+                && winsec::publish_private_file_once(&prepared, &receipt)?,
             "the queued release receipt already exists"
         );
         before_publish()?;
@@ -118,6 +121,27 @@ fn publish_queue(
         cleanup_preparation(staging);
     }
     staged
+}
+
+pub(super) fn requeue_interrupted(
+    installation: &Installation,
+    plan: &Plan,
+    staging: &Path,
+) -> Result<bool> {
+    let Some(origin): Option<Plan> = read_optional_json(&staging.join(QUEUE_ORIGIN))? else {
+        return Ok(false);
+    };
+    ensure!(
+        &origin == plan,
+        "the interrupted update does not match its queued receipt"
+    );
+    move_file(
+        &installation.root.join(PENDING),
+        &installation.root.join(QUEUED),
+        false,
+    )
+    .context("returning the interrupted update to the signed queue")?;
+    Ok(true)
 }
 
 fn prepare_controller(installation: &Installation, plan: &Plan, staging: &Path) -> Result<()> {

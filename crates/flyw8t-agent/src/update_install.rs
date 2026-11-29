@@ -14,7 +14,7 @@ use flyw8t_protocol::agent_update::{
     Release, SignedRelease, MAX_MANIFEST_BYTES, MAX_WINDOWS_AGENT_BYTES,
 };
 use flyw8t_protocol::messages::AgentUpdatePolicy;
-use receipt::{Attempt, Receipt};
+use receipt::{Attempt, CandidateProgress, Receipt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -30,6 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const PENDING: &str = "pending.json";
 const ATTEMPT: &str = "attempt.json";
+const CANDIDATE_MOVE: &str = "candidate-move.json";
 const NEXT: &str = "candidate.exe";
 const NEXT_MANIFEST: &str = "candidate.json";
 const PREVIOUS: &str = "fallback.exe";
@@ -176,10 +177,13 @@ impl Installation {
     }
 
     fn finish_rollback(&self, plan: &Plan, staging: &Path) -> Result<()> {
-        plan.candidate.validate_metadata()?;
-        let rejected = baseline::rejected_path(&self.root, &plan.candidate);
-        if !winsec::publish_private_file_once(&rejected, &serde_json::to_vec(&plan.candidate)?)? {
-            winsec::check_private_file(&rejected)?;
+        if candidate_progress(plan, staging)? == CandidateProgress::Moved {
+            plan.candidate.validate_metadata()?;
+            let rejected = baseline::rejected_path(&self.root, &plan.candidate);
+            if !winsec::publish_private_file_once(&rejected, &serde_json::to_vec(&plan.candidate)?)?
+            {
+                winsec::check_private_file(&rejected)?;
+            }
         }
         self.finish(staging, PREVIOUS_MANIFEST, &plan.previous)
     }
@@ -212,7 +216,20 @@ impl Installation {
         if manifest == NEXT_MANIFEST {
             self.finish(&staging, manifest, release)?;
         } else {
-            self.finish_rollback(&plan, &staging)?;
+            match candidate_progress(&plan, &staging)? {
+                CandidateProgress::Staged => {
+                    let verified = self.verify_bundle(&staging, plan.id, device)?;
+                    ensure!(verified == plan, "the interrupted bundle differs from the update plan");
+                    ensure!(
+                        queue::requeue_interrupted(self, &plan, &staging)?,
+                        "the interrupted replacement has no queued origin; use update-recover"
+                    );
+                    tracing::info!(device_id = %device, version = %plan.candidate.version, "requeued an interrupted update before candidate replacement");
+                    return Ok(());
+                }
+                CandidateProgress::Moved => self.finish_rollback(&plan, &staging)?,
+                CandidateProgress::Unknown => bail!("the interrupted candidate's installation progress is unknown; use update-recover"),
+            }
         }
         tracing::info!(device_id = %device, version = %release.version, "finalized an interrupted update after authenticated reconnect");
         Ok(())
@@ -476,6 +493,16 @@ impl Installation {
                 matches_release(&installed_bytes(&self.executable)?, &plan.previous)?,
                 "the installed image changed while the update was prepared"
             );
+            let move_record = staging.join(CANDIDATE_MOVE);
+            if !winsec::publish_private_file_once(
+                &move_record,
+                &serde_json::to_vec(&plan.candidate)?,
+            )? {
+                ensure!(
+                    read_optional_json::<Release>(&move_record)?.as_ref() == Some(&plan.candidate),
+                    "the captured candidate move differs from the update plan"
+                );
+            }
             replace(&staging.join(NEXT), &self.executable)?;
             ensure!(
                 matches_release(&installed_bytes(&self.executable)?, &plan.candidate)?,
@@ -563,6 +590,20 @@ fn staging_root() -> Result<PathBuf> {
     // Same protected volume as the standard installed executable, without adding state
     // to a program folder that the enrollment installer expects to contain only the agent.
     Ok(winsec::program_files()?.join("flyw8t-agent-update"))
+}
+
+fn candidate_progress(plan: &Plan, staging: &Path) -> Result<CandidateProgress> {
+    let recorded: Option<Release> = read_optional_json(&staging.join(CANDIDATE_MOVE))?;
+    ensure!(
+        recorded
+            .as_ref()
+            .is_none_or(|release| release == &plan.candidate),
+        "the captured candidate move differs from the update plan"
+    );
+    Ok(CandidateProgress::inspect(
+        staging.join(NEXT).try_exists()?,
+        recorded.is_some(),
+    ))
 }
 
 fn receipt_path(staging: &Path, attempt: Uuid) -> PathBuf {
