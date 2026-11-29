@@ -220,8 +220,13 @@ impl ConsentRequest {
     pub fn dialog_for_window(&self, title: &str, executable: &str) -> (String, String) {
         let title = shown(title, 160);
         let executable = shown(executable, 80);
+        let what = if self.control {
+            "view and control the selected window"
+        } else {
+            "view the selected window"
+        };
         self.dialog_text(
-            "view and control the selected window",
+            what,
             &format!(
                 "\n\nSelected window: {title}\nApplication: {executable}\n\n\
                  Keep this window in front. Changing windows ends this session."
@@ -682,6 +687,23 @@ mod tests {
         );
         // The server's words come after the server line, on lines of their own.
         assert!(text.lines().any(|l| l.starts_with("Contoso IT Server:")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_consent_names_the_requested_access() {
+        let mut request = ConsentRequest {
+            technician_name: "Example Technician".into(),
+            technician_email: "tech@example.test".into(),
+            organization: String::new(),
+            server_host: "support.example.test".into(),
+            control: false,
+        };
+        let (_, view) = request.dialog_for_window("Inventory", "inventory.exe");
+        assert!(view.contains("asks to view the selected window."));
+        request.control = true;
+        let (_, control) = request.dialog_for_window("Inventory", "inventory.exe");
+        assert!(control.contains("asks to view and control the selected window."));
     }
 
     #[tokio::test]

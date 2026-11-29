@@ -13,6 +13,7 @@ name = "flyw8t-helper"
 path = "src/main.rs"
 
 [features]
+native-capture-test = ["dep:windows"]
 native-media-test = ["dep:hex", "dep:rcgen", "dep:ring", "dep:uuid", "dep:webrtc"]
 
 [dependencies]
@@ -34,6 +35,19 @@ uuid = { workspace = true, optional = true }
 webrtc = { version = "=0.17.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", optional = true, features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

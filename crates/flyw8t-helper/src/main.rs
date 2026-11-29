@@ -6,6 +6,10 @@
 use flyw8t_helper::{launch_from_file_name, Consent, ConsentRequest, Outcome};
 use std::sync::Arc;
 
+#[cfg(all(test, feature = "native-capture-test"))]
+mod capture_layout;
+#[cfg(all(test, windows, feature = "native-capture-test"))]
+mod windows_capture;
 #[cfg(windows)]
 mod windows_surface;
 

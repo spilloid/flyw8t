@@ -92,6 +92,11 @@ impl Surface {
         (&self.title, &self.executable)
     }
 
+    #[cfg(all(test, feature = "native-capture-test"))]
+    pub(super) fn capture_handle(&self) -> Option<usize> {
+        self.current().then_some(self.hwnd)
+    }
+
     pub(super) fn current(&self) -> bool {
         if interactive_console() != Some(self.session) {
             return false;
