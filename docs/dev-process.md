@@ -528,3 +528,9 @@ The Support form offered control invitations when the Windows helper was absent.
 On 10t7 with isolated PostgreSQL, all 19 support and five helper tests passed. The configured helper still pairs with its own consent. Removing the new server check made the missing-helper regression receive HTTP 200 where it expected HTTP 409. A separate Chromium run exercised the MCP executable against a consented browser screenshot using a synthetic capture. All 32 browser support unit tests passed on the Mac. Native screen capture, input transport and enrolled Network node selection remain open on AnchorDesk #10211.
 
 Workspace formatting, Clippy and 430 tests passed. The separate Chromium visual suite passed after switching to an isolated Cargo target. The Support screenshot showed the unavailable-helper explanation and the screen-share invitation.
+
+## Pre-publication Windows pilot packages, 2026-11-29
+
+An isolated console can use a local Windows template with a required SHA-256 pin. The existing publisher-verified signing artifact supplies the file and its separately verified digest. The server checks the size and digest, ensures the embedded agent version matches the console, and refuses an image that is already an enrollment package. A same-family review checked the protected workflow and publisher boundary.
+
+Formatting and server Clippy passed on 10t7. The loader refused incomplete settings, bad digests, oversized debug images, and invalid agent bytes. The 8.5 MB optimized Windows lab image with SHA-256 `3266cf4d70e49090bcd56dd9f482de1d590dd33b043b16ad0b5e1fbe2d5ccbeb` passed as 0.3.0 and was refused as 0.3.1. This unsigned fixture tested the packaging input checks. The protected candidate signing and PCB-backed managed Intune assignment remain open.

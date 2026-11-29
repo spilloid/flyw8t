@@ -33,6 +33,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Check a staged update against the exact intended release version, canonical artifact filename and trusted release key with `flyw8t-sign update verify --release-version`.
 - Apply the same Windows agent image checks in both offline update verification modes and on the endpoint. Publish new release manifests only after writing and flushing them.
 - Download a site-specific Intune bundle containing the Win32 app, matching detection script, and install and uninstall settings.
+- Prepare a site-specific enrollment bundle before publication from the digest-pinned, publisher-verified Windows agent in an isolated pilot console.
 - Download an Intune detection script from Windows enrollment. It checks the service registration, signed agent version, and organization and site recorded at enrollment.
 
 - Report the organization and site recorded at enrollment through `flyw8t-agent status --json` for managed deployment checks.

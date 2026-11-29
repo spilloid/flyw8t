@@ -91,7 +91,9 @@ The executable also accepts `--register-protocol` and `--unregister-protocol` fo
 
 The signing check downloads the signed agent onto a clean Windows runner and verifies its publisher. A loopback console generates a site-specific Intune bundle using that exact executable. The test runs quiet installation, detection, uninstall, and retries of the spent one-use package as LocalSystem. It checks detector exit and output, installed bytes, site, device ID, key, and token use count.
 
-Complete the Intune pilot in an authorized tenant with the published candidate. Record the app upload, the assignment to a pilot device, and the managed results for installation, detection, and uninstall. Keep enrollment bundles out of the evidence archive because they contain a credential.
+For a pre-publication pilot, mount the Windows agent from the protected signing run read-only in the isolated candidate console. Set `FLYW8T_PILOT_WINDOWS_AGENT_FILE` to that file and `FLYW8T_PILOT_WINDOWS_AGENT_SHA256` to the independently verified digest. The console checks the file size, digest, embedded version, and enrollment template before it offers a bundle. Keep the enrollment bundle private.
+
+Hand off the site-specific Win32 bundle and the included settings to Partner Center Bridge for the authorized Intune tenant and pilot assignment. Record the app upload and assignment from PCB or Intune. Verify the actual managed installation and detection, delayed enrollment, and the same device ID and site on retry from Flyw8t. Keep the bundle out of evidence archives because it contains a credential.
 
 ## Signed agent replacement rehearsal
 
