@@ -146,12 +146,30 @@ pub fn network_asset_page(
     a: NetworkAsset,
     c: NetworkCollector,
     history: Vec<NetworkHistory>,
+    nodes: Vec<(Uuid, String)>,
 ) -> String {
     let title = asset_name(&a);
+    let discovery_probe = c.portglass_fingerprint.is_some();
+    let has_nodes = !nodes.is_empty();
     let ready = a.status == "up"
         && !a.collector_revoked
         && fresh(a.collected_at, ctx.now, a.interval_secs)
-        && c.portglass_fingerprint.is_some();
+        && (discovery_probe || has_nodes);
+    let node_field = has_nodes.then(|| {
+        let options = nodes
+            .into_iter()
+            .map(|(id, name)| view! { <option value=id.to_string()>{name}</option> })
+            .collect_view();
+        view! {
+            <label>"Network node"
+                <select name="network_node" required=true>
+                    <option value="" disabled=true selected=true>"Choose a device or probe"</option>
+                    {discovery_probe.then(|| view! { <option value="discovery">"Discovery probe"</option> })}
+                    {options}
+                </select>
+            </label>
+        }
+    });
     let ports=a.open_ports.iter().copied().filter(|&p|u16::try_from(p).is_ok_and(web_port)).map(|p|view!{<option value=p.to_string()>{format!("{} · port {p}",if matches!(p,443|8443){"HTTPS"}else{"HTTP"})}</option>}).collect_view();
     let has_ports = a
         .open_ports
@@ -160,6 +178,7 @@ pub fn network_asset_page(
     let access=(ctx.can_run&&has_ports).then(||view!{
         <form class="inline-form" method="post" action=format!("/network/assets/{}/open",a.id)>
             <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            {node_field}
             <label>"Management interface"<select name="port">{ports}</select></label><button type="submit" disabled=!ready>"Review in PortGlass"</button>
         </form>
     });
@@ -178,7 +197,7 @@ pub fn network_asset_page(
         </dl></section>
         <section class="card"><h2>"Device access"</h2><p>"Open an authorized web interface in PortGlass on your computer."</p>{access}
             {(!has_ports).then(||view!{<p class="muted">"No supported web interface was reported in this scan."</p>})}
-            {(!ready&&has_ports).then(||view!{<p class="muted">"Access needs a recent reachable observation, an active collector and its PortGlass probe fingerprint."</p>})}
+            {(!ready&&has_ports).then(||view!{<p class="muted">"Access needs a recent reachable observation from an active collector and an available PortGlass probe."</p>})}
             <p class="small muted">"PortGlass asks you to review the destination. The site's probe decides whether access is allowed."</p>
             <a href=format!("/network/collectors/{}",c.id)>"Collector and access settings"</a>
         </section></div>
@@ -187,11 +206,31 @@ pub fn network_asset_page(
     shell(&title, ctx, Nav::Network, None, body)
 }
 
-pub fn network_collector_page(ctx: &PageCtx, c: NetworkCollector) -> String {
+pub fn network_collector_page(
+    ctx: &PageCtx,
+    c: NetworkCollector,
+    devices: Vec<(Uuid, String)>,
+) -> String {
+    let device_options = devices
+        .into_iter()
+        .map(|(id, name)| {
+            view! {
+                <option value=id.to_string() selected=c.access_device_id == Some(id)>{name}</option>
+            }
+        })
+        .collect_view();
     let manage=(ctx.can_enroll&&c.revoked_at.is_none()).then(||view!{
         <section class="card"><h2>"PortGlass access"</h2><p class="muted">"Identify the PortGlass probe serving this collector's devices. This does not add trust to a technician's controller."</p>
             <form class="stack" method="post" action=format!("/network/collectors/{}/access",c.id)><input type="hidden" name="csrf" value=ctx.csrf.clone()/>
-                <label>"Probe SHA-256 fingerprint"<input name="portglass_fingerprint" value=c.portglass_fingerprint.clone().unwrap_or_default() maxlength="120"/></label><div><button>"Save access settings"</button></div>
+                <label>"Probe SHA-256 fingerprint"<input name="portglass_fingerprint" value=c.portglass_fingerprint.clone().unwrap_or_default() maxlength="120"/></label>
+                <label>"Opt in an enrolled network node"
+                    <select name="access_device">
+                        <option value="" selected=c.access_device_id.is_none()>"None"</option>
+                        {device_options}
+                    </select>
+                </label>
+                <p class="muted small">"Confirm that the pinned PortGlass probe runs on the selected enrolled device. It appears on Network assets in this site when its agent is connected."</p>
+                <div><button>"Save access settings"</button></div>
             </form>
         </section>
         <section class="card"><h2>"Stop accepting reports"</h2><p>"Revoking this collector stops new reports. Existing inventory and history remain available."</p>
@@ -222,10 +261,17 @@ pub fn network_collector_created(ctx: &PageCtx, id: Uuid, config: &str) -> Strin
     shell("Set up collector", ctx, Nav::Network, None, body)
 }
 
-pub fn network_launch_page(ctx: &PageCtx, a: NetworkAsset, uri: &str, target: &str) -> String {
+pub fn network_launch_page(
+    ctx: &PageCtx,
+    a: NetworkAsset,
+    uri: &str,
+    target: &str,
+    node: Option<&str>,
+) -> String {
     let body = view! {
         <p class="crumbs"><a href=format!("/network/assets/{}",a.id)>{asset_name(&a)}</a>" / Device access"</p><h1>"Continue in PortGlass"</h1>
         <section class="card"><p>{format!("{} / {} · {}",a.site.organization,a.site.name,target)}</p>
+            {node.map(|name| view! { <p>"Selected network node "<strong>{name.to_owned()}</strong></p> })}
             <p>"Open your local PortGlass controller, review the prefilled probe and destination, then connect."</p>
             <a class="button" href=uri.to_owned()>"Open PortGlass"</a>
             <p class="small muted">"Requires a PortGlass controller with console links registered and this site's probe already pinned. This handoff does not confirm a connection."</p>

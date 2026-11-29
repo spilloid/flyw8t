@@ -72,6 +72,23 @@ async fn assets(server: &TestServer, site: Uuid) -> Vec<Uuid> {
     .collect()
 }
 
+async fn enroll_at_site(server: &TestServer, admin: &Browser, org: Uuid, site: Uuid) -> TestAgent {
+    let response = admin
+        .post(
+            server,
+            &format!("/organizations/{org}/enrollment-tokens"),
+            &[
+                ("ttl_minutes", "60"),
+                ("max_uses", "1"),
+                ("site", &site.to_string()),
+            ],
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    let token = extract(&response.body, r"(fw8e_[A-Za-z0-9_-]{43})").unwrap();
+    TestAgent::enroll(&server.url(), &token).await.unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
 async fn netviz_identity_is_site_scoped_and_history_survives_address_changes() {
@@ -501,6 +518,155 @@ async fn access_waits_for_an_in_flight_collector_revocation() {
     .await
     .unwrap();
     assert_eq!(audit_count, 0);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn network_access_rechecks_an_opted_in_same_site_enrolled_node() {
+    let server = start_fresh().await;
+    let admin = server.admin().await;
+    let org = admin.create_org(&server, "Network node customer").await;
+    let office = site(&server, &admin, org, "Office").await;
+    let branch = site(&server, &admin, org, "Branch").await;
+    let (discovery, key) = register(&server, &admin, office, "192.168.1.0/24").await;
+    let (route, _) = register(&server, &admin, office, "192.168.1.0/25").await;
+    let local = enroll_at_site(&server, &admin, org, office).await;
+    let elsewhere = enroll_at_site(&server, &admin, org, branch).await;
+    let observed = OffsetDateTime::now_utc();
+    assert_eq!(
+        push(
+            &server,
+            "/probe/devices",
+            &key,
+            json!({"devices":[observation("192.168.1.20","",observed),
+                              observation("192.168.1.200","",observed)]})
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let (asset, outside_range): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT a.id,b.id FROM network_assets a CROSS JOIN network_assets b
+         WHERE a.site_id=$1 AND b.site_id=$1 AND a.ip='192.168.1.20' AND b.ip='192.168.1.200'",
+    )
+    .bind(office)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    let access_settings = format!("/network/collectors/{route}/access");
+    let asset_page = format!("/network/assets/{asset}");
+    let open = format!("{asset_page}/open");
+    let node = local.device_id.to_string();
+    let other_node = elsewhere.device_id.to_string();
+    let fingerprint = "ab".repeat(32);
+    let fields = [("network_node", node.as_str()), ("port", "443")];
+
+    assert_eq!(
+        admin.post(&server, &open, &fields).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        admin
+            .post(
+                &server,
+                &access_settings,
+                &[
+                    ("portglass_fingerprint", &fingerprint),
+                    ("access_device", &other_node)
+                ]
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "an enrolled device from another site cannot be opted in"
+    );
+    assert_eq!(
+        admin
+            .post(
+                &server,
+                &access_settings,
+                &[
+                    ("portglass_fingerprint", &fingerprint),
+                    ("access_device", &node)
+                ]
+            )
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    assert!(!admin.get(&server, &asset_page).await.body.contains(&node));
+    assert_eq!(
+        admin.post(&server, &open, &fields).await.status,
+        StatusCode::CONFLICT
+    );
+
+    let (stop, connection) = local.connect(&server.url());
+    wait_for(
+        "enrolled network node to connect",
+        std::time::Duration::from_secs(5),
+        || async {
+            server
+                .state
+                .registry
+                .connected_since(local.device_id)
+                .is_some()
+        },
+    )
+    .await;
+    let detail = admin.get(&server, &asset_page).await;
+    assert!(detail.body.contains(r#"name="network_node""#));
+    assert!(detail.body.contains(&format!("value=\"{node}\"")));
+    let out_of_range = admin
+        .post(
+            &server,
+            &format!("/network/assets/{outside_range}/open"),
+            &fields,
+        )
+        .await;
+    assert_eq!(out_of_range.status, StatusCode::CONFLICT);
+    assert!(!out_of_range.body.contains("portglass://connect"));
+
+    let handoff = admin.post(&server, &open, &fields).await;
+    assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.body);
+    assert!(handoff.body.contains("Selected network node"));
+    assert!(handoff.body.contains(&format!(
+        "portglass://connect?fingerprint={fingerprint}&amp;target=192.168.1.20:443&amp;scheme=https"
+    )));
+    assert!(handoff.body.contains("does not confirm a connection"));
+    let audit: Value = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE action='network.access_requested' AND target_id=$1",
+    )
+    .bind(asset)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(audit["network_node_id"], json!(local.device_id));
+    assert_eq!(audit["access_collector_id"], json!(route));
+    assert_eq!(audit["collector_id"], json!(discovery));
+    assert_eq!(audit["outcome"], "handoff_only");
+
+    assert_eq!(
+        admin
+            .post(
+                &server,
+                &access_settings,
+                &[
+                    ("portglass_fingerprint", &fingerprint),
+                    ("access_device", "")
+                ]
+            )
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        admin.post(&server, &open, &fields).await.status,
+        StatusCode::CONFLICT
+    );
+    assert!(!admin.get(&server, &asset_page).await.body.contains(&node));
+    stop.cancel();
+    let _ = connection.await.unwrap();
     server.stop().await;
 }
 

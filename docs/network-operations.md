@@ -116,10 +116,12 @@ handoff. Its real-probe test also needs `FLYW8T_NETVIZ_PROBE` pointing to a buil
 NetViz probe; it scans loopback only. `ui_capture` includes network workspace, site,
 asset and collector pages at all existing widths and themes.
 
-## Proposed Network node selection
+## Select an enrolled Network node
 
-From **Network**, open a discovered asset and choose **Open web interface**. Show eligible enrolled devices for that site as network nodes. A node appears only after its owner opts it in, and the technician sees which node and web interface will be used before connecting.
+An authorized enrollment administrator opens the site's collector, sets its pinned PortGlass probe fingerprint, and selects the enrolled device running that probe under **Opt in an enrolled network node**. Select **None** to remove the association. Flyw8t checks that the device is enrolled in the same site. The administrator confirms which machine runs the pinned probe.
 
-Keep the session scoped to the selected asset's observed HTTP or HTTPS interface and the technician's organization and site access. Recheck the node's opt-in and connection at launch. Record the operator, node, asset, destination interface and outcome. The existing PortGlass handoff continues to use its site's pinned probe and its own access policy.
+From **Network**, open an asset, select an eligible **Network node** and an observed management interface, and choose **Review in PortGlass**. The node appears while its enrolled agent is connected and the destination falls in the associated collector's registered range. Flyw8t rechecks the binding, enrollment, connection, asset freshness and destination at handoff. The original discovery probe remains available when it has its own pin.
+
+The review page identifies the selected node and destination. Its audit entry includes the operator, asset, observed interface, discovery collector, selected node and access collector and records `handoff_only`. PortGlass enforces its own authorization and reports whether the connection opened in its controller.
 
 **Browser links** in Windows Technician registers the local `flyw8t://` launcher for desktop actions. Node selection belongs on the Network asset page.

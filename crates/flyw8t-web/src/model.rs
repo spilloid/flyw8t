@@ -83,6 +83,7 @@ pub struct NetworkCollector {
     pub revoked_at: Option<OffsetDateTime>,
     pub version: Option<String>,
     pub portglass_fingerprint: Option<String>,
+    pub access_device_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]

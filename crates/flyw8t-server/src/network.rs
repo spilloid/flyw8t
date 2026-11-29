@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -62,6 +63,7 @@ type CollectorRow = (
     Option<OffsetDateTime>,
     Option<String>,
     Option<String>,
+    Option<Uuid>,
 );
 fn collector_view(r: CollectorRow) -> NetworkCollector {
     NetworkCollector {
@@ -79,6 +81,7 @@ fn collector_view(r: CollectorRow) -> NetworkCollector {
         revoked_at: r.9,
         version: r.10,
         portglass_fingerprint: r.11,
+        access_device_id: r.12,
     }
 }
 
@@ -90,12 +93,51 @@ async fn collectors(
 ) -> AppResult<Vec<NetworkCollector>> {
     let (all, orgs) = p.scope();
     let rows: Vec<CollectorRow> = sqlx::query_as(
-        "SELECT c.id,c.name,s.id,s.name,o.name,c.cidr,c.interval_secs,c.heartbeat_at,c.inventory_at,c.revoked_at,c.version,c.portglass_fingerprint
+        "SELECT c.id,c.name,s.id,s.name,o.name,c.cidr,c.interval_secs,c.heartbeat_at,c.inventory_at,c.revoked_at,c.version,c.portglass_fingerprint,c.access_device_id
          FROM network_collectors c JOIN sites s ON s.id=c.site_id JOIN organizations o ON o.id=c.organization_id
          WHERE ($1 OR c.organization_id=ANY($2)) AND ($3::uuid IS NULL OR c.site_id=$3) AND ($4::uuid IS NULL OR c.id=$4)
          ORDER BY c.revoked_at NULLS FIRST, lower(c.name) LIMIT 200",
     ).bind(all).bind(orgs).bind(site).bind(id).fetch_all(&state.db).await?;
     Ok(rows.into_iter().map(collector_view).collect())
+}
+
+async fn eligible_access_nodes(state: &Shared, a: &NetworkAsset) -> AppResult<Vec<(Uuid, String)>> {
+    let nodes: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT d.id, coalesce(d.display_name, d.hostname)
+         FROM network_collectors c JOIN devices d ON d.id=c.access_device_id
+         JOIN device_credentials k ON k.device_id=d.id AND k.revoked_at IS NULL
+         WHERE c.site_id=$1 AND c.revoked_at IS NULL AND c.portglass_fingerprint IS NOT NULL
+           AND d.site_id=c.site_id AND d.organization_id=c.organization_id AND d.retired_at IS NULL
+           AND $2::inet <<= c.cidr::cidr
+         ORDER BY lower(coalesce(d.display_name, d.hostname)), d.id LIMIT 200",
+    )
+    .bind(a.site.id)
+    .bind(&a.ip)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(nodes
+        .into_iter()
+        .filter(|(id, _)| state.registry.connected_since(*id).is_some())
+        .collect())
+}
+
+async fn lock_enrolled_access_device(
+    tx: &mut Transaction<'_, Postgres>,
+    organization: Uuid,
+    site: Uuid,
+    device: Uuid,
+) -> AppResult<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT coalesce(d.display_name, d.hostname)
+         FROM devices d JOIN device_credentials k ON k.device_id=d.id AND k.revoked_at IS NULL
+         WHERE d.id=$1 AND d.organization_id=$2 AND d.site_id=$3 AND d.retired_at IS NULL
+         FOR SHARE OF d,k",
+    )
+    .bind(device)
+    .bind(organization)
+    .bind(site)
+    .fetch_optional(&mut **tx)
+    .await?)
 }
 
 #[derive(sqlx::FromRow)]
@@ -209,7 +251,12 @@ pub async fn detail(
              WHERE a.id=$1 AND ($2 OR a.organization_id=ANY($3)) ORDER BY h.collected_at DESC,h.id DESC LIMIT 30"
         ).bind(id).bind(all).bind(orgs).fetch_all(&state.db).await?;
         let history=rows.into_iter().map(|(collected_at,received_at,collector,o)|NetworkHistory{collected_at,received_at,collector,observation:serde_json::to_string_pretty(&o).unwrap_or_default()}).collect();
-        html(flyw8t_web::network_asset_page(&ctx(&p,None),a,c,history))
+        let nodes = if p.can(Permission::RunDiagnostics) {
+            eligible_access_nodes(&state, &a).await?
+        } else {
+            Vec::new()
+        };
+        html(flyw8t_web::network_asset_page(&ctx(&p,None),a,c,history,nodes))
     }).await
 }
 
@@ -252,7 +299,20 @@ pub async fn collector_page(
             .await?
             .pop()
             .ok_or(AppError::NotFound)?;
-        html(flyw8t_web::network_collector_page(&ctx(&p, None), c))
+        let devices = if p.can(Permission::ManageEnrollment) && c.revoked_at.is_none() {
+            sqlx::query_as(
+                "SELECT d.id, coalesce(d.display_name, d.hostname)
+                 FROM devices d JOIN device_credentials k ON k.device_id=d.id AND k.revoked_at IS NULL
+                 WHERE d.site_id=$1 AND d.retired_at IS NULL
+                 ORDER BY lower(coalesce(d.display_name, d.hostname)), d.id LIMIT 200",
+            )
+            .bind(c.site.id)
+            .fetch_all(&state.db)
+            .await?
+        } else {
+            Vec::new()
+        };
+        html(flyw8t_web::network_collector_page(&ctx(&p, None), c, devices))
     })
     .await
 }
@@ -263,16 +323,79 @@ pub async fn configure_access(
     Path(id): Path<Uuid>,
     body: Bytes,
 ) -> Response {
-    page(&p,async {
-        let f=Form::parse(&body);check_csrf(&p,&f)?;p.require(Permission::ManageEnrollment)?;
-        let fingerprint=normalize_fingerprint(f.get("portglass_fingerprint").unwrap_or("")).map_err(|e|AppError::BadRequest(e.into()))?;
-        let (all,orgs)=p.scope();let mut tx=state.db.begin().await?;
-        let row:Option<(Uuid,)>=sqlx::query_as("UPDATE network_collectors SET portglass_fingerprint=$1 WHERE id=$2 AND revoked_at IS NULL AND ($3 OR organization_id=ANY($4)) RETURNING organization_id")
-            .bind(fingerprint).bind(id).bind(all).bind(orgs).fetch_optional(&mut *tx).await?;
-        let (org,)=row.ok_or(AppError::NotFound)?;
-        Audit::user(&p,"network.access_configured").org(org).target("network_collector",id).record(&mut *tx).await?;
-        tx.commit().await?;to(format!("/network/collectors/{id}"))
-    }).await
+    page(&p, async {
+        let form = Form::parse(&body);
+        check_csrf(&p, &form)?;
+        p.require(Permission::ManageEnrollment)?;
+        let fingerprint = normalize_fingerprint(form.get("portglass_fingerprint").unwrap_or(""))
+            .map_err(|e| AppError::BadRequest(e.into()))?;
+        let (all, orgs) = p.scope();
+        let mut tx = state.db.begin().await?;
+        let (org, site): (Uuid, Uuid) = sqlx::query_as(
+            "SELECT organization_id, site_id FROM network_collectors
+             WHERE id=$1 AND revoked_at IS NULL AND ($2 OR organization_id=ANY($3))",
+        )
+        .bind(id)
+        .bind(all)
+        .bind(orgs)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        auth::recheck_actor(&mut tx, &p, Some(org), false).await?;
+        let previous: Option<Uuid> = sqlx::query_scalar(
+            "SELECT access_device_id FROM network_collectors
+             WHERE id=$1 AND revoked_at IS NULL FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let device = match form.get("access_device") {
+            Some("") => None,
+            Some(value) => Some(value.parse().map_err(|_| {
+                AppError::BadRequest("Choose a site device for PortGlass access.".into())
+            })?),
+            None if fingerprint.is_none() => None,
+            None => previous,
+        };
+        if let Some(device) = device {
+            if fingerprint.is_none() {
+                return Err(AppError::BadRequest(
+                    "Configure a PortGlass probe fingerprint before opting in an enrolled device."
+                        .into(),
+                ));
+            }
+            lock_enrolled_access_device(&mut tx, org, site, device)
+                .await?
+                .ok_or(AppError::NotFound)?;
+        }
+        sqlx::query(
+            "UPDATE network_collectors SET portglass_fingerprint=$1, access_device_id=$2 WHERE id=$3",
+        )
+        .bind(fingerprint)
+        .bind(device)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            if error.as_database_error().and_then(|e| e.constraint())
+                == Some("network_collectors_one_access_device")
+            {
+                AppError::Conflict("This device is already opted in through another collector.".into())
+            } else {
+                error.into()
+            }
+        })?;
+        Audit::user(&p, "network.access_configured")
+            .org(org)
+            .target("network_collector", id)
+            .detail(json!({"site_id":site,"previous_network_node_id":previous,"network_node_id":device}))
+            .record(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        to(format!("/network/collectors/{id}"))
+    })
+    .await
 }
 
 pub async fn revoke(
@@ -486,6 +609,14 @@ pub async fn heartbeat(
     Ok(Json(json!({"status":"ok"})))
 }
 
+#[derive(sqlx::FromRow)]
+struct AccessCollector {
+    id: Uuid,
+    access_device_id: Option<Uuid>,
+    portglass_fingerprint: Option<String>,
+    cidr: String,
+}
+
 pub async fn open_interface(
     State(state): State<Shared>,
     WebUser(p): WebUser,
@@ -517,23 +648,44 @@ pub async fn open_interface(
             .and_then(|port| port.parse::<u16>().ok())
             .filter(|port| web_port(*port))
             .ok_or_else(invalid_port)?;
+        let node = match form.get("network_node") {
+            None | Some("discovery") => None,
+            Some(value) => Some(value.parse::<Uuid>().map_err(|_| {
+                AppError::BadRequest("Choose a network node or the discovery probe.".into())
+            })?),
+        };
         auth::recheck_actor(&mut tx, &p, Some(org), false).await?;
 
         let stale = || AppError::Conflict(
             "A recent reachable observation from an active collector is required. Refresh inventory before opening this address.".into(),
         );
-        // Ingest locks its collector before the site. Use the same order and reread
-        // the asset under the site lock in case another collector updated it.
-        let fingerprint: Option<String> = sqlx::query_scalar(
-            "SELECT portglass_fingerprint FROM network_collectors
-             WHERE id=$1 AND site_id=$2 AND organization_id=$3 AND revoked_at IS NULL FOR SHARE",
+        let node_unavailable = || AppError::Conflict(
+            "The selected network node is unavailable for this interface. Refresh the asset and choose an eligible device.".into(),
+        );
+        // Ingest locks its collector before the site. Keep that order and sort when
+        // the discovery collector and selected access probe are different.
+        let locked: Vec<AccessCollector> = sqlx::query_as(
+            "SELECT id, access_device_id, portglass_fingerprint, cidr FROM network_collectors
+             WHERE site_id=$2 AND organization_id=$3 AND revoked_at IS NULL
+               AND (id=$1 OR access_device_id=$4) ORDER BY id FOR SHARE",
         )
         .bind(collector)
         .bind(site)
         .bind(org)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(stale)?;
+        .bind(node)
+        .fetch_all(&mut *tx)
+        .await?;
+        let discovery = locked.iter().find(|candidate| candidate.id == collector).ok_or_else(stale)?;
+        let (access, name) = if let Some(device) = node {
+            let bound = locked.iter().find(|candidate| candidate.access_device_id == Some(device))
+                .ok_or_else(node_unavailable)?;
+            let name = lock_enrolled_access_device(&mut tx, org, site, device)
+                .await?
+                .ok_or_else(node_unavailable)?;
+            (bound, Some(name))
+        } else {
+            (discovery, None)
+        };
         sqlx::query("SELECT id FROM sites WHERE id=$1 FOR SHARE")
             .bind(site)
             .execute(&mut *tx)
@@ -556,9 +708,17 @@ pub async fn open_interface(
         if a.status != "up" || !fresh(a.collected_at, OffsetDateTime::now_utc(), a.interval_secs) {
             return Err(stale());
         }
-        let fingerprint = fingerprint.ok_or_else(|| {
+        let fingerprint = access.portglass_fingerprint.as_deref().ok_or_else(|| {
             AppError::BadRequest("Configure this collector's PortGlass probe fingerprint first.".into())
         })?;
+        if let Some(device) = node {
+            let ip = a.ip.parse::<Ipv4Addr>().map_err(|_| node_unavailable())?;
+            if !NetworkRange::parse(&access.cidr).is_ok_and(|range| range.contains(ip))
+                || state.registry.connected_since(device).is_none()
+            {
+                return Err(node_unavailable());
+            }
+        }
         let conflict: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM network_assets
              WHERE site_id=$1 AND ip=$2 AND id<>$3 AND status='up' AND collected_at >= $4)",
@@ -578,11 +738,12 @@ pub async fn open_interface(
         Audit::user(&p, "network.access_requested")
             .org(org)
             .target("network_asset", id)
-            .detail(json!({"collector_id":collector,"target":target,"probe_fingerprint":fingerprint,"outcome":"handoff_only"}))
+            .detail(json!({"collector_id":collector,"access_collector_id":access.id,"network_node_id":node,
+                           "target":target,"probe_fingerprint":fingerprint,"outcome":"handoff_only"}))
             .record(&mut *tx)
             .await?;
         tx.commit().await?;
-        html(flyw8t_web::network_launch_page(&ctx(&p, None), a, &uri, &target))
+        html(flyw8t_web::network_launch_page(&ctx(&p, None), a, &uri, &target, name.as_deref()))
     })
     .await
 }

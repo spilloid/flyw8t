@@ -11,6 +11,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Show the current Windows agent account class during background terminal policy checks and retain it in Audit.
 - Show agent-reported versions for authenticated reconnects and update preflight in Device Activity.
 - Recheck collector revocation, technician access, and current site inventory before recording a PortGlass handoff.
+- Opt in a same-site enrolled device as a Network node and choose its pinned PortGlass probe from an asset's management interface. Audit the selected device and destination when handing off to PortGlass.
 - Verify the complete release binary inventory before GitHub publication and check downloaded assets against it.
 - Device Activity distinguishes enabled and disabled background terminal policy observations.
 - Require an exact publisher match when verifying signed Windows release executables.

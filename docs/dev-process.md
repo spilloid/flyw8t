@@ -451,6 +451,14 @@ The PortGlass handoff rechecks the technician's browser sign-in and holds shared
 
 On 10t7, the PostgreSQL regression failed on the old handler while a collector revocation was in flight. The fixed handler waited, refused after revocation committed, and emitted neither a link nor an access request record. The nine Network tests passed. Enrolled node selection remains open on AnchorDesk #10211.
 
+## Enrolled Network node selection, 2026-11-29
+
+The collector settings now let an authorized operator opt in an enrolled same-site device running the pinned PortGlass probe. Network assets offer connected, opted-in devices for destinations in their associated collector ranges. Launch rechecks both collector rows, the device's active enrollment and connection, and the existing asset evidence. The audit records both the discovery source and selected access route with `handoff_only`.
+
+The PostgreSQL regression on 10t7 verified an enrolled agent's real connection, absent and offline bindings, a different-site device, an out-of-range destination, the chosen probe and its audit, and opt-out. Removing the live-agent check changed the offline refusal from HTTP 409 to 200, failing the regression as expected. Focused Clippy and the Chromium visual suite passed, and the collector settings capture was inspected. A verified connection through a real PortGlass controller and transport outcome still need acceptance on AnchorDesk #10211.
+
+Restored workspace formatting, Clippy and 431 tests passed on 10t7 with an isolated Cargo target. All ten Network tests ran, including the prior NetViz probe artifact with verified SHA-256 `990dbf5d5c76be548cefaabebe44d430edb9677e7946cfbe251fee66b2c185b7` on loopback.
+
 ## Agent version history in Device Activity, 2026-11-27
 
 Device Activity shows the reported candidate version for update preflight decisions and the reported runtime version for authenticated connections. The PostgreSQL regression uses one enrolled device to prove the previous and current versions appear newest first and the renderer suppresses malformed version text. The reconnect test failed with the old layout. With the change, all 16 protocol tests passed, including the candidate reporting checks for enabled, opted-out, and paused policy.
