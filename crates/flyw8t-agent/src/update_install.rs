@@ -1,0 +1,495 @@
+//! Locally administered replacement of the registered Windows agent service.
+
+mod receipt;
+
+use crate::{connection, service, update_verify, winsec, AgentConfig, AGENT_VERSION};
+use anyhow::{bail, ensure, Context, Result};
+use flyw8t_protocol::agent_update::{
+    Release, SignedRelease, MAX_MANIFEST_BYTES, MAX_WINDOWS_AGENT_BYTES,
+};
+use flyw8t_protocol::messages::AgentUpdatePolicy;
+use receipt::{Attempt, Receipt};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+use windows_service::service::{Service, ServiceAccess, ServiceState};
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
+
+const PENDING: &str = "pending.json";
+const ATTEMPT: &str = "attempt.json";
+const NEXT: &str = "candidate.exe";
+const PREVIOUS: &str = "fallback.exe";
+const PREVIOUS_MANIFEST: &str = "fallback.json";
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const POLL: Duration = Duration::from_millis(250);
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    id: Uuid,
+    device: Uuid,
+    previous: Release,
+    candidate: Release,
+}
+
+struct Installation {
+    root: PathBuf,
+    executable: PathBuf,
+    service: Service,
+    config: AgentConfig,
+    key: [u8; 32],
+    _lock: File,
+}
+
+impl Installation {
+    fn open(state_dir: &Path) -> Result<Self> {
+        ensure!(
+            crate::config::is_default_state_dir(state_dir)?,
+            "Windows agent replacement uses only the default state directory"
+        );
+        let state_dir = crate::config::default_state_dir()?;
+        winsec::check_private_dir(state_dir.parent().context("missing state root")?)?;
+        winsec::check_private_dir(&state_dir)?;
+        let executable = service::install_path()?;
+        ensure!(
+            !std::env::current_exe()?
+                .canonicalize()?
+                .as_os_str()
+                .eq_ignore_ascii_case(executable.canonicalize()?.as_os_str()),
+            "run the updater from a separate verified agent copy outside the installation folder"
+        );
+        let root = staging_root()?;
+        ensure!(
+            winsec::ensure_dir(&root, winsec::READABLE)?,
+            "agent replacement requires an elevated Administrator session"
+        );
+        let lock_path = root.join("replacement.lock");
+        winsec::publish_private_file_once(&lock_path, b"")?;
+        let lock = OpenOptions::new().write(true).open(lock_path)?;
+        lock.try_lock()
+            .context("another Windows agent replacement holds the update lock")?;
+        let service = service::open_standard_service(&executable, &state_dir, ServiceAccess::STOP)?;
+        let key = update_verify::key_pin::load(&state_dir)?
+            .context("pin the release public key before replacing the installed agent")?;
+        let config = AgentConfig::load(&state_dir)?;
+        Ok(Self {
+            root,
+            executable,
+            service,
+            config,
+            key,
+            _lock: lock,
+        })
+    }
+
+    fn device(&self) -> Result<Uuid> {
+        self.config
+            .device_id
+            .context("the installed agent is not enrolled")
+    }
+
+    fn pending(&self) -> Result<Option<Plan>> {
+        read_optional_json(&self.root.join(PENDING))
+    }
+
+    fn finish(&self, staging: &Path) -> Result<()> {
+        move_file(
+            &self.root.join(PENDING),
+            &staging.join("finished.json"),
+            false,
+        )?;
+        if let Err(error) = fs::remove_dir_all(staging) {
+            tracing::warn!(%error, "could not remove completed agent update staging files");
+        }
+        Ok(())
+    }
+
+    fn restart_and_confirm(&self, staging: &Path, version: &str) -> Result<u32> {
+        let device = self.device()?;
+        let attempt = Attempt {
+            id: Uuid::new_v4(),
+            version: version.to_owned(),
+        };
+        let prepared = staging.join(format!("attempt-{}.json", attempt.id));
+        ensure!(
+            winsec::publish_private_file_once(&prepared, &serde_json::to_vec(&attempt)?)?,
+            "a reconnect attempt is already staged"
+        );
+        move_file(&prepared, &staging.join(ATTEMPT), true)?;
+        service::start_registered_service(&self.service)?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        loop {
+            let status = self.service.query_status()?;
+            if status.current_state == ServiceState::Running {
+                if let Some(pid) = status.process_id {
+                    let receipt: Option<Receipt> =
+                        read_optional_json(&receipt_path(staging, attempt.id))?;
+                    if receipt.is_some_and(|receipt| receipt.matches(&attempt, device, pid)) {
+                        return Ok(pid);
+                    }
+                }
+            }
+            ensure!(
+                !matches!(
+                    status.current_state,
+                    ServiceState::Stopped | ServiceState::StopPending
+                ),
+                "the replacement service stopped before its authenticated reconnect"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "no authenticated service reconnect within 90 seconds"
+            );
+            std::thread::sleep(POLL);
+        }
+    }
+
+    fn restore(&self, plan: &Plan, staging: &Path) -> Result<u32> {
+        ensure!(
+            plan.device == self.device()?,
+            "the enrolled device changed during the replacement"
+        );
+        // The durable plan was published only after Authenticode checked these bytes.
+        // Recheck the signed digest so recovery can proceed if connectivity was lost.
+        let fallback = SignedRelease::parse(&read_bounded(
+            &staging.join(PREVIOUS_MANIFEST),
+            MAX_MANIFEST_BYTES,
+        )?)?;
+        let verified_bytes = installed_bytes(&staging.join(PREVIOUS))?;
+        fallback.verify_release(&self.key, &plan.previous.version, &verified_bytes)?;
+        ensure!(
+            fallback.release == plan.previous,
+            "the staged fallback does not match this update"
+        );
+        let installed = installed_bytes(&self.executable)?;
+        let restore = if matches_release(&installed, &plan.previous)? {
+            None
+        } else {
+            ensure!(
+                matches_release(&installed, &plan.candidate)?,
+                "the installed agent changed outside this update"
+            );
+            let path = staging.join(format!("restore-{}.exe", Uuid::new_v4()));
+            write_new(&path, &verified_bytes)?;
+            winsec::check_tree(staging, true)?;
+            Some(path)
+        };
+        stop(&self.service)?;
+        if let Some(path) = restore {
+            replace(&path, &self.executable)?;
+        }
+        ensure!(
+            matches_release(&installed_bytes(&self.executable)?, &plan.previous)?,
+            "the installed fallback did not match the verified digest"
+        );
+        self.restart_and_confirm(staging, &plan.previous.version)
+    }
+}
+
+/// Replace the installed service image with a signed candidate after a fresh policy decision.
+pub async fn apply(
+    state: &Path,
+    manifest: &Path,
+    artifact: &Path,
+    rollback_manifest: &Path,
+    rollback_artifact: &Path,
+) -> Result<()> {
+    let installation = Installation::open(state)?;
+    ensure!(
+        installation.pending()?.is_none(),
+        "an unfinished change is staged; run update-recover from the original release copy"
+    );
+    ensure!(
+        installation.service.query_status()?.current_state == ServiceState::Running,
+        "start the current registered service before replacing it"
+    );
+    let device = installation.device()?;
+    let id = Uuid::new_v4();
+    let staging = installation.root.join(id.to_string());
+    ensure!(
+        winsec::create_dir(&staging, winsec::READABLE)? == winsec::Created::New,
+        "cannot create a fresh staging directory"
+    );
+    let prepared = async {
+        copy_bounded(
+            manifest,
+            &staging.join("candidate.json"),
+            MAX_MANIFEST_BYTES,
+        )?;
+        copy_bounded(artifact, &staging.join(NEXT), MAX_WINDOWS_AGENT_BYTES)?;
+        copy_bounded(
+            rollback_manifest,
+            &staging.join(PREVIOUS_MANIFEST),
+            MAX_MANIFEST_BYTES,
+        )?;
+        copy_bounded(
+            rollback_artifact,
+            &staging.join(PREVIOUS),
+            MAX_WINDOWS_AGENT_BYTES,
+        )?;
+        winsec::check_tree(&staging, true)?;
+        let previous = update_verify::check_rollback(
+            &staging.join(PREVIOUS_MANIFEST),
+            &staging.join(PREVIOUS),
+            &installation.key,
+        )?;
+        ensure!(
+            matches_release(&installed_bytes(&installation.executable)?, &previous)?,
+            "the fallback must match the currently installed signed agent exactly"
+        );
+        let candidate = update_verify::check(
+            &staging.join("candidate.json"),
+            &staging.join(NEXT),
+            &installation.key,
+        )?;
+        match connection::observe_update_policy(&installation.config, candidate.clone())
+            .await
+            .context("cannot confirm fleet eligibility for the verified candidate")?
+        {
+            AgentUpdatePolicy::Enabled => {}
+            AgentUpdatePolicy::OrganizationPaused => {
+                bail!("the organization has paused automatic agent updates")
+            }
+            AgentUpdatePolicy::DeviceOptedOut => {
+                bail!("this device has opted out of automatic agent updates")
+            }
+        }
+        let plan = Plan {
+            id,
+            device,
+            previous,
+            candidate,
+        };
+        ensure!(
+            winsec::publish_private_file_once(
+                &installation.root.join(PENDING),
+                &serde_json::to_vec(&plan)?
+            )?,
+            "an agent replacement is already pending"
+        );
+        Ok::<_, anyhow::Error>(plan)
+    }
+    .await;
+    let plan = match prepared {
+        Ok(plan) => plan,
+        Err(error) => {
+            // No service changes occur during preparation.
+            let _ = fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+    };
+
+    let upgrade = (|| {
+        stop(&installation.service)?;
+        ensure!(
+            matches_release(&installed_bytes(&installation.executable)?, &plan.previous)?,
+            "the installed image changed while the update was prepared"
+        );
+        replace(&staging.join(NEXT), &installation.executable)?;
+        ensure!(
+            matches_release(&installed_bytes(&installation.executable)?, &plan.candidate)?,
+            "the installed candidate did not match the verified digest"
+        );
+        installation.restart_and_confirm(&staging, &plan.candidate.version)
+    })();
+    match upgrade {
+        Ok(pid) => {
+            installation.finish(&staging).context(
+                "the candidate authenticated but the recovery record could not be finalized",
+            )?;
+            println!("Installed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.candidate.version, hex::encode(plan.candidate.sha256.0), plan.device);
+            Ok(())
+        }
+        Err(upgrade) => match installation.restore(&plan, &staging) {
+            Ok(pid) => {
+                installation.finish(&staging).context(
+                    "the signed fallback authenticated but the recovery record could not be finalized",
+                )?;
+                bail!(
+                    "update failed: {upgrade:#}. Restored signed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}",
+                    plan.previous.version, hex::encode(plan.previous.sha256.0), plan.device
+                );
+            }
+            Err(fallback) => bail!(
+                "update failed: {upgrade:#}. Fallback is unconfirmed: {fallback:#}. Evidence and signed fallback remain staged at {}",
+                staging.display()
+            ),
+        },
+    }
+}
+
+/// Complete recovery of a pending or interrupted replacement from its signed fallback.
+pub fn recover(state: &Path) -> Result<()> {
+    let installation = Installation::open(state)?;
+    let plan = installation
+        .pending()?
+        .context("no pending agent replacement to recover")?;
+    let staging = installation.root.join(plan.id.to_string());
+    winsec::check_tree(&staging, true)?;
+    let pid = installation.restore(&plan, &staging)?;
+    installation.finish(&staging)?;
+    println!("Restored signed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.previous.version, hex::encode(plan.previous.sha256.0), plan.device);
+    Ok(())
+}
+
+/// Record reconnect evidence only after the installed service completes its normal handshake.
+pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
+    let root = staging_root()?;
+    let pending = root.join(PENDING);
+    if !pending.try_exists()? {
+        return Ok(());
+    }
+    winsec::check_tree(&root, true)?;
+    let Some(plan): Option<Plan> = read_optional_json(&pending)? else {
+        return Ok(());
+    };
+    if plan.device != device {
+        return Ok(());
+    }
+    let staging = root.join(plan.id.to_string());
+    let Some(attempt): Option<Attempt> = read_optional_json(&staging.join(ATTEMPT))? else {
+        return Ok(());
+    };
+    if attempt.version != AGENT_VERSION {
+        return Ok(());
+    }
+    let evidence = Receipt {
+        attempt: attempt.id,
+        device,
+        version: AGENT_VERSION.into(),
+        pid: std::process::id(),
+    };
+    // A reconnect after an SCM restart with a new process must supersede an older process's receipt.
+    crate::config::write_atomic(
+        &receipt_path(&staging, attempt.id),
+        &serde_json::to_vec(&evidence)?,
+    )
+}
+
+fn staging_root() -> Result<PathBuf> {
+    // Same protected volume as the standard installed executable, without adding state
+    // to a program folder that the enrollment installer expects to contain only the agent.
+    Ok(winsec::program_files()?.join("flyw8t-agent-update"))
+}
+
+fn receipt_path(staging: &Path, attempt: Uuid) -> PathBuf {
+    staging.join(format!("connected-{attempt}.json"))
+}
+
+fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match read_bounded(path, MAX_MANIFEST_BYTES) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    ensure!(file.metadata()?.is_file(), "expected a regular input file");
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        (1..=limit).contains(&bytes.len()),
+        "update file size is outside its limit"
+    );
+    Ok(bytes)
+}
+
+fn copy_bounded(from: &Path, to: &Path, limit: usize) -> Result<()> {
+    let bytes = read_bounded(from, limit)?;
+    write_new(to, &bytes)
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        winsec::publish_readable_file_once(path, bytes)?,
+        "an update staging file already exists"
+    );
+    Ok(())
+}
+
+fn installed_bytes(path: &Path) -> Result<Vec<u8>> {
+    read_bounded(path, MAX_WINDOWS_AGENT_BYTES)
+}
+
+fn matches_release(bytes: &[u8], expected: &Release) -> Result<bool> {
+    Ok(Release::from_artifact(expected.version.clone(), bytes)? == *expected)
+}
+
+fn stop(service: &Service) -> Result<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    let mut requested = false;
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::Running | ServiceState::Paused if !requested => {
+                service
+                    .stop()
+                    .context("stopping the registered Windows agent service")?;
+                requested = true;
+            }
+            _ => {}
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the Windows agent service did not stop within 30 seconds"
+        );
+        std::thread::sleep(POLL);
+    }
+}
+
+fn move_file(from: &Path, to: &Path, replace: bool) -> std::io::Result<()> {
+    let from = from
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let to = to.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    // SAFETY: Both paths are live, terminated UTF-16 strings.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn replace(from: &Path, to: &Path) -> Result<()> {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    loop {
+        match move_file(from, to, true) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if Instant::now() < deadline
+                    && matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+                    ) =>
+            {
+                // The SCM can report Stopped before process teardown releases the executable.
+                std::thread::sleep(POLL);
+            }
+            Err(error) => return Err(error).context("replacing the stopped Windows service image"),
+        }
+    }
+}

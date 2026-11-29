@@ -85,6 +85,21 @@ enum Command {
         #[arg(long, requires = "rollback_manifest", conflicts_with = "public_key")]
         rollback_artifact: Option<PathBuf>,
     },
+    /// Apply a signed staged update to the installed Windows agent service.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    UpdateApply {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        artifact: PathBuf,
+        #[arg(long)]
+        rollback_manifest: PathBuf,
+        #[arg(long)]
+        rollback_artifact: PathBuf,
+    },
+    /// Restore the signed fallback for an interrupted Windows service replacement.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    UpdateRecover,
     /// Pin or inspect the local Windows agent release verification key.
     #[cfg(all(windows, target_arch = "x86_64"))]
     UpdateTrust {
@@ -405,6 +420,21 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::UpdateApply {
+            manifest,
+            artifact,
+            rollback_manifest,
+            rollback_artifact,
+        } => runtime()?.block_on(flyw8t_agent::update_install::apply(
+            &state_dir,
+            &manifest,
+            &artifact,
+            &rollback_manifest,
+            &rollback_artifact,
+        )),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::UpdateRecover => flyw8t_agent::update_install::recover(&state_dir),
         #[cfg(all(windows, target_arch = "x86_64"))]
         Command::UpdateTrust { action } => {
             use flyw8t_agent::update_verify::key_pin;

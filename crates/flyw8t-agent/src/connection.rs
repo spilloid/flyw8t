@@ -259,6 +259,12 @@ impl Agent {
                 }
             };
         tracing::info!(device_id = %self.device_id, "connected");
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if crate::service::in_dispatcher() {
+            if let Err(error) = crate::update_install::record_reconnect(self.device_id) {
+                tracing::warn!(%error, "could not record updater reconnect evidence");
+            }
+        }
 
         // Exclusive use of the event stream for this session. Anything buffered while
         // disconnected is stale; the journal snapshot below supersedes it.

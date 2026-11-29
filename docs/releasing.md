@@ -51,6 +51,19 @@ flyw8t-sign update verify --public-key "$FLYW8T_RELEASE_PUBLIC_KEY" --release-ve
 
 The command prints the verified artifact name, byte count and SHA-256. Compare the digest with the upload bytes and retain Authenticode verification for that artifact. The tag workflow builds and signs its own executables. Generate a fresh manifest after any rebuild or change to the Authenticode signature.
 
+### Windows installed-service replacement
+
+Run the original release's verified agent executable from a separate directory in an elevated PowerShell. Keep the registered service running at the beginning of the procedure. Pin the release public key, and stage two plain Windows x64 release executables with matching signed manifests and distinct embedded versions. The fallback must match the currently installed executable byte for byte. An installed 0.2.0 agent needs a managed bootstrap to a marker-bearing release before this operation can use it as fallback.
+
+```powershell
+.\flyw8t-agent.exe update-apply --manifest candidate.json --artifact candidate.exe `
+  --rollback-manifest installed.json --rollback-artifact installed.exe
+```
+
+The command verifies the signed manifests, bytes, and timestamped publishers, and checks the enrolled device's current fleet policy before stopping the service. It preserves service registration and the enrollment and job state directory. After replacement it confirms that the restarted service authenticates to the enrolled server under the same device identity. The command reports the installed digest and the service process that authenticated.
+
+If replacement or reconnect fails, the command rechecks the pinned signature and previously verified fallback digest, restores that fallback, and attempts to confirm its authenticated reconnect. An interrupted or unconfirmed operation retains its signed fallback under the protected Windows Program Files folder. Use the original release's separate verified executable with `update-recover` to complete recovery. The console's Device Activity records the authenticated connection versions and fleet eligibility decision.
+
 ## Windows browser launch check
 
 The signing rehearsal runs this acceptance check on a second fresh Windows runner.

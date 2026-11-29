@@ -20,6 +20,11 @@ pub mod spent;
 pub mod terminal;
 pub mod tls;
 pub mod trust;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod update_install;
+#[cfg(all(test, not(all(windows, target_arch = "x86_64"))))]
+#[path = "update_install/receipt.rs"]
+mod update_install_receipt_tests;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 pub mod update_verify;
 #[cfg(windows)]

@@ -175,6 +175,17 @@ fn with_security_attributes<T>(
 /// destination existed, including when another writer published it first.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn publish_private_file_once(path: &Path, bytes: &[u8]) -> Result<bool> {
+    publish_protected_file_once(path, bytes, PRIVATE)
+}
+
+/// Publish a protected executable image that the attended helper's Windows user can run.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn publish_readable_file_once(path: &Path, bytes: &[u8]) -> Result<bool> {
+    publish_protected_file_once(path, bytes, READABLE)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn publish_protected_file_once(path: &Path, bytes: &[u8], sddl: &str) -> Result<bool> {
     use std::fs::{self, File};
     use std::io::Write;
     use std::os::windows::io::FromRawHandle;
@@ -186,7 +197,7 @@ pub(crate) fn publish_private_file_once(path: &Path, bytes: &[u8]) -> Result<boo
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let source = wide(temporary.as_os_str());
     let destination = wide(path.as_os_str());
-    let mut file = with_security_attributes(PRIVATE, |attrs| {
+    let mut file = with_security_attributes(sddl, |attrs| {
         // SAFETY: the path is NUL-terminated, attrs lives through the call, and the handle is checked.
         let handle = unsafe {
             CreateFileW(
@@ -211,7 +222,7 @@ pub(crate) fn publish_private_file_once(path: &Path, bytes: &[u8]) -> Result<boo
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        check_private_file(&temporary)?;
+        check_entry(&temporary, sddl == READABLE, false)?;
         // SAFETY: both paths are NUL-terminated. Omitting replace and copy flags makes this
         // a no-replace rename in the checked directory, including against competing writers.
         if unsafe {

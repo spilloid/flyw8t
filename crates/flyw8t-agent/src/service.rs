@@ -124,13 +124,23 @@ pub fn install(state_dir: &std::path::Path, source: impl std::io::Read) -> Resul
 pub fn resume_installation() -> Result<()> {
     let exe = install_path()?;
     let state_dir = crate::config::default_state_dir()?;
+    let service = open_standard_service(&exe, &state_dir, ServiceAccess::CHANGE_CONFIG)?;
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => configure_and_start(&service),
+        ServiceState::StartPending | ServiceState::Running => Ok(()),
+        _ => anyhow::bail!("the {SERVICE_NAME} service is busy or paused; check Windows Services"),
+    }
+}
+
+pub(crate) fn open_standard_service(
+    exe: &std::path::Path,
+    state_dir: &std::path::Path,
+    extra: ServiceAccess,
+) -> Result<Service> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         SERVICE_NAME,
-        ServiceAccess::QUERY_CONFIG
-            | ServiceAccess::QUERY_STATUS
-            | ServiceAccess::CHANGE_CONFIG
-            | ServiceAccess::START,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START | extra,
     )?;
     let config = service.query_config()?;
     let expected = [
@@ -152,11 +162,7 @@ pub fn resume_installation() -> Result<()> {
     );
     crate::winsec::check_tree(exe.parent().context("install path has no folder")?, true)?;
     anyhow::ensure!(exe.is_file(), "the installed agent executable is missing");
-    match service.query_status()?.current_state {
-        ServiceState::Stopped => configure_and_start(&service),
-        ServiceState::StartPending | ServiceState::Running => Ok(()),
-        _ => anyhow::bail!("the {SERVICE_NAME} service is busy or paused; check Windows Services"),
-    }
+    Ok(service)
 }
 
 fn matches_command_line(command: &OsStr, expected: &[&OsStr]) -> Result<bool> {
@@ -199,6 +205,10 @@ fn configure_and_start(service: &Service) -> Result<()> {
     })?;
     // Also when the service stops itself with an error (exit code 1), not only when it crashes.
     service.set_failure_actions_on_non_crash_failures(true)?;
+    start_registered_service(service)
+}
+
+pub(crate) fn start_registered_service(service: &Service) -> Result<()> {
     match service.start::<OsString>(&[]) {
         Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1056) => Ok(()),
         result => result.context("starting the service"),
@@ -244,6 +254,11 @@ pub fn run_dispatcher(state_dir: PathBuf) -> Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
         .context("starting service dispatcher")?;
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn in_dispatcher() -> bool {
+    STATE_DIR.get().is_some()
 }
 
 define_windows_service!(ffi_service_main, service_main);

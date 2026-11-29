@@ -506,3 +506,11 @@ The subsequent native run measured Windows reporting logoff after the first obse
 An independent synthetic desktop actor reproduced the early unavailable result without issuing sign-out through PowerShell. The final candidate fences writer claims, input, and lease renewals as soon as the participant link closes, then waits up to ten seconds for Windows to confirm the original desktop ended. A waiting attachment can receive the verified result without becoming writable. An independent same-family review checked that the server and browser handle an end result before Ready.
 
 The enrolled Windows lab passed the same independent sign-out with agent SHA-256 `b464ce43748d0b41445a24d5c3c0c22c8508956e81601cd1bd34766b149a8fb4` and server SHA-256 `b3c05416d32534dd8c711fd81103cb3e51f4da51ec67a4bd55db13825cb9b419`. The browser showed **Windows desktop locked or changed**, the old authenticated route returned HTTP 404, and a trusted keystroke emitted no new input frames. The durable audit for session `d7776e02-9619-478f-a223-ec837541e226` records consent before start and a confirmed `user_session_ended` outcome. Switching the active desktop user and installing during an employee meeting remain open on AnchorDesk #10209.
+
+## Staged signed Windows service replacement, 2026-11-29
+
+The local updater verifies the installed image against its signed fallback, prepares a newer signed candidate, and checks current fleet policy. It records the recovery plan before stopping the registered service. The restarted service records an authenticated reconnect for the exact device, version, process, and update attempt. A failed trial restores the earlier verified image. The recovery command can restore the protected fallback after an interruption.
+
+Workspace formatting, Windows GNU x64 Clippy, and the Windows agent cross-build passed on 10t7. The unsigned diagnostic executable SHA-256 was `f8ee1781b8549717340755af89e8d20e48866f7760aa7e0c79fce07b4f15d9e8`. The reconnect receipt regression passed in a Linux scratch crate using the same matcher. Removing the matching device requirement failed the regression. Restoring the check passed again.
+
+Native replacement and rollback with two publisher-signed builds, automatic update delivery, and offline catch-up remain open on AnchorDesk #10212.
