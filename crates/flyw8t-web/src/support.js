@@ -456,6 +456,13 @@
   function connect() {
     delayedHint('Waiting for the support server. Check your network connection.');
     ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`);
+    if (control && role === 'participant') {
+      const allow = $('allow');
+      allow.disabled = ws.readyState !== WebSocket.OPEN;
+      ws.onopen = () => {
+        if (!ended) allow.disabled = false;
+      };
+    }
     ws.onmessage = async (event) => {
       if (ended) return;
       const msg = JSON.parse(event.data);
@@ -492,6 +499,7 @@
       if (ended || allow.disabled) return;
       if (control) {
         // No picker here: the helper captures, after its own consent.
+        if (ws?.readyState !== WebSocket.OPEN) return;
         allow.disabled = true;
         send({ type: 'approve' });
         return;

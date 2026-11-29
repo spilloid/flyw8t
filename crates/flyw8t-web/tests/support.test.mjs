@@ -23,7 +23,7 @@ const commitOf = async (d) => sha(`flyw8t-sas-commit-v1|${SID}|${await sha(d)}`)
 
 // A page with support.js loaded. `localDer` is this browser's certificate, `remoteDer` the
 // one the other end presents over DTLS.
-async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, beforeRemote, newCanvas, post }) {
+async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, initialSocketState = 1, beforeRemote, newCanvas, post }) {
   const els = new Map();
   const el = (id) => {
     if (!els.has(id)) {
@@ -46,7 +46,7 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
   let rejectPicker;
   class WebSocket {
     static OPEN = 1;
-    constructor() { this.readyState = 1; this.sent = []; sockets.push(this); }
+    constructor() { this.readyState = initialSocketState; this.sent = []; sockets.push(this); }
     send(x) { this.sent.push(JSON.parse(x)); }
   }
   class RTCPeerConnection {
@@ -714,6 +714,21 @@ test('control session: Allow consents without a picker, then offers the helper',
   assert.equal(p.peers.length, 0);
   await p.recv({ type: 'ended', state: 'closed', label: 'Ended' });
   assert.equal(p.el('helper-box').hidden, true);
+});
+
+test('control session: Allow requires a connected support socket and a fresh click', async () => {
+  const p = await page({ role: 'participant', localDer: der('p'), remoteDer: der('t'), control: true, initialSocketState: 0 });
+  assert.equal(p.el('allow').disabled, true);
+  await p.el('allow').click();
+  assert.equal(p.sent('approve').length, 0);
+
+  p.ws.readyState = 1;
+  p.ws.onopen();
+  assert.equal(p.el('allow').disabled, false);
+  assert.equal(p.sent('approve').length, 0);
+  await p.el('allow').click();
+  await p.el('allow').click();
+  assert.equal(p.sent('approve').length, 1);
 });
 
 test('control session: Cancel ends the session even if the helper was already allowed', async () => {
