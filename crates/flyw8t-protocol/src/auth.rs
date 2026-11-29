@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub const NONCE_LEN: usize = 32;
 
 const UPDATE_POLICY_DOMAIN: &[u8] = b"flyw8t/agent-update-policy/v1\0";
+const UPDATE_BUNDLE_DOMAIN: &[u8] = b"flyw8t/agent-update-bundle/v1\0";
 const AUTH_DOMAIN: &[u8] = b"flyw8t/agent-auth/v1\0";
 const ENROLL_DOMAIN: &[u8] = b"flyw8t/agent-enroll/v1\0";
 
@@ -32,6 +33,17 @@ pub fn agent_update_policy_message(nonce: &[u8], device_id: Uuid, candidate: &Re
     m.extend_from_slice(device_id.as_bytes());
     m.extend_from_slice(&release);
     m
+}
+
+/// Request the approved Windows update through the authenticated enrollment origin.
+pub fn agent_update_bundle_message(nonce: &[u8], device_id: Uuid, installed: &str) -> Vec<u8> {
+    let mut message =
+        Vec::with_capacity(UPDATE_BUNDLE_DOMAIN.len() + nonce.len() + 16 + installed.len());
+    message.extend_from_slice(UPDATE_BUNDLE_DOMAIN);
+    message.extend_from_slice(nonce);
+    message.extend_from_slice(device_id.as_bytes());
+    message.extend_from_slice(installed.as_bytes());
+    message
 }
 
 /// Message a device signs during enrollment, proving it holds the private half of the public

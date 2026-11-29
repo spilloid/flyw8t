@@ -95,6 +95,34 @@ impl RawAgent {
         raw
     }
 
+    async fn request_update(&mut self, device_id: Uuid, key: &DeviceKey) -> AgentMsg {
+        let installed_version = "0.3.0";
+        let request = AgentMsg::AgentUpdateBundleRequest {
+            protocol_version: PROTOCOL_VERSION,
+            device_id,
+            installed_version: installed_version.into(),
+            signature: key.sign_b64(&auth::agent_update_bundle_message(
+                &self.nonce,
+                device_id,
+                installed_version,
+            )),
+        };
+        self.send(&request).await;
+        request
+    }
+
+    async fn update_reply_without_bytes(&mut self) -> ServerMsg {
+        let frame = tokio::time::timeout(Duration::from_secs(5), self.ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(reply) = frame else {
+            panic!("received unexpected update bytes");
+        };
+        serde_json::from_str(reply.as_str()).unwrap()
+    }
+
     /// Next message that is not unrelated noise.
     async fn expect_offer(&mut self) -> Uuid {
         loop {
@@ -2396,5 +2424,202 @@ async fn the_client_address_comes_through_a_trusted_proxy_only() {
         StatusCode::TOO_MANY_REQUESTS,
         "another client is not throttled"
     );
+    server.stop().await;
+}
+
+#[path = "../../flyw8t-protocol/tests/support/agent_update.rs"]
+mod update_fixture;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn approved_update_fetch_binds_enrollment_policy_and_immutable_release() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use flyw8t_agent::{connection::fetch_approved_windows_update, AgentConfig};
+    use flyw8t_protocol::agent_update::{
+        Release, SignedRelease, MANIFEST_NAME, UPDATE_CHUNK_BYTES,
+    };
+    use flyw8t_protocol::trust::Bytes;
+    use flyw8t_server::agent_update_release::ApprovedRelease;
+
+    let release_dir = tempfile::tempdir().unwrap();
+    let mut artifact = update_fixture::versioned_image("0.3.1");
+    artifact.resize(UPDATE_CHUNK_BYTES + 1, 0);
+    let release = Release::from_artifact("0.3.1".into(), &artifact).unwrap();
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key().to_bytes();
+    let manifest = SignedRelease {
+        signature: Bytes(signer.sign(&release.signing_bytes()).to_bytes().to_vec()),
+        release: release.clone(),
+    };
+    let image_path = release_dir.path().join(release.artifact_name().unwrap());
+    std::fs::write(&image_path, &artifact).unwrap();
+    std::fs::write(
+        release_dir.path().join(MANIFEST_NAME),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let digest = hex::encode(release.sha256.0);
+    let key_hex = hex::encode(key);
+    let directory = release_dir.path();
+    assert!(ApprovedRelease::load(directory, "0.3.2", &digest, &key_hex).is_err());
+    assert!(ApprovedRelease::load(directory, "0.3.1", &"0".repeat(64), &key_hex).is_err());
+    assert!(ApprovedRelease::load(directory, "0.3.1", &digest, &"0".repeat(64)).is_err());
+    let approved = ApprovedRelease::load(directory, "0.3.1", &digest, &key_hex).unwrap();
+    let mut changed = artifact.clone();
+    *changed.last_mut().unwrap() = 1;
+    std::fs::write(&image_path, &changed).unwrap();
+    assert!(ApprovedRelease::load(directory, "0.3.1", &digest, &key_hex).is_err());
+
+    let server = start(flyw8t_server::config::Config {
+        approved_agent_release: Some(approved),
+        ..test_config(&fresh_database().await)
+    })
+    .await;
+    let (admin, org, agent) = enrolled(&server).await;
+    let _live = RawAgent::authenticate(&server, &agent).await;
+    wait_connected(&server, agent.device_id).await;
+    let connection = server.state.registry.current_conn(agent.device_id).unwrap();
+    let cfg = AgentConfig::load(agent.dir.path()).unwrap();
+
+    let mut raw = RawAgent::connect(&server).await;
+    let device_key = DeviceKey::load(&cfg.key_path()).unwrap();
+    let request = raw.request_update(agent.device_id, &device_key).await;
+    let offered = ServerMsg::AgentUpdateBundle {
+        manifest: Some(manifest.clone()),
+    };
+    assert_eq!(raw.update_reply_without_bytes().await, offered);
+    let mut mismatched = release.clone();
+    mismatched.size_bytes -= 1;
+    raw.send(&AgentMsg::AgentUpdateBundleAccept {
+        candidate: mismatched,
+    })
+    .await;
+    assert!(matches!(
+        raw.update_reply_without_bytes().await,
+        ServerMsg::Refused {
+            code: RefusalCode::BadMessage,
+            ..
+        },
+    ));
+    let mut replay = RawAgent::connect(&server).await;
+    replay.send(&request).await;
+    assert!(matches!(
+        next(&mut replay.ws).await,
+        ServerMsg::Refused {
+            code: RefusalCode::AuthFailed,
+            ..
+        },
+    ));
+    assert!(fetch_approved_windows_update(&cfg, "0.3.0", &[6; 32])
+        .await
+        .is_err());
+    assert!(fetch_approved_windows_update(&cfg, "0.3.1", &key)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(fetch_approved_windows_update(&cfg, "0.3.2", &key)
+        .await
+        .unwrap()
+        .is_none());
+
+    let mut held = RawAgent::connect(&server).await;
+    held.request_update(agent.device_id, &device_key).await;
+    assert_eq!(held.update_reply_without_bytes().await, offered);
+    let duplicate = fetch_approved_windows_update(&cfg, "0.3.0", &key).await;
+    assert!(
+        matches!(duplicate, Err(error)
+            if error.downcast_ref::<flyw8t_agent::Fatal>().is_none()
+                && error.to_string().contains("RateLimited")),
+        "a held offer must reserve the only slot for that device",
+    );
+
+    sqlx::query("UPDATE organizations SET automatic_agent_updates = false WHERE id = $1")
+        .bind(org)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let accept = AgentMsg::AgentUpdateBundleAccept {
+        candidate: release.clone(),
+    };
+    held.send(&accept).await;
+    assert_eq!(
+        held.update_reply_without_bytes().await,
+        ServerMsg::AgentUpdateBundle { manifest: None },
+    );
+    sqlx::query("UPDATE organizations SET automatic_agent_updates = true WHERE id = $1")
+        .bind(org)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
+    let received = fetch_approved_windows_update(&cfg, "0.3.0", &key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.manifest, manifest);
+    assert_eq!(received.artifact, artifact);
+    sqlx::query("UPDATE devices SET agent_updates_opt_out = true WHERE id = $1")
+        .bind(agent.device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    assert!(fetch_approved_windows_update(&cfg, "0.3.0", &key)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE organizations SET automatic_agent_updates = false WHERE id = $1")
+        .bind(org)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    assert!(fetch_approved_windows_update(&cfg, "0.3.0", &key)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        server.state.registry.current_conn(agent.device_id),
+        Some(connection)
+    );
+    sqlx::query("UPDATE organizations SET automatic_agent_updates = true WHERE id = $1")
+        .bind(org)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE devices SET agent_updates_opt_out = false WHERE id = $1")
+        .bind(agent.device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let mut revoked = RawAgent::connect(&server).await;
+    revoked.request_update(agent.device_id, &device_key).await;
+    assert_eq!(revoked.update_reply_without_bytes().await, offered);
+    sqlx::query("UPDATE device_credentials SET revoked_at = now() WHERE device_id = $1")
+        .bind(agent.device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    revoked.send(&accept).await;
+    assert!(matches!(
+        revoked.update_reply_without_bytes().await,
+        ServerMsg::Refused {
+            code: RefusalCode::Revoked,
+            ..
+        },
+    ));
+    assert!(matches!(
+        fetch_approved_windows_update(&cfg, "0.3.0", &key).await,
+        Err(error) if error.downcast_ref::<flyw8t_agent::Fatal>().is_some(),
+    ));
+    let activity = admin
+        .get(&server, &format!("/devices/{}/activity", agent.device_id))
+        .await;
+    for label in [
+        "Fleet policy allowed signed update delivery",
+        "Update delivery blocked by device opt-out",
+        "Update delivery blocked by organization policy",
+    ] {
+        assert!(activity.body.contains(label), "missing activity: {label}");
+    }
+    assert!(activity.body.contains("0.3.1"));
     server.stop().await;
 }

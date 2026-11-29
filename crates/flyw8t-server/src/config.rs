@@ -52,6 +52,8 @@ pub struct Config {
     /// Links to the operator's other products, shown in the console frame (`FLYW8T_FAMILY_LINKS`). Links only:
     /// nothing is fetched from them and no sign-in is shared.
     pub family_links: Vec<FamilyLink>,
+    /// Optional immutable release selected by the deployment operator for agent delivery.
+    pub approved_agent_release: Option<crate::agent_update_release::ApprovedRelease>,
 }
 
 /// `host`, `host:port` or `[v6]:port`, with no user name: what may follow `https://` in a family link.
@@ -162,7 +164,26 @@ impl Config {
             (Some(issuer),Some(client_id),Some(client_secret)) => Some(crate::oidc::OidcConfig { issuer,client_id,client_secret }),
             _ => bail!("set all FLYW8T_OIDC_ISSUER, FLYW8T_OIDC_CLIENT_ID and FLYW8T_OIDC_CLIENT_SECRET, or none"),
         };
+        let approved_agent_release = match (
+            var("FLYW8T_AGENT_UPDATE_RELEASE_DIRECTORY"),
+            var("FLYW8T_AGENT_UPDATE_RELEASE_VERSION"),
+            var("FLYW8T_AGENT_UPDATE_RELEASE_SHA256"),
+            var("FLYW8T_AGENT_UPDATE_RELEASE_PUBLIC_KEY"),
+        ) {
+            (None, None, None, None) => None,
+            (Some(directory), Some(version), Some(sha256), Some(key)) => Some(
+                crate::agent_update_release::ApprovedRelease::load(
+                    &PathBuf::from(directory),
+                    &version,
+                    &sha256,
+                    &key,
+                )
+                .context("loading the approved Windows agent release")?,
+            ),
+            _ => bail!("set all four FLYW8T_AGENT_UPDATE_RELEASE_* variables, or none"),
+        };
         let cfg = Self {
+            approved_agent_release,
             oidc,
             database_url,
             bind,
@@ -248,6 +269,7 @@ impl Config {
             field_key: None,
             script_checks: true,
             family_links: Vec::new(),
+            approved_agent_release: None,
         }
     }
 

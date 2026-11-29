@@ -10,6 +10,7 @@
 #![allow(clippy::type_complexity)]
 
 mod agent_update_policy;
+pub mod agent_update_release;
 pub mod api;
 pub mod audit;
 pub mod auth;

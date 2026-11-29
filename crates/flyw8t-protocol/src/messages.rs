@@ -1,6 +1,7 @@
-//! Message envelopes. Every message is one JSON text frame tagged by `type`.
+//! Message envelopes use JSON text frames tagged by `type`. Approved update transfers
+//! carry bounded binary frames after a dedicated handshake.
 
-use crate::agent_update::Release;
+use crate::agent_update::{Release, SignedRelease};
 use crate::catalog::Action;
 use crate::inventory::InventoryReport;
 use crate::script::WindowsExecutionAccount;
@@ -44,6 +45,11 @@ pub enum ServerMsg {
     },
     /// Fresh organization/device policy observation for a one-shot update preflight.
     AgentUpdatePolicyResult { policy: AgentUpdatePolicy },
+    /// Current approved release, when this enrolled device is eligible. A separate accept message
+    /// must echo the signed release metadata before any binary update frames follow.
+    AgentUpdateBundle { manifest: Option<SignedRelease> },
+    /// End marker for an accepted release transfer. The receiver checks the signed size and digest.
+    AgentUpdateBundleComplete,
     /// Trust-list versions (ADR-0015 section 7): the whole chain for a request made before authenticating, or the
     /// versions after the one the agent holds. The agent verifies every one; the server is only the courier.
     TrustUpdate {
@@ -190,6 +196,17 @@ pub enum AgentMsg {
         protocol_version: u32,
         device_id: Uuid,
         signature: String,
+        candidate: Release,
+    },
+    /// Open a one-shot update fetch without replacing the live device connection.
+    AgentUpdateBundleRequest {
+        protocol_version: u32,
+        device_id: Uuid,
+        installed_version: String,
+        signature: String,
+    },
+    /// Accepted release identity on a dedicated, already authenticated update socket.
+    AgentUpdateBundleAccept {
         candidate: Release,
     },
     /// Ask for trust-list versions: before authenticating, the whole chain (enrollment, `trust pin`); after, the

@@ -14,6 +14,12 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub(crate) enum CandidateSource {
+    DeviceReported,
+    ApprovedReleaseOffer,
+    ApprovedRelease,
+}
+
 /// Take an effective policy observation for the device credential that just proved possession.
 pub(crate) async fn observe(
     db: &PgPool,
@@ -22,6 +28,7 @@ pub(crate) async fn observe(
     key: &[u8],
     candidate: &Release,
     client_ip: &str,
+    source: CandidateSource,
 ) -> sqlx::Result<Option<AgentUpdatePolicy>> {
     let mut tx = db.begin().await?;
     // Serialize the policy observation and its audit entry with fleet policy and credential changes.
@@ -46,11 +53,29 @@ pub(crate) async fn observe(
         (true, true) => AgentUpdatePolicy::DeviceOptedOut,
         (true, false) => AgentUpdatePolicy::Enabled,
     };
-    let event = Audit::device(device, &hostname, "device.agent_update_preflight")
+    // A successful offer is only provisional. Record authorization when bytes can actually
+    // follow, and record a policy denial at either check.
+    if matches!(&source, CandidateSource::ApprovedReleaseOffer)
+        && policy == AgentUpdatePolicy::Enabled
+    {
+        tx.commit().await?;
+        return Ok(Some(policy));
+    }
+    let (action, detail) = match source {
+        CandidateSource::DeviceReported => (
+            "device.agent_update_preflight",
+            json!({ "policy": policy, "device_reported_candidate": candidate }),
+        ),
+        CandidateSource::ApprovedReleaseOffer | CandidateSource::ApprovedRelease => (
+            "device.agent_update_delivery",
+            json!({ "policy": policy, "approved_candidate": candidate }),
+        ),
+    };
+    let event = Audit::device(device, &hostname, action)
         .org(org)
         .target("device", device)
         .ip(client_ip)
-        .detail(json!({ "policy": policy, "device_reported_candidate": candidate }));
+        .detail(detail);
     let event = if policy == AgentUpdatePolicy::Enabled {
         event
     } else {

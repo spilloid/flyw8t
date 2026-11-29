@@ -10,9 +10,11 @@ use crate::journal::{Accept, Journal, ScriptRef};
 use crate::script::Policy;
 use crate::spent::Spent;
 use crate::trust::{Pin, Pinned, Trust};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
-use flyw8t_protocol::agent_update::Release;
+use flyw8t_protocol::agent_update::{
+    Release, SignedRelease, MAX_MANIFEST_BYTES, UPDATE_CHUNK_BYTES,
+};
 use flyw8t_protocol::messages::{
     AgentMsg, DeviceFacts, ExecOutcome, Finished, JobPhase, JobReport, NotAccepted, RefusalCode,
     ServerMsg,
@@ -896,6 +898,103 @@ fn session_err(e: SessionError) -> anyhow::Error {
     }
 }
 
+/// Update bytes authenticated with an independently provisioned release key. Windows
+/// staging still applies native Authenticode, fallback, and service policy checks.
+pub struct DownloadedUpdate {
+    pub manifest: SignedRelease,
+    pub artifact: Vec<u8>,
+}
+
+/// Fetch the one approved Windows release from the existing authenticated enrollment origin.
+pub async fn fetch_approved_windows_update(
+    cfg: &AgentConfig,
+    installed_version: &str,
+    trusted_key: &[u8; 32],
+) -> Result<Option<DownloadedUpdate>> {
+    let device_id = cfg.device_id.context("agent is not enrolled")?;
+    let key = DeviceKey::load(&cfg.key_path())?;
+    let tls = crate::tls::client_config(cfg.ca_cert_pem.as_deref())?;
+    let mut ws = connect(&cfg.ws_url()?, tls).await?;
+    let nonce = expect_challenge(&mut ws).await.map_err(session_err)?;
+    let message = auth::agent_update_bundle_message(&nonce, device_id, installed_version);
+    send(
+        &mut ws,
+        &AgentMsg::AgentUpdateBundleRequest {
+            protocol_version: PROTOCOL_VERSION,
+            device_id,
+            installed_version: installed_version.into(),
+            signature: key.sign_b64(&message),
+        },
+    )
+    .await?;
+    let manifest = match recv(&mut ws, HANDSHAKE_TIMEOUT)
+        .await
+        .map_err(session_err)?
+    {
+        ServerMsg::AgentUpdateBundle {
+            manifest: Some(manifest),
+        } => manifest,
+        ServerMsg::AgentUpdateBundle { manifest: None } => return Ok(None),
+        ServerMsg::Refused { code, message } => return Err(session_err(refusal(code, message))),
+        _ => bail!("the enrolled server did not return an approved agent release"),
+    };
+    ensure!(
+        serde_json::to_vec(&manifest)?.len() <= MAX_MANIFEST_BYTES,
+        "update manifest exceeds the size limit"
+    );
+    manifest.verify_newer_metadata(trusted_key, installed_version)?;
+    send(
+        &mut ws,
+        &AgentMsg::AgentUpdateBundleAccept {
+            candidate: manifest.release.clone(),
+        },
+    )
+    .await?;
+    let Some(artifact) = read_update_bytes(&mut ws, manifest.release.size_bytes as usize).await?
+    else {
+        return Ok(None);
+    };
+    manifest.verify(trusted_key, installed_version, &artifact)?;
+    Ok(Some(DownloadedUpdate { manifest, artifact }))
+}
+
+async fn read_update_bytes(ws: &mut Ws, size: usize) -> Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::with_capacity(size);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while let Some(frame) = ws.next().await {
+            match frame? {
+                Message::Binary(chunk) => {
+                    ensure!(
+                        !chunk.is_empty()
+                            && chunk.len() <= UPDATE_CHUNK_BYTES
+                            && chunk.len() <= size - bytes.len(),
+                        "unexpected update artifact chunk size"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
+                Message::Text(text) => match serde_json::from_str::<ServerMsg>(text.as_str())? {
+                    ServerMsg::AgentUpdateBundleComplete => {
+                        ensure!(bytes.len() == size, "update ended before the signed size");
+                        return Ok(Some(bytes));
+                    }
+                    ServerMsg::AgentUpdateBundle { manifest: None } if bytes.is_empty() => {
+                        return Ok(None)
+                    }
+                    ServerMsg::Refused { code, message } => {
+                        return Err(session_err(refusal(code, message)))
+                    }
+                    _ => bail!("unexpected response while downloading the approved update"),
+                },
+                Message::Ping(_) | Message::Pong(_) => {}
+                _ => bail!("unexpected frame while downloading the approved update"),
+            }
+        }
+        bail!("update ended before the completion message")
+    })
+    .await
+    .context("approved agent release transfer timed out")?
+}
+
 /// Read effective fleet policy for a locally verified candidate over a one-shot connection.
 pub async fn observe_update_policy(
     cfg: &AgentConfig,
@@ -970,8 +1069,9 @@ async fn expect_challenge(ws: &mut Ws) -> Result<Vec<u8>, SessionError> {
 }
 
 async fn recv(ws: &mut Ws, timeout: Duration) -> Result<ServerMsg, SessionError> {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let frame = tokio::time::timeout(timeout, ws.next())
+        let frame = tokio::time::timeout_at(deadline, ws.next())
             .await
             .context("timed out waiting for the server")?
             .context("server closed the connection")??;

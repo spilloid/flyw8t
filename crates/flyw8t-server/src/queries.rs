@@ -294,6 +294,7 @@ pub async fn device_activity(
                     CASE a.action
                          WHEN 'device.agent_update_policy' THEN a.action || '.' || (a.detail->>'to_opted_out')
                          WHEN 'device.agent_update_preflight' THEN a.action || '.' || (a.detail->>'policy')
+                         WHEN 'device.agent_update_delivery' THEN a.action || '.' || (a.detail->>'policy')
                          WHEN 'device.background_terminal_policy.result' THEN
                              CASE WHEN a.detail->>'status' IN ('enabled', 'disabled') AND a.outcome = 'success'
                                   THEN a.action || '.' || (a.detail->>'status') ELSE a.action END
@@ -315,6 +316,7 @@ pub async fn device_activity(
                     CASE a.action
                          WHEN 'device.connect' THEN a.detail->>'agent_version'
                          WHEN 'device.agent_update_preflight' THEN a.detail->'device_reported_candidate'->>'version'
+                         WHEN 'device.agent_update_delivery' THEN a.detail->'approved_candidate'->>'version'
                          END AS reported_version
                FROM audit_events a JOIN scoped_device d ON a.target_id = d.id
               WHERE a.target_type = 'device' AND (
@@ -399,6 +401,15 @@ pub async fn device_activity(
                     }
                     "device.agent_update_preflight.device_opted_out" => {
                         "Update preflight blocked by device opt-out"
+                    }
+                    "device.agent_update_delivery.enabled" => {
+                        "Fleet policy allowed signed update delivery"
+                    }
+                    "device.agent_update_delivery.organization_paused" => {
+                        "Update delivery blocked by organization policy"
+                    }
+                    "device.agent_update_delivery.device_opted_out" => {
+                        "Update delivery blocked by device opt-out"
                     }
                     "device.revoke" => "Device credential revoked",
                     "device.retire" => "Device retired",

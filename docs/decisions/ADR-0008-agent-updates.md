@@ -57,6 +57,23 @@ Device Activity shows the agent-reported candidate version alongside the preflig
 
 For rollback readiness, run the installed agent's `update-check` with `--rollback-manifest` and `--rollback-artifact` together. The saved release key must verify both pairs. The fallback must match the running version exactly and pass the same executable, digest, publisher and timestamp checks as the upgrade candidate. Supply the original signed fallback executable and its own manifest. The command reports verification of the local files at the time of the check.
 
+## Approved release delivery
+
+The control plane can serve one approved Windows x64 release through the existing agent WebSocket. Set these four variables together on the server.
+
+| Setting | Value |
+| --- | --- |
+| `FLYW8T_AGENT_UPDATE_RELEASE_DIRECTORY` | Absolute directory containing the original release executable and `flyw8t-agent-windows-x64-update.json` |
+| `FLYW8T_AGENT_UPDATE_RELEASE_VERSION` | Approved numeric release version, such as `0.3.1` |
+| `FLYW8T_AGENT_UPDATE_RELEASE_SHA256` | Independently verified SHA-256 of the approved executable |
+| `FLYW8T_AGENT_UPDATE_RELEASE_PUBLIC_KEY` | Public Ed25519 release key obtained from the release operator |
+
+Promote the exact original `flyw8t-agent-vX.Y.Z-x86_64-pc-windows-msvc.exe` after verifying its publisher, timestamp, embedded version, and offline-signed manifest. Put the verified files in a read-only deployment directory. The server checks the manifest against the separately configured version, digest and key and snapshots the exact verified bytes at startup. The agent's release pin is provisioned independently. Changing the approved release requires a server configuration rollout. Leave the four variables unset when no release is approved.
+
+The fetch uses a dedicated socket to the enrolled origin. The device proves possession of its active enrollment key, and the server records its current organization and device policy for that exact release. An eligible device checks the signed manifest against its own release key and installed version before accepting the exact release identity and receiving bounded binary frames. The server rechecks the active enrollment and fleet policy after that acceptance and before sending bytes. It reserves room for one transfer per device and returns a retryable notification while the transfer slots are busy. The fetch verifies the exact byte count, digest, and embedded version. The delivery audit records the eligibility decision. The replacement receipt and authenticated reconnect establish the installed version.
+
+The Windows service still needs to connect delivery to protected staging, native publisher verification, and authenticated service replacement. The controller needs to defer restarts during active jobs and technician sessions and handle interrupted replacement recovery. The managed bootstrap still provisions the trusted key and exact signed baseline for old endpoints.
+
 ## Fleet policy
 
 When the signed updater ships, automatic updates are enabled by default for enrolled agents that support it. An eligible agent receives the approved release as its rollout cohort opens and the device checks in. Its enrollment and job journal carry forward. An update waits for active jobs and technician sessions to finish before restarting the agent.

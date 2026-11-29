@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_WINDOWS_AGENT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024;
+pub const UPDATE_CHUNK_BYTES: usize = 256 * 1024;
 pub const MANIFEST_NAME: &str = "flyw8t-agent-windows-x64-update.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +49,8 @@ pub enum Error {
     Manifest,
 }
 
-fn release_version(input: &str) -> Result<Version, Error> {
+/// Parse a numeric release version suitable for a signed Windows agent build.
+pub fn release_version(input: &str) -> Result<Version, Error> {
     let version = Version::parse(input).map_err(|_| Error::Version)?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err(Error::Version);
@@ -131,11 +133,20 @@ impl SignedRelease {
         installed_version: &str,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let version = self.verify_metadata(trusted_key)?;
-        if version <= release_version(installed_version)? {
+        self.verify_newer_metadata(trusted_key, installed_version)?;
+        self.verify_artifact(bytes)
+    }
+
+    /// Check the signed version, digest and download size before requesting bytes.
+    pub fn verify_newer_metadata(
+        &self,
+        trusted_key: &[u8],
+        installed_version: &str,
+    ) -> Result<(), Error> {
+        if self.verify_metadata(trusted_key)? <= release_version(installed_version)? {
             return Err(Error::NotNewer);
         }
-        self.verify_artifact(bytes)
+        Ok(())
     }
 
     /// Check that the staged bytes belong to the exact release selected for publication.
