@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- Bind Windows support helper consent to the named local window and close the helper session when that window, Windows logon, or desktop changes.
 - Open PowerShell in the browser through an opted-in Windows agent. The terminal verifies the LocalSystem account, supports Ctrl+C and prompt replies, and can reattach to the same process after a brief disconnect.
 - Request an attended PowerShell terminal under the signed-in Windows user's account. The person at the device approves the request and can end it locally. The agent fences input while Windows confirms sign-out and sends the outcome to the browser and Device Activity.
 - Record background terminal lifecycle in Device Activity and expose scoped, read-only lifecycle status in MCP.

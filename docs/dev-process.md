@@ -535,6 +535,12 @@ An isolated console can use a local Windows template with a required SHA-256 pin
 
 Formatting and server Clippy passed on 10t7. The loader refused incomplete settings, bad digests, oversized debug images, and invalid agent bytes. The 8.5 MB optimized Windows lab image with SHA-256 `3266cf4d70e49090bcd56dd9f482de1d590dd33b043b16ad0b5e1fbe2d5ccbeb` passed as 0.3.0 and was refused as 0.3.1. This unsigned fixture tested the packaging input checks. The protected candidate signing and PCB-backed managed Intune assignment remain open.
 
+## Windows helper consent boundary, 2026-11-29
+
+The helper names the foreground application window before asking for control consent. It checks the native window, process, Windows logon, and ordinary interactive console, and closes the helper session when that approved context changes. The browser screen-sharing flow continues to use its separate consent.
+
+Six helper tests and Clippy passed on Linux. Windows GNU all-target Clippy and linking passed on 10t7. The built lab helper SHA-256 was `4c309dc7640e2db30cf8e7da8fff044db53c0d9a1c0399f76a52219f9d8fd7fa`. Removing periodic context validation made the revocation test time out. The native Windows prompt, capture, transport, and input still need live acceptance on AnchorDesk #10211.
+
 ## Signed bundle queue on reconnect, 2026-11-29
 
 An elevated administrator can stage a signed bundle in the agent's protected local queue. The authenticated Windows service checks it through a bounded background worker and launches only the verified local controller. Current fleet eligibility is checked before the queued record becomes the durable replacement and recovery record. A started attempt consumes its queue, and offline or paused endpoints retain the staged bundle.

@@ -207,13 +207,31 @@ impl ConsentRequest {
         } else {
             "see your screen"
         };
+        self.dialog_text(what, "")
+    }
+
+    /// Names the local window before asking the participant to grant access.
+    #[cfg(windows)]
+    pub fn dialog_for_window(&self, title: &str, executable: &str) -> (String, String) {
+        let title = shown(title, 160);
+        let executable = shown(executable, 80);
+        self.dialog_text(
+            "view and control the selected window",
+            &format!(
+                "\n\nSelected window: {title}\nApplication: {executable}\n\n\
+                 Keep this window in front. Changing windows ends this session."
+            ),
+        )
+    }
+
+    fn dialog_text(&self, what: &str, scope: &str) -> (String, String) {
         let org = if self.organization.is_empty() {
             String::new()
         } else {
             format!("\nOrganization: {}", self.organization)
         };
         let text = format!(
-            "The server {host} asks to {what}.\n\n\
+            "The server {host} asks to {what}.{scope}\n\n\
              Only allow it if you were expecting help from {host}.\n\n\
              The server says the technician is:\n\
              {name} ({email}){org}\n\n\
@@ -234,6 +252,11 @@ pub trait Consent: Send + Sync + 'static {
     /// The session ended while the question was open: take it away. `ask` may then return
     /// anything; its answer is ignored.
     fn cancel(&self) {}
+    /// Checks whether the locally approved context still stands. The native UI
+    /// binds this to its selected window. This hook does not authorize input.
+    fn control_context_current(&self) -> bool {
+        true
+    }
 }
 
 /// How a helper session finished.
@@ -245,6 +268,8 @@ pub enum Outcome {
     Ended { state: String, label: String },
     /// The connection to the server was lost; the helper stopped everything.
     Lost,
+    /// The participant's approved window or interactive desktop changed.
+    ControlContextEnded,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,21 +368,50 @@ pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> 
             return Ok(outcome);
         }
     };
-    let answer = if allowed { "approve" } else { "decline" };
+    let context_ended = allowed && hello.control && !consent.control_context_current();
+    let answer = if allowed && !context_ended {
+        "approve"
+    } else {
+        "decline"
+    };
     tx.send(Message::text(json!({ "type": answer }).to_string()))
         .await
         .context("sending the answer")?;
-    if !allowed {
+    if !allowed || context_ended {
         let _ = tx.close().await;
-        return Ok(Outcome::Declined);
+        return Ok(if context_ended {
+            Outcome::ControlContextEnded
+        } else {
+            Outcome::Declined
+        });
     }
 
-    // Allowed. Media and input arrive in later steps; until then, follow the session.
+    let outcome = follow_session(&mut incoming, hello.control, consent.as_ref()).await;
+    if outcome == Outcome::ControlContextEnded {
+        let _ = tokio::time::timeout(Duration::from_millis(250), tx.close()).await;
+    }
+    Ok(outcome)
+}
+
+async fn follow_session<S>(incoming: &mut S, control: bool, consent: &dyn Consent) -> Outcome
+where
+    S: futures_util::Stream<Item = ServerMsg> + Unpin,
+{
+    let mut window_check = tokio::time::interval(Duration::from_millis(125));
+    window_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        match incoming.next().await {
-            Some(ServerMsg::Ended { state, label }) => return Ok(Outcome::Ended { state, label }),
-            Some(_) => {}
-            None => return Ok(Outcome::Lost),
+        tokio::select! {
+            biased;
+            _ = window_check.tick(), if control => {
+                if !consent.control_context_current() {
+                    return Outcome::ControlContextEnded;
+                }
+            }
+            message = incoming.next() => match message {
+                Some(ServerMsg::Ended { state, label }) => return Outcome::Ended { state, label },
+                Some(_) => {}
+                None => return Outcome::Lost,
+            },
         }
     }
 }
@@ -427,6 +481,47 @@ pub fn file_name_for(token: &str, server_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LocalControl(AtomicBool);
+
+    impl Consent for LocalControl {
+        fn ask(&self, _: &ConsentRequest) -> bool {
+            true
+        }
+
+        fn control_context_current(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_helper_stops_after_the_native_window_is_revoked() {
+        let consent = LocalControl(AtomicBool::new(true));
+        let mut incoming = futures_util::stream::pending();
+        let running = follow_session(&mut incoming, true, &consent);
+        let (outcome, _) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), running),
+            async {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                consent.0.store(false, Ordering::SeqCst);
+            }
+        );
+        assert_eq!(outcome.unwrap(), Outcome::ControlContextEnded);
+    }
+
+    #[tokio::test]
+    async fn unavailable_window_context_does_not_affect_view_only_sessions() {
+        let consent = LocalControl(AtomicBool::new(false));
+        let mut end = futures_util::stream::iter([ServerMsg::Ended {
+            state: "revoked".into(),
+            label: "ended".into(),
+        }]);
+        assert!(matches!(
+            follow_session(&mut end, false, &consent).await,
+            Outcome::Ended { .. }
+        ));
+    }
 
     #[test]
     fn reads_token_and_server_from_its_name() {

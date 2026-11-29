@@ -1,8 +1,13 @@
 //! `flyw8t-helper.exe`: run by the person being helped, from the support page's download.
 //! Installs nothing and stores nothing; it exits when the session ends (ADR-0012).
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use flyw8t_helper::{launch_from_file_name, Consent, ConsentRequest, Outcome};
 use std::sync::Arc;
+
+#[cfg(windows)]
+mod windows_surface;
 
 fn main() {
     let name = std::env::current_exe()
@@ -23,10 +28,13 @@ fn main() {
         Err(e) => return notify(&format!("The flyw8t helper could not start: {e}")),
     };
     let message = match rt.block_on(flyw8t_helper::run(&launch, Arc::new(Dialog::default()))) {
-        Ok(Outcome::Declined) => "You declined. Nothing was shared.".to_string(),
+        Ok(Outcome::Declined) => "Support ended before sharing began.".to_string(),
         Ok(Outcome::Ended { label, .. }) => format!("The support session has ended: {label}."),
         Ok(Outcome::Lost) => {
             "The connection to the support server was lost, so the helper stopped.".to_string()
+        }
+        Ok(Outcome::ControlContextEnded) => {
+            "The helper ended support because the selected window or desktop changed.".to_string()
         }
         Err(e) => format!("The flyw8t helper could not connect: {e:#}."),
     };
@@ -38,20 +46,53 @@ fn main() {
 struct Dialog {
     #[cfg(windows)]
     open: windows::Open,
+    #[cfg(windows)]
+    surface: std::sync::Mutex<Option<windows_surface::Surface>>,
 }
 
 impl Consent for Dialog {
     fn ask(&self, r: &ConsentRequest) -> bool {
+        #[cfg(windows)]
+        if r.control {
+            let Some(surface) = windows_surface::Surface::foreground() else {
+                return false;
+            };
+            let (window, executable) = surface.label();
+            let (title, text) = r.dialog_for_window(window, executable);
+            return self.open.ask_yes_no(&title, &text)
+                && self.surface.lock().is_ok_and(|mut selection| {
+                    *selection = Some(surface);
+                    true
+                });
+        }
+
         let (title, text) = r.dialog();
         #[cfg(windows)]
         return self.open.ask_yes_no(&title, &text);
         #[cfg(not(windows))]
-        return ask_yes_no(&title, &text);
+        return !r.control && ask_yes_no(&title, &text);
     }
 
     fn cancel(&self) {
         #[cfg(windows)]
-        self.open.cancel();
+        {
+            self.open.cancel();
+            if let Ok(mut surface) = self.surface.lock() {
+                surface.take();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn control_context_current(&self) -> bool {
+        self.surface.lock().is_ok_and(|mut selection| {
+            if selection.as_ref().is_some_and(|surface| surface.current()) {
+                true
+            } else {
+                selection.take();
+                false
+            }
+        })
     }
 }
 
