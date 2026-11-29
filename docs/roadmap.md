@@ -17,6 +17,12 @@ On 2026-11-26 the operator scoped the **0.2.0 pre-release** to Windows agent set
 
 The first three items have local candidate evidence. Repeat their checks against the release commit. The Device Activity scope above covers browser screen sharing. Native desktop session evidence is part of the browser and Windows acceptance work still underway.
 
+## MCP-assisted support workflows
+
+- **Now** Use Windows UI Automation and browser automation in the disposable lab to verify support controls, recovery, and audit. Use MCP for scoped status and authenticated browser handoff during technician sessions.
+- **Soon** Pilot short, previewable sequences in one approved application during a consented support session. Use Windows UI Automation to identify controls. Stop when the expected window changes or consent ends, and report each step in Device Activity.
+- **Long term** Add reusable, reviewed workflows with version history, device and application scope, approval checkpoints for consequential steps, and technician takeover or cancellation.
+
 ## Product contract
 
 | Release | Required scope |

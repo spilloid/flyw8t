@@ -3,8 +3,8 @@
 use super::participant_window::ParticipantWindow;
 use super::windows_console::{Input, InteractiveConsole, ReplayBuffer};
 use super::windows_identity::{
-    self, active_console, current_identity, process_identity, require_unlocked_console, Identity,
-    LocalAllocation,
+    self, active_console, console_logon_lost, current_identity, process_identity,
+    require_unlocked_console, Identity, LocalAllocation,
 };
 use anyhow::{ensure, Context, Result};
 use flyw8t_protocol::terminal::{
@@ -13,6 +13,7 @@ use flyw8t_protocol::terminal::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::ffi::{c_void, OsStr};
+use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -27,7 +28,10 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
@@ -53,6 +57,8 @@ const FRAME_LIMIT: usize = 32 * 1024;
 const QUEUE: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSOLE_CHECK: Duration = Duration::from_millis(250);
+const LOGOFF_RECHECK: Duration = Duration::from_millis(1500);
+const LOGOFF_POLL: Duration = Duration::from_millis(100);
 
 const PARTICIPANT_FAILURE: u32 = 0x3d00_0000;
 
@@ -287,6 +293,11 @@ struct Child {
 }
 
 impl Child {
+    fn exited(&self) -> bool {
+        // SAFETY: this is the live handle to the specific launched participant.
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
     fn startup_exit(&self) -> Option<u32> {
         let mut exit = 0;
         // SAFETY: wait on the already-owned process handle. The child can close its
@@ -389,7 +400,9 @@ async fn send<T: AsyncRead + AsyncWrite + Unpin, V: Serialize>(
 async fn recv<T: AsyncRead + AsyncWrite + Unpin, V: DeserializeOwned>(
     pipe: &mut Pipe<T>,
 ) -> Result<V> {
-    let value = pipe.next().await.context("the participant link closed")??;
+    let value = pipe.next().await.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "the participant link closed")
+    })??;
     serde_json::from_slice(&value).map_err(|_| anyhow::anyhow!("invalid participant frame"))
 }
 
@@ -449,10 +462,16 @@ async fn serve_participant(
                     }
                     _ => return Ok(End::InvalidInput),
                 }
-                send(&mut pipe, &command).await?;
+                if let Err(error) = send(&mut pipe, &command).await {
+                    return after_participant_exit(error, processes, &identity, cancel).await;
+                }
             }
             message = recv::<_, Observation>(&mut pipe) => {
-                let notice = match message? {
+                let message = match message {
+                    Ok(message) => message,
+                    Err(error) => return after_participant_exit(error, processes, &identity, cancel).await,
+                };
+                let notice = match message {
                     Observation::Decision { allowed: false } if !approved => return Ok(End::ConsentDeclined),
                     Observation::Decision { allowed: true } if !approved => {
                         if !same_console(&identity) { return Ok(End::UserSessionEnded) }
@@ -461,7 +480,10 @@ async fn serve_participant(
                     }
                     Observation::Started { pid } if processes.asked_to_start && processes.shell.is_none() => {
                         if !same_console(&identity) { return Ok(End::UserSessionEnded) }
-                        processes.shell = Some(verify_shell(pid, &identity)?);
+                        processes.shell = Some(match verify_shell(pid, &identity) {
+                            Ok(shell) => shell,
+                            Err(error) => return after_participant_exit(error, processes, &identity, cancel).await,
+                        });
                         Notice::Ready
                     }
                     Observation::Output { offset, data } if processes.shell.is_some() => {
@@ -487,6 +509,72 @@ async fn serve_participant(
             }
         }
     }
+}
+
+fn participant_pipe_closed(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|error| error.downcast_ref::<io::Error>())
+        .any(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+            ) || error.raw_os_error().is_some_and(|code| {
+                matches!(
+                    code as u32,
+                    ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED
+                )
+            })
+        })
+}
+
+async fn after_participant_exit(
+    error: anyhow::Error,
+    processes: &Processes,
+    identity: &Identity,
+    cancel: &CancellationToken,
+) -> Result<End> {
+    if !processes.asked_to_start
+        || (!participant_pipe_closed(&error)
+            && !processes.participant.as_ref().is_some_and(Child::exited))
+    {
+        return Err(error);
+    }
+
+    // Windows can tear down the participant before updating its console snapshot.
+    // The pipe has stopped; nothing can be forwarded while we wait for evidence.
+    let deadline = time::sleep(LOGOFF_RECHECK);
+    tokio::pin!(deadline);
+    let mut ticker = time::interval(LOGOFF_POLL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(End::Closed),
+            _ = &mut deadline => return Err(error),
+            _ = ticker.tick() => {
+                if console_logon_lost(identity) {
+                    return Ok(End::UserSessionEnded);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn only_link_closure_errors_need_a_logoff_recheck() {
+    assert!(participant_pipe_closed(
+        &io::Error::from_raw_os_error(ERROR_NO_DATA as i32).into()
+    ));
+    assert!(participant_pipe_closed(
+        &io::Error::from(io::ErrorKind::UnexpectedEof).into()
+    ));
+    assert!(!participant_pipe_closed(&anyhow::anyhow!(
+        "invalid participant frame"
+    )));
+    assert!(!participant_pipe_closed(
+        &io::Error::from(io::ErrorKind::PermissionDenied).into()
+    ));
 }
 
 fn same_console(identity: &Identity) -> bool {

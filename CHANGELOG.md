@@ -5,7 +5,7 @@ All notable changes to flyw8t. Dates are UTC.
 ## 0.3.0 (in development)
 
 - Open PowerShell in the browser through an opted-in Windows agent. The terminal verifies the LocalSystem account, supports Ctrl+C and prompt replies, and can reattach to the same process after a brief disconnect.
-- Request an attended PowerShell terminal under the signed-in Windows user's account. The person at the device approves the request, can end it locally, and loses the session when their Windows desktop locks or signs out.
+- Request an attended PowerShell terminal under the signed-in Windows user's account. The person at the device approves the request and can end it locally. The browser reports the end when Windows confirms the approved desktop locked or changed.
 - Record background terminal lifecycle in Device Activity and expose scoped, read-only lifecycle status in MCP.
 - Show the current Windows agent account class during background terminal policy checks and retain it in Audit.
 - Show agent-reported versions for authenticated reconnects and update preflight in Device Activity.

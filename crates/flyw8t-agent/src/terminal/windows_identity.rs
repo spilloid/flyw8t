@@ -16,7 +16,8 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTSActive, WTSClientProtocolType, WTSFreeMemory,
     WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
-    WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSIONSTATE_UNLOCK,
+    WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSIONSTATE_LOCK,
+    WTS_SESSIONSTATE_UNLOCK,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -51,6 +52,40 @@ pub(super) fn active_console() -> Result<(OwnedHandle, Identity)> {
     ensure!(identity.session == session, "the console user has changed");
     require_unlocked_console(session)?;
     Ok((token, identity))
+}
+
+/// Positive evidence that the original physical-console logon is no longer eligible.
+/// A failed query or an in-progress console transition is not enough to attribute an exit.
+pub(super) fn console_logon_lost(expected: &Identity) -> bool {
+    // SAFETY: this query requires no arguments.
+    let session = unsafe { WTSGetActiveConsoleSessionId() };
+    if session != 0 && session != u32::MAX && session != expected.session {
+        // SAFETY: check that the new physical console is stable across both observations.
+        return unsafe { WTSGetActiveConsoleSessionId() } == session;
+    }
+    // A matching current token wins over an unavailable or incomplete WTS display snapshot.
+    if let Ok((_, active)) = active_console() {
+        return active != *expected;
+    }
+    if let Ok(info) = wts_value::<WTSINFOEXW>(expected.session, WTSSessionInfoEx) {
+        if info.Level == 1 {
+            // SAFETY: the query reported level one.
+            let level = unsafe { info.Data.WTSInfoExLevel1 };
+            if level.SessionId == expected.session {
+                // A successful query can confirm the old logon has gone even while
+                // Windows has no registered physical-console ID during logoff.
+                if level.UserName[0] == 0 {
+                    return true;
+                }
+                if session == expected.session && level.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+                {
+                    // SAFETY: the locked session must still be the current physical console.
+                    return unsafe { WTSGetActiveConsoleSessionId() } == session;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn require_unlocked_console(session: u32) -> Result<()> {
