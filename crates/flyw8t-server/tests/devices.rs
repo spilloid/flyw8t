@@ -203,9 +203,26 @@ async fn device_changes_respect_organization_scope_and_role() {
     assert!(allowed
         .body
         .contains("The device is offline. The agent must be connected"));
-    assert!(!allowed
+    let terminal = allowed.body.find("Terminal</button>").unwrap();
+    let button = allowed.body[..terminal].rfind("<button").unwrap();
+    assert!(allowed.body[button..terminal].contains("disabled"));
+    assert!(allowed
         .body
-        .contains("Check background terminal policy</button>"));
+        .contains(&format!("href=\"/devices/{}/scripts\"", a[0])));
+
+    let picker = tech.get(&server, "/scripts/devices?q=ws-01").await;
+    assert_eq!(picker.status, StatusCode::OK);
+    assert!(picker.body.contains(&format!("/devices/{}/scripts", a[0])));
+    assert!(!picker.body.contains(&format!("/devices/{}/scripts", b[0])));
+    let empty = tech.get(&server, "/scripts/devices?q=missing").await;
+    assert!(empty.body.contains("No enrolled Windows devices match"));
+    assert!(!empty.body.contains(&format!("/devices/{}/scripts", a[0])));
+    let run = tech
+        .get(&server, &format!("/devices/{}/scripts", a[0]))
+        .await;
+    assert_eq!(run.status, StatusCode::OK);
+    assert!(run.body.contains("No approved revisions are available"));
+    assert!(run.body.contains("Browse script library"));
     for text in [
         "Start a screen share",
         "grants control separately",

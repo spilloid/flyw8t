@@ -1,12 +1,12 @@
 # Background terminal
 
-The 0.3.0 candidate opens interactive **Background terminal** from an opted-in Windows device through the enrolled agent connection. Use **Check background terminal policy**, review the account, then select **Open background terminal**. The same PowerShell process handles input, output, prompt replies, and Ctrl+C. The agent starts it in Windows Session 0 and verifies its account before accepting input. End the session from the terminal toolbar.
+The 0.3.0 candidate opens interactive **Background terminal** from an opted-in Windows device through the enrolled agent connection. Choose **Terminal** on the device page to check its policy, review the account, then select **Open background terminal**. The same PowerShell process handles input, output, prompt replies, and Ctrl+C. The agent starts it in Windows Session 0 and verifies its account before accepting input. End the session from the terminal toolbar.
 
 ## Account choices
 
 - **Background terminal** runs in Windows Session 0 as LocalSystem. The browser shows that account before connecting and the agent verifies the child process token. Enrollment, device policy, and technician permissions govern access. Opening the background terminal requires no prompt on the employee's desktop.
 - **Signed-in user terminal** is available on capable, opted-in agents. Select **Request signed-in user terminal** and have the person at the unlocked Windows console approve the PowerShell request within 45 seconds. The terminal uses that Windows logon at its ordinary access level. The employee can select **End session** in the local Flyw8t window. To change accounts, end the current terminal and make a fresh request from the device page.
-- **Service-level work** uses **Run approved script**. The Windows service normally runs these jobs as LocalSystem. Script signing and run checks also apply to schedules. The job outcome shows the account class observed on PowerShell.
+- **Service-level work** uses **Run script**. The Windows service normally runs these jobs as LocalSystem. Script signing and run checks also apply to schedules. The job outcome shows the account class observed on PowerShell.
 
 ## Authorization and audit
 

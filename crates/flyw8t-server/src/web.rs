@@ -105,6 +105,7 @@ pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
         can_manage_devices: p.can(Permission::ManageDevices),
         can_retire: p.can(Permission::RetireDevices),
         can_view_scripts: p.can(Permission::ViewScripts),
+        can_run_scripts: p.can(Permission::RunScripts),
         flash,
         version: env!("CARGO_PKG_VERSION"),
         family: FAMILY.get().cloned().unwrap_or_default(),

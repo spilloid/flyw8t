@@ -259,6 +259,7 @@ pub fn router(state: Shared) -> Router {
         .route("/fields/{id}/value", post(fields::set_value))
         .route("/fields/{id}/history", get(fields::history))
         .route("/scripts", get(scripts::list_page).post(scripts::create))
+        .route("/scripts/devices", get(script_runs::choose_device))
         .route("/scripts/{id}", get(scripts::script_page))
         // A script of up to 256 KiB, form-encoded, can be several times that on the wire.
         .route(

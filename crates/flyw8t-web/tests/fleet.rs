@@ -28,6 +28,7 @@ fn ctx() -> PageCtx {
         can_manage_devices: true,
         can_retire: true,
         can_view_scripts: true,
+        can_run_scripts: true,
         flash: None,
         version: "9.9.9",
         family: Vec::new(),
@@ -202,7 +203,7 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
     assert!(position("Front desk") < position("Start a screen share"));
     assert!(
         position("Refresh data") < position("Start a screen share")
-            && position("Run approved script") < position(r#"id="device-jobs""#)
+            && position("Run script") < position("Refresh data")
             && position("Troubleshooting tools") > position(r#"id="device-jobs""#)
     );
     assert!(position(r#"id="device-jobs""#) < position(r#"id="device-reference""#));

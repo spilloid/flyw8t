@@ -1158,7 +1158,7 @@ fn desktop_launch_section(ctx: &PageCtx, d: &DeviceDetail) -> Option<impl IntoVi
     };
     let help = format!("/support?device={}", d.row.id);
     Some(view! {
-        <section id="device-connection-options" class="device-section" aria-labelledby="desktop-launch-title">
+        <section class="device-section" aria-labelledby="desktop-launch-title">
             <h2 id="desktop-launch-title">"Connect"</h2>
             <div class="device-session-actions">
                 <div>
@@ -1177,24 +1177,6 @@ fn desktop_launch_section(ctx: &PageCtx, d: &DeviceDetail) -> Option<impl IntoVi
                 })}
             </div>
             {windows.then(|| view! {
-                <div class="device-session-actions">
-                    <div>
-                        <h3>"Background terminal policy"</h3>
-                        <p class="muted small" id="background-terminal-hint">"Shows whether the device has opted in to background PowerShell."</p>
-                        {if !ctx.can_control {
-                            view! { <p class="muted small">"Control permission is required to check background terminal policy."</p> }.into_any()
-                        } else if !matches!(d.row.connection, Connection::Connected { .. }) {
-                            view! { <p class="muted small">"The device is offline. The agent must be connected to check background terminal policy."</p> }.into_any()
-                        } else {
-                            view! {
-                                <form method="post" action=format!("/devices/{}/background-terminal/check", d.row.id)>
-                                    <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
-                                    <button type="submit" aria-describedby="background-terminal-hint">"Check background terminal policy"</button>
-                                </form>
-                            }.into_any()
-                        }}
-                    </div>
-                </div>
                 <details class="desktop-link-help">
                     <summary>"Technician and connection options"</summary>
                     <p class="muted small">{target}" Direct connections require a LAN or VPN route."</p>
@@ -1514,7 +1496,17 @@ pub fn device_page(
     let title = d.row.name().to_string();
     let manage = manage_section(ctx, &d);
     let desktop = desktop_launch_section(ctx, &d);
-    let console_check = (ctx.can_support && connected && !d.row.retired && d.os_family.eq_ignore_ascii_case("windows")).then(|| {
+    let windows = d.os_family.eq_ignore_ascii_case("windows");
+    let run_scripts = ctx.can_run_scripts && windows && !d.row.retired;
+    let terminal = (ctx.can_support || ctx.can_control) && windows && !d.row.retired;
+    let terminal_note = if !ctx.can_control {
+        Some("Control permission is required to open a terminal.")
+    } else if !connected {
+        Some("The device is offline. The agent must be connected to check background terminal policy.")
+    } else {
+        None
+    };
+    let console_check = (ctx.can_support && connected && !d.row.retired && windows).then(|| {
         view! {
             <section class="device-section device-console-check" aria-labelledby="console-check-title">
                 <h2 id="console-check-title">"Physical console"</h2>
@@ -1543,11 +1535,29 @@ pub fn device_page(
     );
     let body = view! {
         <div class="device-workspace">
-            <header class="device-header">
+            <header class="device-header" id="device-connection-options">
                 <p class="crumbs"><a href="/devices">"Devices"</a></p>
                 <h1>{title.clone()}" "{connection_badge(&d.row.connection, now)}</h1>
                 <p class="device-location">{org_line.clone()}{hostname}{tags}</p>
+                {(run_scripts || terminal).then(|| view! {
+                    <div class="device-action-group">
+                        {run_scripts.then(|| view! {
+                            <a class="device-button" href=format!("/devices/{}/scripts", d.row.id)>"Run script"</a>
+                        })}
+                        {terminal.then(|| view! {
+                            <form method="post" action=format!("/devices/{}/background-terminal/check", d.row.id)>
+                                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                                <button type="submit" class="device-button" disabled=terminal_note.is_some()
+                                    aria-describedby=terminal_note.map(|_| "background-terminal-hint")>"Terminal"</button>
+                            </form>
+                        })}
+                    </div>
+                    {terminal.then(|| terminal_note.map(|note| view! {
+                        <p class="muted small" id="background-terminal-hint">{note}</p>
+                    }))}
+                })}
                 <p class="device-links">
+                    {run_scripts.then(|| view! { <a href=format!("/devices/{}/schedules", d.row.id)>"Script schedules"</a> })}
                     <a href="#device-jobs">"Job history"</a>
                     {ctx.can_view_device_activity.then(|| view! { <a href=format!("/devices/{}/activity", d.row.id)>"Device activity"</a> })}
                     <a href="#device-reference">"Identity & inventory"</a>
@@ -1559,15 +1569,6 @@ pub fn device_page(
             <div class="device-columns">
                 <div class="device-operations">
                     {desktop}
-                    {(ctx.can_run && !d.row.retired && d.os_family.eq_ignore_ascii_case("windows")).then(|| view! {
-                        <section class="device-section">
-                            <h2>"Automation"</h2>
-                            <div class="device-action-group">
-                                <a class="device-button" href=format!("/devices/{}/scripts", d.row.id)>"Run approved script"</a>
-                                <a class="device-button" href=format!("/devices/{}/schedules", d.row.id)>"Script schedules"</a>
-                            </div>
-                        </section>
-                    })}
                     <section id="device-jobs" class="device-section">
                         <h2>"Job history"</h2>
                         {job_table(d.recent_jobs.clone(), now, false)}
@@ -3622,14 +3623,17 @@ pub fn scripts_page(
                         <option value="python">"Python"</option>
                     </select></label>
                     <label>"Description (optional)"<textarea name="description" rows="2" maxlength="2000"></textarea></label>
-                    <button type="submit">"Create"</button>
+                    <button type="submit">"Create script"</button>
                 </form>
             </section>
         }
     });
     let body = view! {
         <h1>"Scripts"</h1>
-        <p class="lead">"Every save is a new revision; none is ever changed or removed. All are drafts for now: nothing runs scripts yet, and approval comes next."</p>
+        <p class="lead">"Save and approve PowerShell revisions, then choose a Windows device to run or schedule them."</p>
+        {ctx.can_run_scripts.then(|| view! {
+            <p><a class="button" href="/scripts/devices">"Run on a device"</a></p>
+        })}
         {none.then(|| view! { <p class="empty">"No scripts yet."</p> })}
         <section hidden=none>
             <table class="list">
@@ -3660,7 +3664,7 @@ pub fn script_page(
         let view_href = format!("/scripts/{id}/revisions/{}", r.number);
         view! {
             <dl class="facts card">
-                <dt>"Latest"</dt><dd><a href=view_href>{format!("Revision {}", r.number)}</a>" · draft · "<a href=download>"download"</a></dd>
+                <dt>"Latest"</dt><dd><a href=view_href>{format!("Revision {}", r.number)}</a>" · "<a href=download>"download"</a></dd>
                 <dt>"Risk class"</dt><dd>{r.risk_class.clone()}</dd>
                 <dt>"Saved"</dt><dd>{r.author.clone()}" · "<time datetime=fmt::iso(r.created_at)>{fmt::timestamp(r.created_at)}</time></dd>
                 <dt>"SHA-256"</dt><dd class="mono">{r.hash.clone()}</dd>
@@ -3763,7 +3767,6 @@ pub fn script_page(
         <h1>{title.clone()}</h1>
         <p>{s.language_label}" · "{script_scope(&s)}</p>
         {description}
-        <p class="flash bad">"Drafts only: nothing runs scripts yet, and no revision is approved."</p>
         {facts}
         {checks}
         {editor}
@@ -3826,7 +3829,7 @@ pub fn script_revision_page(
     let body = view! {
         <p class="crumbs"><a href="/scripts">"Scripts"</a>" / "<a href=script_href>{s.name.clone()}</a>" / "</p>
         <h1>{title.clone()}</h1>
-        <p>{s.language_label}" · "{script_scope(&s)}" · draft"</p>
+        <p>{s.language_label}" · "{script_scope(&s)}</p>
         {edit_copy}
         <dl class="facts card">
             <dt>"Risk class"</dt><dd>{r.risk_class.clone()}</dd>
@@ -3917,6 +3920,61 @@ fn approvals_card(ctx: &PageCtx, id: uuid::Uuid, n: i32, a: ApprovalsView) -> im
     }
 }
 
+pub fn script_device_picker_page(
+    ctx: &PageCtx,
+    search: String,
+    devices: Vec<ScriptTarget>,
+    limited: bool,
+) -> String {
+    let empty = devices.is_empty();
+    let empty_message = if search.is_empty() {
+        "No enrolled Windows devices are available. Open Devices to check enrollment."
+    } else {
+        "No enrolled Windows devices match your search."
+    };
+    let rows = devices
+        .into_iter()
+        .map(|device| {
+            let action = format!("/devices/{}/scripts", device.id);
+            let site = device.site.map(|s| format!(" / {s}"));
+            let connection = if device.connected {
+                view! { <span class="badge good">"Connected"</span> }.into_any()
+            } else {
+                view! { <span class="badge neutral">"Offline"</span> }.into_any()
+            };
+            view! {
+                <tr>
+                    <td data-label="Device"><a href=action><strong>{device.name}</strong></a></td>
+                    <td data-label="Organization">{device.organization}{site}</td>
+                    <td data-label="Connection">{connection}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    let body = view! {
+        <p class="crumbs"><a href="/scripts">"Scripts"</a></p>
+        <h1>"Choose a device"</h1>
+        <form method="get" action="/scripts/devices" class="filters">
+            <label class="search-field">"Search devices"<input type="search" name="q" value=search maxlength="100"/></label>
+            <button type="submit">"Search"</button>
+        </form>
+        {empty.then(|| view! {
+            <p class="empty">{empty_message}</p>
+            <p><a href="/devices">"View devices"</a></p>
+        })}
+        {limited.then(|| view! {
+            <p class="muted">"Search by device, organization or site to narrow the results."</p>
+        })}
+        {(!empty).then(|| view! {
+            <table class="list">
+                <thead><tr><th scope="col">"Device"</th><th scope="col">"Organization"</th><th scope="col">"Connection"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        })}
+    };
+    shell("Choose a device", ctx, Nav::Scripts, None, body)
+}
+
 /// Choosing an approved script to run on a device (ADR-0015 build step 4).
 pub fn run_script_page(
     ctx: &PageCtx,
@@ -3925,6 +3983,7 @@ pub fn run_script_page(
     device_key: &str,
     options: Vec<RunOption>,
 ) -> String {
+    let empty = options.is_empty();
     let action = format!("/devices/{device}/scripts");
     let back = format!("/devices/{device}");
     let forms = options
@@ -3974,13 +4033,27 @@ pub fn run_script_page(
     let body = view! {
         <p class="crumbs"><a href=back>{hostname.to_string()}</a>" / "</p>
         <h1>"Run an approved script"</h1>
-        <p>"Runs under the Windows agent’s account, typically LocalSystem when installed as a service. The result shows the account reported by the agent."</p>
-        <p><a href=format!("/devices/{device}/schedules")>"Script schedules"</a></p>
-        <dl class="facts card">
-            <dt>"Device key id"</dt><dd class="mono">{device_key.to_string()}</dd>
-        </dl>
-        <p class="muted">"Compare the key id with "<code>"flyw8t-agent status"</code>" on the device before adding it to "<code>"flyw8t-sign device add"</code>"."</p>
+        <p>{format!("On {hostname}")}</p>
+        <p class="device-links">
+            <a href=format!("/devices/{device}/schedules")>"Script schedules"</a>
+            <a href="/scripts">"Browse script library"</a>
+        </p>
+        {empty.then(|| view! {
+            <p class="empty">"No approved revisions are available for this device."</p>
+            <p>"Open the script library to create a revision or review its approvals."</p>
+            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Review script trust"</a></p> })}
+        })}
+        {(!empty).then(|| view! {
+            <p>"Runs under the Windows agent’s account, typically LocalSystem when installed as a service. The result shows the account reported by the agent."</p>
+        })}
         {forms}
+        {(!device_key.is_empty()).then(|| view! {
+            <details class="card">
+                <summary>"Device key for signing"</summary>
+                <p class="mono">{device_key.to_string()}</p>
+                <p class="muted">"Compare the key id with "<code>"flyw8t-agent status"</code>" on the device before adding it to "<code>"flyw8t-sign device add"</code>"."</p>
+            </details>
+        })}
     };
     shell("Run a script", ctx, Nav::Devices, None, body)
 }
@@ -4137,6 +4210,7 @@ mod tests {
             can_manage_devices: true,
             can_retire: true,
             can_view_scripts: true,
+            can_run_scripts: true,
             flash: None,
             version: "9.9.9",
             family: Vec::new(),

@@ -19,8 +19,9 @@ use flyw8t_protocol::trust::{
     commitment, key_id, verify_authorization, Bytes as B64, Hash, KeyKind, RiskClass,
     SignedAuthorization, TrustList,
 };
-use flyw8t_web::model::RunOption;
+use flyw8t_web::model::{RunOption, ScriptTarget};
 use ring::rand::SecureRandom;
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgExecutor;
 use std::collections::BTreeMap;
@@ -180,6 +181,63 @@ async fn options(
         ));
     }
     Ok(out)
+}
+
+#[derive(Deserialize)]
+pub struct ChooseDeviceQuery {
+    q: Option<String>,
+}
+
+pub async fn choose_device(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Query(query): Query<ChooseDeviceQuery>,
+) -> Response {
+    const PAGE_LIMIT: usize = 200;
+
+    page(&p, async {
+        p.require(Permission::ViewDevices)?;
+        p.require(Permission::RunScripts)?;
+        let search: String = query.q.unwrap_or_default().trim().chars().take(100).collect();
+        let pattern = (!search.is_empty()).then(|| crate::queries::like_pattern(&search));
+        let (all, orgs) = p.scope();
+        let mut rows: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT d.id, COALESCE(d.display_name, d.hostname), o.name, s.name
+             FROM devices d JOIN organizations o ON o.id = d.organization_id
+             LEFT JOIN sites s ON s.id = d.site_id
+             WHERE ($1 OR d.organization_id = ANY($2))
+               AND d.retired_at IS NULL AND lower(d.os_family) = 'windows'
+               AND EXISTS (SELECT 1 FROM device_credentials c WHERE c.device_id = d.id AND c.revoked_at IS NULL)
+               AND ($3::text IS NULL OR lower(d.hostname) LIKE $3 OR lower(d.display_name) LIKE $3
+                 OR lower(o.name) LIKE $3 OR lower(s.name) LIKE $3)
+             ORDER BY lower(COALESCE(d.display_name, d.hostname)), d.id LIMIT $4",
+        )
+        .bind(all)
+        .bind(orgs)
+        .bind(pattern)
+        .bind((PAGE_LIMIT + 1) as i64)
+        .fetch_all(&state.db)
+        .await?;
+        let limited = rows.len() > PAGE_LIMIT;
+        rows.truncate(PAGE_LIMIT);
+        let targets = rows
+            .into_iter()
+            .map(|(id, name, organization, site)| ScriptTarget {
+                id,
+                name,
+                organization,
+                site,
+                connected: state.registry.connected_since(id).is_some(),
+            })
+            .collect();
+        html(flyw8t_web::script_device_picker_page(
+            &ctx(&p, None),
+            search,
+            targets,
+            limited,
+        ))
+    })
+    .await
 }
 
 pub async fn run_page(

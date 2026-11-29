@@ -27,6 +27,8 @@ pub struct PageCtx {
     pub can_retire: bool,
     /// May read the script library.
     pub can_view_scripts: bool,
+    /// May run approved scripts on scoped devices.
+    pub can_run_scripts: bool,
     pub flash: Option<Flash>,
     /// The server's own version, shown in the frame.
     pub version: &'static str,
@@ -716,6 +718,15 @@ pub struct BulkConfirm {
     /// `run` or `retire`.
     pub op: &'static str,
     pub devices: Vec<DeviceRow>,
+}
+
+/// One enrolled Windows device in the script device chooser.
+pub struct ScriptTarget {
+    pub id: Uuid,
+    pub name: String,
+    pub organization: String,
+    pub site: Option<String>,
+    pub connected: bool,
 }
 
 /// Device chosen by the technician for a linked invitation.

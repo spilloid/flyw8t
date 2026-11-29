@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
 - Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
 - Serve a configured signed Windows agent release over an authenticated, fleet-policy-checked update fetch and record delivery eligibility in Device Activity. The service updater must still connect the fetch to Windows staging and replacement.
 - Bind Windows support helper consent to the named local window and close the helper session when that window, Windows logon, or desktop changes.

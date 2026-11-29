@@ -1,6 +1,6 @@
 //! Script library (ADR-0014 step 2): scripts that belong to one organization or are global, and their revisions. Every
 //! save is a new, permanent revision with a hash of what it would run; the console shows each one, its diff from the
-//! one before, and what the server's checks found. Nothing here runs anything, and nothing is approved yet (step 3).
+//! one before, and what the server's checks found. Approval and execution use the signed-script workflow.
 //!
 //! Who: `ViewScripts` reads global scripts and those of the user's organizations; `EditScripts` creates scripts and
 //! saves revisions of any script it can read, global ones included (the operator's decision, 2026-11-02).

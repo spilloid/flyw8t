@@ -1,6 +1,8 @@
-# Running scripts: from no trust to a signed C3 run
+# Run a PowerShell script
 
-This is the operator's path through ADR-0015 as built in steps 2 to 4. Nothing here relies on the server being honest. Every check that matters runs on your own machine (`flyw8t-sign`) or on the device (`flyw8t-agent`).
+On an enrolled Windows device, select **Run script** beside **Terminal**. You can also open **Scripts → Run on a device** and choose your target there. Pick an approved revision, enter its inputs and choose **Start run**. Follow the job for its outcome and output. **Schedule this revision** is available on eligible C0 and C1 revisions.
+
+To add a script, choose **Scripts → New script**, select PowerShell and choose **Create script**. Paste or load the file, set its parameters and risk class, then save the revision. Open that revision to download its approval request. A script trust administrator sets up the signing root and pins the agent before the first run.
 
 ## 1. The trust root (once per deployment)
 
@@ -61,7 +63,7 @@ The tool refuses if the file you reviewed is not the revision's source. Paste `a
 
 ## 4. Run it
 
-On the device page, choose **Run an approved script →**, pick the revision, fill in any asked values and start the run. For a non-secret input bound to a custom field, Flyw8t starts at the level specified by the revision and falls back through less specific levels to the field default. A device-level binding looks for device, site, company, and global values in that order. Flyw8t stores the resolved values with the job so later changes to the fields cannot change a queued run.
+On the Windows device page, choose **Run script**, pick an approved revision, enter its requested values and choose **Start run**. For a non-secret input bound to a custom field, Flyw8t starts at the level specified by the revision and falls back through less specific levels to the field default. A device-level binding looks for device, site, company, and global values in that order. Flyw8t stores the resolved values with the job so later changes to the fields cannot change a queued run.
 
 The installed Windows service normally runs approved scripts as LocalSystem (`NT AUTHORITY\SYSTEM`). A foreground agent uses its own Windows account. The job outcome shows the account class the agent observed on PowerShell's primary token. Older results and unavailable observations carry no account evidence. The result contains only the account class.
 
@@ -95,7 +97,7 @@ The Windows runner checks the owner and permissions of its state, run and per-jo
 
 ## Schedule an approved revision
 
-From the device’s **Run an approved script** page, choose **Schedule this revision** on a C0 or C1 PowerShell revision. Enter the first date and time in UTC, choose one time, daily or weekly, and set a delivery window and execution timeout. Daily and weekly schedules keep the same UTC time. The schedule stores the exact revision and snapshots the provided values and resolved non-secret custom fields when you save it. Create a new schedule to change the revision or those values.
+From the device’s **Run script** action, choose **Schedule this revision** on a C0 or C1 PowerShell revision. Enter the first date and time in UTC, choose one time, daily or weekly, and set a delivery window and execution timeout. Daily and weekly schedules keep the same UTC time. The schedule stores the exact revision and snapshots the provided values and resolved non-secret custom fields when you save it. Create a new schedule to change the revision or those values.
 
 At each due time the server checks the schedule creator’s current role and organization access, the device credential, and the trust list and revision approval. The agent independently verifies the same signed approval before execution. C2 and C3 still require an individual run signature and appear in the on-demand flow.
 

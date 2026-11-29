@@ -207,6 +207,15 @@ async fn approved_scripts_run_and_c3_waits_for_a_signature_for_this_device() {
         "C0",
     )
     .await;
+    let picker = admin.get(&server, "/scripts/devices").await;
+    let run_path = format!("/devices/{device}/scripts");
+    assert_eq!(picker.status, StatusCode::OK);
+    assert!(picker.body.contains(&format!("href=\"{run_path}\"")));
+    let run_page = admin.get(&server, &run_path).await;
+    assert_eq!(run_page.status, StatusCode::OK);
+    assert!(run_page.body.contains("Echo · revision 1 · C0"));
+    assert!(run_page.body.contains("name=\"v_Word\""));
+    assert!(run_page.body.contains("Schedule this revision"));
     let (job, _) = start(&server, &admin, device, c0, &[("v_Word", "-Force; hello")]).await;
     wait_state(&server, job, "completed", Duration::from_secs(60)).await;
     let stdout = output(&server, job).await;

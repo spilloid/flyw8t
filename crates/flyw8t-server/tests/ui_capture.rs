@@ -307,11 +307,16 @@ async fn console_renders_cleanly_everywhere() {
             .await
             .unwrap();
     let session_value = admin.cookie.split_once('=').unwrap().1.to_string();
-    let windows_device: (uuid::Uuid,) = sqlx::query_as(
-        "INSERT INTO devices (organization_id, hostname, os_family) VALUES ($1, 'workstation.example.test', 'windows') RETURNING id",
+    let windows_token = admin.enrollment_token(&server, org, "60", "1").await;
+    let windows_device = TestAgent::enroll(&server.url(), &windows_token)
+        .await
+        .unwrap()
+        .device_id;
+    sqlx::query(
+        "UPDATE devices SET hostname = 'workstation.example.test', os_family = 'windows' WHERE id = $1",
     )
-    .bind(org)
-    .fetch_one(&server.state.db)
+    .bind(windows_device)
+    .execute(&server.state.db)
     .await
     .unwrap();
     for (index, (memory, disk)) in [
@@ -340,15 +345,16 @@ async fn console_renders_cleanly_everywhere() {
             "uptime_secs": index as u64 * 21600 + 3600, "agent_version": "0.1.8",
         });
         sqlx::query("INSERT INTO inventory_snapshots (device_id, collected_at, received_at, source, data) VALUES ($1, $2, $2, 'periodic', $3)")
-            .bind(windows_device.0).bind(at).bind(snapshot).execute(&server.state.db).await.unwrap();
+            .bind(windows_device).bind(at).bind(snapshot).execute(&server.state.db).await.unwrap();
     }
     let pages: Vec<(String, &str)> = vec![
         ("/".into(), "overview"),
         ("/devices".into(), "devices"),
         (format!("/devices/{}", agent.device_id), "device"),
-        (format!("/devices/{}", windows_device.0), "windows-device"),
+        (format!("/devices/{windows_device}"), "windows-device"),
+        (format!("/devices/{windows_device}/scripts"), "run-script"),
         (
-            format!("/devices/{}/schedules", windows_device.0),
+            format!("/devices/{windows_device}/schedules"),
             "script-schedules",
         ),
         (
@@ -383,6 +389,7 @@ async fn console_renders_cleanly_everywhere() {
         (format!("/admin/users/{myself}"), "user-self"),
         ("/admin/fields".into(), "admin-fields"),
         ("/scripts".into(), "scripts"),
+        ("/scripts/devices".into(), "script-devices"),
         (format!("/scripts/{script}"), "script"),
         (format!("/scripts/{script}/revisions/2"), "script-revision"),
         ("/support".into(), "support"),
@@ -555,6 +562,28 @@ async fn console_renders_cleanly_everywhere() {
                     .await;
                 if signed_in != Value::Bool(true) {
                     failures.push(format!("{name}: rendered without {marker}"));
+                }
+                let script_entry = match *name {
+                    "windows-device" => {
+                        Some((format!("/devices/{windows_device}/scripts"), "Run script"))
+                    }
+                    "scripts" => Some(("/scripts/devices".into(), "Run on a device")),
+                    "script-devices" => Some((
+                        format!("/devices/{windows_device}/scripts"),
+                        "workstation.example.test",
+                    )),
+                    "run-script" => Some(("/scripts".into(), "Browse script library")),
+                    _ => None,
+                };
+                if let Some((href, label)) = script_entry {
+                    let target = json!(format!("a[href='{href}']"));
+                    let label = json!(label);
+                    let visible = cdp.eval(&format!(
+                        "Array.from(document.querySelectorAll({target})).some(link => link.getClientRects().length && link.textContent.trim().includes({label}))"
+                    )).await;
+                    if visible != Value::Bool(true) {
+                        failures.push(format!("{name}: missing visible script link to {href}"));
+                    }
                 }
                 if *name == "organization" {
                     let linked = cdp
