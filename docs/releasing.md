@@ -64,6 +64,10 @@ The command verifies the signed manifests, bytes, and timestamped publishers, an
 
 If replacement or reconnect fails, the command rechecks the pinned signature and previously verified fallback digest, restores that fallback, and attempts to confirm its authenticated reconnect. An interrupted or unconfirmed operation retains its signed fallback under the protected Windows Program Files folder. Use the original release's separate verified executable with `update-recover` to complete recovery. The console's Device Activity records the authenticated connection versions and fleet eligibility decision.
 
+For managed delivery, use `update-stage` with the same four files from the elevated original-release copy. This verifies and records a local bundle, then exits with the service left running. The service checks the queue during an authenticated connection. If the enrolled server is unreachable, the organization pauses updates, or the device opts out, the bundle remains queued. The authorized controller checks the signatures and effective policy before stopping the service. A genuine attempt consumes the queue before the stop, so a rollback does not immediately schedule the same failed replacement. The Windows Application log records a controller failure. The package owner supplies the signed files to the endpoint through the managed channel.
+
+In the Windows rehearsal, stage a bundle while the enrolled console is unreachable and publisher verification is available. Verify that the running executable and enrolled device ID stay the same. Restore the enrolled connection and confirm the eligible endpoint reconnects at the signed candidate version and digest. Repeat with the organization paused and the device opted out. Confirm the installed digest stays at the original version until the policy allows the queued replacement.
+
 ## Windows browser launch check
 
 The signing rehearsal runs this acceptance check on a second fresh Windows runner.

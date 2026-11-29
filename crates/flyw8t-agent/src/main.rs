@@ -88,15 +88,18 @@ enum Command {
     /// Apply a signed staged update to the installed Windows agent service.
     #[cfg(all(windows, target_arch = "x86_64"))]
     UpdateApply {
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        artifact: PathBuf,
-        #[arg(long)]
-        rollback_manifest: PathBuf,
-        #[arg(long)]
-        rollback_artifact: PathBuf,
+        #[command(flatten)]
+        files: SignedUpdateFiles,
     },
+    /// Queue a staged signed update for the next authenticated service connection.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    UpdateStage {
+        #[command(flatten)]
+        files: SignedUpdateFiles,
+    },
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[command(hide = true)]
+    UpdateApplyQueued,
     /// Restore the signed fallback for an interrupted Windows service replacement.
     #[cfg(all(windows, target_arch = "x86_64"))]
     UpdateRecover,
@@ -118,6 +121,19 @@ enum Command {
         #[command(subcommand)]
         action: ServiceCmd,
     },
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(clap::Args)]
+struct SignedUpdateFiles {
+    #[arg(long)]
+    manifest: PathBuf,
+    #[arg(long)]
+    artifact: PathBuf,
+    #[arg(long)]
+    rollback_manifest: PathBuf,
+    #[arg(long)]
+    rollback_artifact: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -421,18 +437,25 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
-        Command::UpdateApply {
-            manifest,
-            artifact,
-            rollback_manifest,
-            rollback_artifact,
-        } => runtime()?.block_on(flyw8t_agent::update_install::apply(
+        Command::UpdateApply { files } => runtime()?.block_on(flyw8t_agent::update_install::apply(
             &state_dir,
-            &manifest,
-            &artifact,
-            &rollback_manifest,
-            &rollback_artifact,
+            &files.manifest,
+            &files.artifact,
+            &files.rollback_manifest,
+            &files.rollback_artifact,
         )),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::UpdateStage { files } => flyw8t_agent::update_install::stage(
+            &state_dir,
+            &files.manifest,
+            &files.artifact,
+            &files.rollback_manifest,
+            &files.rollback_artifact,
+        ),
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::UpdateApplyQueued => {
+            runtime()?.block_on(flyw8t_agent::update_install::apply_queued(&state_dir))
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         Command::UpdateRecover => flyw8t_agent::update_install::recover(&state_dir),
         #[cfg(all(windows, target_arch = "x86_64"))]

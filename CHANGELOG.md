@@ -26,6 +26,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Set the automatic agent update policy per organization, or opt out an individual device. Changes appear in Audit and Device Activity.
 - Verify a newer Windows x64 update candidate locally with `flyw8t-agent update-check`. It checks the signed release manifest and the timestamped Authenticode publisher.
 - Apply a staged signed Windows agent update with `flyw8t-agent update-apply`. The command preserves the service and enrollment, checks fleet eligibility, and confirms authenticated reconnect after replacement or rollback.
+- Queue a signed Windows agent bundle with `flyw8t-agent update-stage`. The service quietly applies it after an authenticated connection when fleet policy allows it.
 - Verify a staged rollback executable for the running Windows x64 agent version alongside an update candidate with `update-check` and the local release key pin.
 - Check the enrolled device's current automatic update policy after verifying a local candidate with `update-check --fleet-policy`. Audit and Device Activity record the decision.
 - Pin and inspect the Windows agent release public key with `flyw8t-agent update-trust`. Update preflight uses this pin by default.

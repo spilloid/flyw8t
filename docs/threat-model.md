@@ -67,11 +67,12 @@ flyw8t is privileged remote-execution infrastructure: whoever controls it contro
 - Covered by T1. Catalog payloads are typed. The agent verifies the trusted revision and required approvals before running a script job.
 
 ### T9: Compromised software updates
-- **Control:** there is no automatic update mechanism. Agents are installed and upgraded by an administrator.
+- **Control:** agents are installed by an administrator. Automatic service replacement is limited to a locally staged bundle verified against the pinned release key and expected Authenticode publisher.
 - **Update preflight:** the offline signer can produce a manifest signed by a separate Ed25519 release key. A Windows administrator can pin its public key in the protected default agent state directory. The Windows x64 agent's local `update-check` validates against that pin by default and checks the expected Authenticode publisher and timestamp. An explicitly supplied key applies to one diagnostic invocation. The signed-artifact runtime test is part of the Windows signing rehearsal.
 - **Fleet preflight:** the enrolled agent can check current fleet preferences for a verified local candidate with its pinned key. The server authenticates the device's nonce-bound request and records the outcome.
 - **Staged replacement:** the administrator can replace the registered service image with `update-apply`. It validates both staged publishers and signed digests, requires a fresh fleet allow decision, and confirms the new service process's authenticated reconnect. The exact signed installed build remains staged for fallback before the service stops.
-- **Residual:** automatic delivery, offline delivery, and native acceptance with two production-signed release builds remain open.
+- **Queued replacement:** an elevated administrator can stage both signed images under protected ACLs. The authenticated service launches the verified local controller, which honours current fleet policy before promoting the queue to a recovery record. The server supplies eligibility through the existing enrolled connection.
+- **Residual:** native acceptance of managed delivery and reconnect, replacement, and fallback with two production-signed builds remains open.
 
 ### T10: Compromised server or database
 - **Current controls:** a compromised server can request catalog actions and read inventory. The endpoint holds its private key, and Argon2id protects passwords at rest. [ADR-0015](decisions/ADR-0015-script-trust-and-running.md) defines agent-verified script approvals and fresh authorization for C2 and C3 runs. Section 9 describes which signed jobs a compromised server can still request.

@@ -1,6 +1,10 @@
 //! Locally administered replacement of the registered Windows agent service.
 
+mod queue;
+mod queue_poll;
 mod receipt;
+pub(crate) use queue::consider_queued;
+pub use queue::{apply_queued, stage};
 
 use crate::{connection, service, update_verify, winsec, AgentConfig, AGENT_VERSION};
 use anyhow::{bail, ensure, Context, Result};
@@ -25,13 +29,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 const PENDING: &str = "pending.json";
 const ATTEMPT: &str = "attempt.json";
 const NEXT: &str = "candidate.exe";
+const NEXT_MANIFEST: &str = "candidate.json";
 const PREVIOUS: &str = "fallback.exe";
 const PREVIOUS_MANIFEST: &str = "fallback.json";
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(250);
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
     id: Uuid,
@@ -203,14 +208,49 @@ pub async fn apply(
     rollback_artifact: &Path,
 ) -> Result<()> {
     let installation = Installation::open(state)?;
-    ensure!(
-        installation.pending()?.is_none(),
-        "an unfinished change is staged; run update-recover from the original release copy"
-    );
-    ensure!(
-        installation.service.query_status()?.current_state == ServiceState::Running,
-        "start the current registered service before replacing it"
-    );
+    installation.require_idle()?;
+    installation.require_running()?;
+    let (plan, staging) = prepare(
+        &installation,
+        manifest,
+        artifact,
+        rollback_manifest,
+        rollback_artifact,
+    )?;
+    let enabled = async {
+        match installation.policy(&plan).await? {
+            AgentUpdatePolicy::Enabled => {}
+            AgentUpdatePolicy::OrganizationPaused => {
+                bail!("the organization has paused automatic agent updates")
+            }
+            AgentUpdatePolicy::DeviceOptedOut => {
+                bail!("this device has opted out of automatic agent updates")
+            }
+        }
+        ensure!(
+            winsec::publish_private_file_once(
+                &installation.root.join(PENDING),
+                &serde_json::to_vec(&plan)?
+            )?,
+            "an agent replacement is already pending"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = enabled {
+        cleanup_preparation(&staging);
+        return Err(error);
+    }
+    installation.apply_pending(&plan, &staging)
+}
+
+fn prepare(
+    installation: &Installation,
+    manifest: &Path,
+    artifact: &Path,
+    rollback_manifest: &Path,
+    rollback_artifact: &Path,
+) -> Result<(Plan, PathBuf)> {
     let device = installation.device()?;
     let id = Uuid::new_v4();
     let staging = installation.root.join(id.to_string());
@@ -218,12 +258,8 @@ pub async fn apply(
         winsec::create_dir(&staging, winsec::READABLE)? == winsec::Created::New,
         "cannot create a fresh staging directory"
     );
-    let prepared = async {
-        copy_bounded(
-            manifest,
-            &staging.join("candidate.json"),
-            MAX_MANIFEST_BYTES,
-        )?;
+    let result = (|| {
+        copy_bounded(manifest, &staging.join(NEXT_MANIFEST), MAX_MANIFEST_BYTES)?;
         copy_bounded(artifact, &staging.join(NEXT), MAX_WINDOWS_AGENT_BYTES)?;
         copy_bounded(
             rollback_manifest,
@@ -235,82 +271,90 @@ pub async fn apply(
             &staging.join(PREVIOUS),
             MAX_WINDOWS_AGENT_BYTES,
         )?;
-        winsec::check_tree(&staging, true)?;
+        let plan = installation.verify_bundle(&staging, id, device)?;
+        Ok::<_, anyhow::Error>((plan, staging.clone()))
+    })();
+    if result.is_err() {
+        cleanup_preparation(&staging);
+    }
+    result
+}
+
+fn cleanup_preparation(staging: &Path) {
+    if let Err(error) = fs::remove_dir_all(staging) {
+        tracing::warn!(%error, "could not remove unused agent update staging files");
+    }
+}
+
+impl Installation {
+    fn require_idle(&self) -> Result<()> {
+        ensure!(
+            self.pending()?.is_none(),
+            "an unfinished change is staged; run update-recover from the original release copy"
+        );
+        Ok(())
+    }
+
+    fn require_running(&self) -> Result<()> {
+        ensure!(
+            self.service.query_status()?.current_state == ServiceState::Running,
+            "start the current registered service before replacing it"
+        );
+        Ok(())
+    }
+
+    async fn policy(&self, plan: &Plan) -> Result<AgentUpdatePolicy> {
+        connection::observe_update_policy(&self.config, plan.candidate.clone())
+            .await
+            .context("cannot confirm fleet eligibility for the verified candidate")
+    }
+
+    fn verify_bundle(&self, staging: &Path, id: Uuid, device: Uuid) -> Result<Plan> {
+        winsec::check_tree(staging, true)?;
         let previous = update_verify::check_rollback(
             &staging.join(PREVIOUS_MANIFEST),
             &staging.join(PREVIOUS),
-            &installation.key,
+            &self.key,
         )?;
         ensure!(
-            matches_release(&installed_bytes(&installation.executable)?, &previous)?,
+            matches_release(&installed_bytes(&self.executable)?, &previous)?,
             "the fallback must match the currently installed signed agent exactly"
         );
-        let candidate = update_verify::check(
-            &staging.join("candidate.json"),
-            &staging.join(NEXT),
-            &installation.key,
-        )?;
-        match connection::observe_update_policy(&installation.config, candidate.clone())
-            .await
-            .context("cannot confirm fleet eligibility for the verified candidate")?
-        {
-            AgentUpdatePolicy::Enabled => {}
-            AgentUpdatePolicy::OrganizationPaused => {
-                bail!("the organization has paused automatic agent updates")
-            }
-            AgentUpdatePolicy::DeviceOptedOut => {
-                bail!("this device has opted out of automatic agent updates")
-            }
-        }
-        let plan = Plan {
+        let candidate =
+            update_verify::check(&staging.join(NEXT_MANIFEST), &staging.join(NEXT), &self.key)?;
+        Ok(Plan {
             id,
             device,
             previous,
             candidate,
-        };
-        ensure!(
-            winsec::publish_private_file_once(
-                &installation.root.join(PENDING),
-                &serde_json::to_vec(&plan)?
-            )?,
-            "an agent replacement is already pending"
-        );
-        Ok::<_, anyhow::Error>(plan)
+        })
     }
-    .await;
-    let plan = match prepared {
-        Ok(plan) => plan,
-        Err(error) => {
-            // No service changes occur during preparation.
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-    };
 
-    let upgrade = (|| {
-        stop(&installation.service)?;
-        ensure!(
-            matches_release(&installed_bytes(&installation.executable)?, &plan.previous)?,
-            "the installed image changed while the update was prepared"
-        );
-        replace(&staging.join(NEXT), &installation.executable)?;
-        ensure!(
-            matches_release(&installed_bytes(&installation.executable)?, &plan.candidate)?,
-            "the installed candidate did not match the verified digest"
-        );
-        installation.restart_and_confirm(&staging, &plan.candidate.version)
-    })();
-    match upgrade {
+    fn apply_pending(&self, plan: &Plan, staging: &Path) -> Result<()> {
+        let upgrade = (|| {
+            stop(&self.service)?;
+            ensure!(
+                matches_release(&installed_bytes(&self.executable)?, &plan.previous)?,
+                "the installed image changed while the update was prepared"
+            );
+            replace(&staging.join(NEXT), &self.executable)?;
+            ensure!(
+                matches_release(&installed_bytes(&self.executable)?, &plan.candidate)?,
+                "the installed candidate did not match the verified digest"
+            );
+            self.restart_and_confirm(staging, &plan.candidate.version)
+        })();
+        match upgrade {
         Ok(pid) => {
-            installation.finish(&staging).context(
+            self.finish(staging).context(
                 "the candidate authenticated but the recovery record could not be finalized",
             )?;
             println!("Installed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.candidate.version, hex::encode(plan.candidate.sha256.0), plan.device);
             Ok(())
         }
-        Err(upgrade) => match installation.restore(&plan, &staging) {
+        Err(upgrade) => match self.restore(plan, staging) {
             Ok(pid) => {
-                installation.finish(&staging).context(
+                self.finish(staging).context(
                     "the signed fallback authenticated but the recovery record could not be finalized",
                 )?;
                 bail!(
@@ -323,6 +367,7 @@ pub async fn apply(
                 staging.display()
             ),
         },
+    }
     }
 }
 

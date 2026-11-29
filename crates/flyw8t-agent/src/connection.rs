@@ -397,6 +397,10 @@ impl Agent {
                         running_jobs,
                     }).await?;
                     ws.send(Message::Ping(Vec::new().into())).await?;
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    if crate::service::in_dispatcher() && !stop.is_cancelled() {
+                        crate::update_install::consider_queued(self.device_id);
+                    }
                     if let Err(e) = self.journal.prune() {
                         tracing::warn!(error = %format!("{e:#}"), "journal prune failed");
                     }

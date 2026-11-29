@@ -534,3 +534,9 @@ Workspace formatting, Clippy and 430 tests passed. The separate Chromium visual 
 An isolated console can use a local Windows template with a required SHA-256 pin. The existing publisher-verified signing artifact supplies the file and its separately verified digest. The server checks the size and digest, ensures the embedded agent version matches the console, and refuses an image that is already an enrollment package. A same-family review checked the protected workflow and publisher boundary.
 
 Formatting and server Clippy passed on 10t7. The loader refused incomplete settings, bad digests, oversized debug images, and invalid agent bytes. The 8.5 MB optimized Windows lab image with SHA-256 `3266cf4d70e49090bcd56dd9f482de1d590dd33b043b16ad0b5e1fbe2d5ccbeb` passed as 0.3.0 and was refused as 0.3.1. This unsigned fixture tested the packaging input checks. The protected candidate signing and PCB-backed managed Intune assignment remain open.
+
+## Signed bundle queue on reconnect, 2026-11-29
+
+An elevated administrator can stage a signed bundle in the agent's protected local queue. The authenticated Windows service checks it through a bounded background worker and launches only the verified local controller. Current fleet eligibility is checked before the queued record becomes the durable replacement and recovery record. A started attempt consumes its queue, and offline or paused endpoints retain the staged bundle.
+
+All 42 Linux agent unit tests passed on 10t7. The scheduler regression failed when its in-flight guard was removed and passed after restoration. The Windows GNU x64 format, strict Clippy, and agent cross-build passed. The unsigned diagnostic executable SHA-256 was `6159b2dfe6ddf97f817183fc479a3255b6f398b71c8a329e680da62cab0d1ff6`. Native Windows acceptance still needs a managed bundle assignment, authenticated catch-up, service replacement, and rollback with two publisher-signed builds.

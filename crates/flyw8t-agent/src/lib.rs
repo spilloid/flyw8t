@@ -23,6 +23,9 @@ pub mod trust;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod update_install;
 #[cfg(all(test, not(all(windows, target_arch = "x86_64"))))]
+#[path = "update_install/queue_poll.rs"]
+mod update_install_queue_tests;
+#[cfg(all(test, not(all(windows, target_arch = "x86_64"))))]
 #[path = "update_install/receipt.rs"]
 mod update_install_receipt_tests;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
