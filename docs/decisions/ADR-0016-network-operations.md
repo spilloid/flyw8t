@@ -9,8 +9,8 @@ service/ticketing integration. Products retain independent engines and deploymen
 Network assets are agentless, site-scoped records with stable UUIDs and collected/received
 observations. Collector credentials are a separate identity plane bound to organization,
 site and range at registration. They never inherit a user's API permissions. Existing
-NetViz v1 push compatibility is retained. Access links identify an already-pinned PortGlass
-probe and prefill a local review; they do not create trust or authorize a destination.
+NetViz v1 push compatibility is retained. The access handoff identifies an already-pinned
+PortGlass probe and the destination for local review. PortGlass handles authorization.
 
 The first sprint delivers collector registration/revocation, inventory, bounded discovery
 history, site navigation and access handoff. Health collection, alerting, physical topology,

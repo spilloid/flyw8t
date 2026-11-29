@@ -734,7 +734,6 @@ pub async fn open_interface(
         }
         let target = format!("{}:{port}", a.ip);
         let scheme = if matches!(port, 443 | 8443) { "https" } else { "http" };
-        let uri = format!("portglass://connect?fingerprint={fingerprint}&target={target}&scheme={scheme}");
         Audit::user(&p, "network.access_requested")
             .org(org)
             .target("network_asset", id)
@@ -743,7 +742,7 @@ pub async fn open_interface(
             .record(&mut *tx)
             .await?;
         tx.commit().await?;
-        html(flyw8t_web::network_launch_page(&ctx(&p, None), a, &uri, &target, name.as_deref()))
+        html(flyw8t_web::network_access_review_page(&ctx(&p, None), a, fingerprint, &target, scheme, name.as_deref()))
     })
     .await
 }

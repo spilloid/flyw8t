@@ -179,7 +179,7 @@ pub fn network_asset_page(
         <form class="inline-form" method="post" action=format!("/network/assets/{}/open",a.id)>
             <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
             {node_field}
-            <label>"Management interface"<select name="port">{ports}</select></label><button type="submit" disabled=!ready>"Review in PortGlass"</button>
+            <label>"Management interface"<select name="port">{ports}</select></label><button type="submit" disabled=!ready>"Review connection"</button>
         </form>
     });
     let history=history.into_iter().map(|h|view!{
@@ -198,7 +198,7 @@ pub fn network_asset_page(
         <section class="card"><h2>"Device access"</h2><p>"Open an authorized web interface in PortGlass on your computer."</p>{access}
             {(!has_ports).then(||view!{<p class="muted">"No supported web interface was reported in this scan."</p>})}
             {(!ready&&has_ports).then(||view!{<p class="muted">"Access needs a recent reachable observation from an active collector and an available PortGlass probe."</p>})}
-            <p class="small muted">"PortGlass asks you to review the destination. The site's probe decides whether access is allowed."</p>
+            <p class="small muted">"Review the destination before connecting in PortGlass. The site's probe decides whether access is allowed."</p>
             <a href=format!("/network/collectors/{}",c.id)>"Collector and access settings"</a>
         </section></div>
         <section class="card"><h2>"Discovery history"</h2><p class="muted small">"Latest 30 observations; up to 100 retained per asset. Scan evidence is cached, not a live connection."</p><ol class="timeline">{history}</ol></section>
@@ -261,22 +261,41 @@ pub fn network_collector_created(ctx: &PageCtx, id: Uuid, config: &str) -> Strin
     shell("Set up collector", ctx, Nav::Network, None, body)
 }
 
-pub fn network_launch_page(
+pub fn network_access_review_page(
     ctx: &PageCtx,
     a: NetworkAsset,
-    uri: &str,
+    fingerprint: &str,
     target: &str,
+    scheme: &str,
     node: Option<&str>,
 ) -> String {
+    let mut probe_pin = String::from("sha256:");
+    for (index, digit) in fingerprint.chars().enumerate() {
+        if index != 0 && index.is_multiple_of(4) {
+            probe_pin.push(':');
+        }
+        probe_pin.push(digit.to_ascii_uppercase());
+    }
+    let command =
+        format!("portglass connect --probe=\"PROBE_NAME\" --target {target} --scheme {scheme}");
     let body = view! {
-        <p class="crumbs"><a href=format!("/network/assets/{}",a.id)>{asset_name(&a)}</a>" / Device access"</p><h1>"Continue in PortGlass"</h1>
-        <section class="card"><p>{format!("{} / {} · {}",a.site.organization,a.site.name,target)}</p>
-            {node.map(|name| view! { <p>"Selected network node "<strong>{name.to_owned()}</strong></p> })}
-            <p>"Open your local PortGlass controller, review the prefilled probe and destination, then connect."</p>
-            <a class="button" href=uri.to_owned()>"Open PortGlass"</a>
-            <p class="small muted">"Requires a PortGlass controller with console links registered and this site's probe already pinned. This handoff does not confirm a connection."</p>
-            <details><summary>"Manual handoff"</summary><p>"If browser links are unavailable, run:"</p><pre class="output">{format!("portglass open-url \"{uri}\"")}</pre></details>
+        <p class="crumbs"><a href=format!("/network/assets/{}",a.id)>{asset_name(&a)}</a>" / Device access"</p><h1>"PortGlass connection details"</h1>
+        <section class="card"><dl class="facts">
+            <dt>"Site"</dt><dd>{format!("{} / {}",a.site.organization,a.site.name)}</dd>
+            <dt>"Network node"</dt><dd>{node.unwrap_or("Discovery probe").to_owned()}</dd>
+            <dt>"Interface"</dt><dd class="mono">{format!("{scheme}://{target}")}</dd>
+            <dt>"Probe fingerprint"</dt><dd class="mono">{probe_pin}</dd>
+        </dl>
+            <p>"Run "<code>"portglass probe list"</code>" to find the local probe with this fingerprint. In PortGlass, select that probe, enter the interface address above, and choose Connect."</p>
+            <details><summary>"Terminal command"</summary><p>"Replace PROBE_NAME with the matching local probe name."</p><pre class="output">{command}</pre></details>
+            <p class="small muted">"Flyw8t records this request. PortGlass reports the connection status."</p>
         </section>
     };
-    shell("Open device interface", ctx, Nav::Network, None, body)
+    shell(
+        "PortGlass connection details",
+        ctx,
+        Nav::Network,
+        None,
+        body,
+    )
 }

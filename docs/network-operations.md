@@ -39,38 +39,27 @@ inventory and history; in-flight writes serialize with revocation on the collect
 
 Run a PortGlass probe at the site and configure its normal controller authorization,
 destination allowlist and optional relay. In flyw8t, save that probe's SHA-256
-fingerprint on the corresponding collector. This is public identity metadata, not a
-credential or a new trust grant. Each technician must already have exactly one matching
-probe pinned in their own PortGlass controller.
+fingerprint on the corresponding collector. Each technician pins that probe in their local
+PortGlass controller using its normal enrollment process.
 
-From a recently reachable network asset, choose a discovered web port and **Review in
-PortGlass**. The handoff page opens the local controller with the right probe and target
-prefilled. The person must press Connect there. PortGlass's existing mTLS, allowlist,
-session lifetime, isolated browser and audit checks still apply. The console records an
-access **request**, never a successful connection it has not observed.
+From a recently reachable network asset, choose a discovered web port and **Review connection**.
+The review shows the exact interface address, network node and probe fingerprint. Run
+`portglass probe list` on the technician's machine and match the full fingerprint. Select the
+matching probe in PortGlass, enter the interface address shown in Flyw8t, and choose **Connect**.
+The review also provides the supported `portglass connect` command for that destination. Use
+the matching local probe name in the command.
 
-The handoff rechecks the technician's sign-in, the collector's current access settings,
-and the site's current inventory. It records the access request before returning the
-link. A collector revocation or newer conflicting observation takes effect before any
-handoff that has to wait for that change.
-
-The PortGlass controller must include the `open-url` command from this sprint. On Windows,
-register browser links explicitly after putting the executable in its permanent location:
-
-```powershell
-.\scripts\register-console-links.ps1 -ControllerPath 'C:\Tools\PortGlass\portglass.exe'
-```
-
-Registration is per-user and needs no elevation. Use `-Unregister` to remove it.
-The handoff page also gives a `portglass open-url "portglass://connect?..."` command
-for computers without a protocol registration. macOS browser-link registration is not
-implemented in this sprint; the CLI handoff works where the controller is available.
+The handoff rechecks the technician's sign-in, current collector access settings and site
+inventory, then records the access request. A collector revocation or newer conflicting
+observation takes effect before any handoff that has to wait for that change. PortGlass enforces
+its existing mutual TLS, allowlist, session lifetime and isolated browser requirements. Its
+controller reports the connection result.
 
 Only discovered ports 80, 443, 8080 and 8443 are offered initially. Stale observations,
 revoked collectors, no-response observations and addresses reported more recently for
-another asset cannot launch through the console. The link contains only a probe
-fingerprint, IPv4 address/port and HTTP(S) scheme. It cannot supply a probe address,
-new trust, credentials, command, browser flags or an arbitrary URL path.
+another asset cannot be handed off through the console. The review displays a public probe
+fingerprint and IPv4 address, port and HTTP(S) scheme. The controller uses only its locally
+configured route and trusted probe identity.
 
 ## Identity, history and freshness
 
@@ -120,7 +109,7 @@ asset and collector pages at all existing widths and themes.
 
 An authorized enrollment administrator opens the site's collector, sets its pinned PortGlass probe fingerprint, and selects the enrolled device running that probe under **Opt in an enrolled network node**. Select **None** to remove the association. Flyw8t checks that the device is enrolled in the same site. The administrator confirms which machine runs the pinned probe.
 
-From **Network**, open an asset, select an eligible **Network node** and an observed management interface, and choose **Review in PortGlass**. The node appears while its enrolled agent is connected and the destination falls in the associated collector's registered range. Flyw8t rechecks the binding, enrollment, connection, asset freshness and destination at handoff. The original discovery probe remains available when it has its own pin.
+From **Network**, open an asset, select an eligible **Network node** and an observed management interface, and choose **Review connection**. The node appears while its enrolled agent is connected and the destination falls in the associated collector's registered range. Flyw8t rechecks the binding, enrollment, connection, asset freshness and destination at handoff. The original discovery probe remains available when it has its own pin.
 
 The review page identifies the selected node and destination. Its audit entry includes the operator, asset, observed interface, discovery collector, selected node and access collector and records `handoff_only`. PortGlass enforces its own authorization and reports whether the connection opened in its controller.
 

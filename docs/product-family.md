@@ -53,7 +53,7 @@ not replace MUI in AnchorDesk or claim the console uses custom elements already.
 |---|---|---|
 | flyw8t | RMM organizations/sites, network asset UUIDs, collectors, endpoint jobs, policies and operational audit | Public authenticated APIs and narrowly scoped collector ingest |
 | NetViz | Discovery engine and observations; standalone scanner remains useful | Existing versioned probe contract |
-| PortGlass | Pinned trust, destination policy enforcement, device sessions and browser lifetime | Untrusted prefill link; explicit local Connect |
+| PortGlass | Pinned trust, destination policy enforcement, device sessions and browser lifetime | Reviewed destination and probe pin, explicit local connection |
 | AnchorDesk | Tickets, customer/contact records, service workflow and ticket-side configuration records | Device-provider references and future ticket/context links; no shared database |
 
 AnchorDesk already has a multi-provider inventory model and company-associated probes.

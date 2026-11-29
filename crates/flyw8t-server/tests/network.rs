@@ -365,7 +365,7 @@ async fn every_network_view_and_change_obeys_organization_scope_and_csrf() {
         StatusCode::FORBIDDEN
     );
     let read_page = read.get(&server, &format!("/network/assets/{a1}")).await;
-    assert!(!read_page.body.contains("Review in PortGlass"));
+    assert!(!read_page.body.contains("Review connection"));
     let r = server
         .request(
             Request::post(format!("/sites/{s1}/network-collectors"))
@@ -422,14 +422,15 @@ async fn access_requires_fresh_evidence_a_web_port_and_an_unambiguous_address() 
     }
     let r = admin.post(&server, &path, &[("port", "443")]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(
-        r.body.contains(&format!(
-            "portglass://connect?fingerprint={fp}&amp;target=192.168.1.20:443&amp;scheme=https"
-        )),
-        "{}",
-        r.body
-    );
-    assert!(r.body.contains("does not confirm a connection"));
+    assert!(r.body.contains("PortGlass connection details"));
+    assert!(r.body.contains("portglass probe list"));
+    assert!(r.body.contains("portglass connect --probe="));
+    assert!(r.body.contains("--target 192.168.1.20:443 --scheme https"));
+    assert!(r.body.contains("sha256:"));
+    assert!(r.body.contains(&["ABAB"; 16].join(":")));
+    assert!(r.body.contains("PortGlass reports the connection status."));
+    assert!(!r.body.contains("portglass://"));
+    assert!(!r.body.contains("open-url"));
     let audit:Value=sqlx::query_as::<_,(Value,)>("SELECT detail FROM audit_events WHERE action='network.access_requested' ORDER BY id DESC LIMIT 1").fetch_one(&server.state.db).await.unwrap().0;
     assert_eq!(audit["outcome"], "handoff_only");
     push(&server,"/probe/devices",&key,json!({"devices":[observation("192.168.1.20","02:11:22:33:44:55",at+Duration::seconds(1))]})).await;
@@ -509,7 +510,7 @@ async fn access_waits_for_an_in_flight_collector_revocation() {
         revoke.commit().await.unwrap();
     });
     assert_eq!(handoff.status, StatusCode::CONFLICT, "{}", handoff.body);
-    assert!(!handoff.body.contains("portglass://connect"));
+    assert!(!handoff.body.contains("PortGlass connection details"));
     let audit_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_events WHERE action='network.access_requested' AND target_id=$1",
     )
@@ -533,6 +534,13 @@ async fn network_access_rechecks_an_opted_in_same_site_enrolled_node() {
     let (route, _) = register(&server, &admin, office, "192.168.1.0/25").await;
     let local = enroll_at_site(&server, &admin, org, office).await;
     let elsewhere = enroll_at_site(&server, &admin, org, branch).await;
+    let node_name = "Office access node";
+    sqlx::query("UPDATE devices SET display_name=$1 WHERE id=$2")
+        .bind(node_name)
+        .bind(local.device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
     let observed = OffsetDateTime::now_utc();
     assert_eq!(
         push(
@@ -625,15 +633,18 @@ async fn network_access_rechecks_an_opted_in_same_site_enrolled_node() {
         )
         .await;
     assert_eq!(out_of_range.status, StatusCode::CONFLICT);
-    assert!(!out_of_range.body.contains("portglass://connect"));
+    assert!(!out_of_range.body.contains("PortGlass connection details"));
 
     let handoff = admin.post(&server, &open, &fields).await;
     assert_eq!(handoff.status, StatusCode::OK, "{}", handoff.body);
-    assert!(handoff.body.contains("Selected network node"));
-    assert!(handoff.body.contains(&format!(
-        "portglass://connect?fingerprint={fingerprint}&amp;target=192.168.1.20:443&amp;scheme=https"
-    )));
-    assert!(handoff.body.contains("does not confirm a connection"));
+    assert!(handoff.body.contains("Network node"));
+    assert!(handoff.body.contains(node_name));
+    assert!(handoff.body.contains("https://192.168.1.20:443"));
+    assert!(handoff.body.contains(&["ABAB"; 16].join(":")));
+    assert!(handoff
+        .body
+        .contains("PortGlass reports the connection status."));
+    assert!(!handoff.body.contains("portglass://"));
     let audit: Value = sqlx::query_scalar(
         "SELECT detail FROM audit_events WHERE action='network.access_requested' AND target_id=$1",
     )
@@ -644,6 +655,8 @@ async fn network_access_rechecks_an_opted_in_same_site_enrolled_node() {
     assert_eq!(audit["network_node_id"], json!(local.device_id));
     assert_eq!(audit["access_collector_id"], json!(route));
     assert_eq!(audit["collector_id"], json!(discovery));
+    assert_eq!(audit["target"], "192.168.1.20:443");
+    assert_eq!(audit["probe_fingerprint"], fingerprint);
     assert_eq!(audit["outcome"], "handoff_only");
 
     assert_eq!(
