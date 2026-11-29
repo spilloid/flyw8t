@@ -1,5 +1,6 @@
 use super::queue_poll::Poll;
 use super::*;
+use crate::service_work::WorkGate;
 use flyw8t_protocol::script::WindowsExecutionAccount;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -106,20 +107,29 @@ async fn apply_verified_queue(state: &Path) -> Result<()> {
     if installation.policy(&plan).await? != AgentUpdatePolicy::Enabled {
         return Ok(());
     }
+    // This is the controller's own reservation. If work started after the launch
+    // reservation was released, leave the queue intact and try a later check-in.
+    // Keep the lock through SCM stop, replacement, and confirmed reconnect.
+    let Some(_reservation) = WorkGate::existing(state)?.try_replace()? else {
+        return Ok(());
+    };
+    if installation.service.query_status()?.current_state != ServiceState::Running {
+        return Ok(());
+    }
     move_file(&queued, &installation.root.join(PENDING), false)
         .context("committing the queued update and its recovery record")?;
     installation.apply_pending(&plan, &staging)
 }
 
 /// Schedule a small, bounded check only from an authenticated service session.
-pub(crate) fn consider_queued(device: Uuid) {
+pub(crate) fn consider_queued(device: Uuid, work_gate: WorkGate) {
     if !POLL.lock().unwrap().start(Instant::now()) {
         return;
     }
     if let Err(error) = std::thread::Builder::new()
         .name("flyw8t-update-queue".into())
         .spawn(move || {
-            if let Err(error) = launch_controller(device) {
+            if let Err(error) = launch_controller(device, &work_gate) {
                 tracing::warn!(%error, "queued agent update check failed");
             }
             POLL.lock().unwrap().finish();
@@ -130,7 +140,7 @@ pub(crate) fn consider_queued(device: Uuid) {
     }
 }
 
-fn launch_controller(device: Uuid) -> Result<()> {
+fn launch_controller(device: Uuid, work_gate: &WorkGate) -> Result<()> {
     let root = staging_root()?;
     let queued = root.join(QUEUED);
     if root.join(PENDING).try_exists()? || !queued.try_exists()? {
@@ -153,15 +163,24 @@ fn launch_controller(device: Uuid) -> Result<()> {
         "the controller does not match the verified release"
     );
 
-    let status = Command::new(&path)
+    let Some(launch_reservation) = work_gate.try_replace()? else {
+        return Ok(());
+    };
+    let mut child = Command::new(&path)
         .arg("update-apply-queued")
         .current_dir(&root)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .context("starting the protected Windows update controller")?;
+    // Do not carry the service's reservation across the child's SCM stop.
+    // The controller acquires its own lock before changing the durable queue.
+    drop(launch_reservation);
+    let status = child
+        .wait()
+        .context("waiting for the protected Windows update controller")?;
     ensure!(
         status.success(),
         "the protected Windows update controller exited with {status}"

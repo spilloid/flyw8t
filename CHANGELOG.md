@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
 - Serve a configured signed Windows agent release over an authenticated, fleet-policy-checked update fetch and record delivery eligibility in Device Activity. The service updater must still connect the fetch to Windows staging and replacement.
 - Bind Windows support helper consent to the named local window and close the helper session when that window, Windows logon, or desktop changes.
 - Open PowerShell in the browser through an opted-in Windows agent. The terminal verifies the LocalSystem account, supports Ctrl+C and prompt replies, and can reattach to the same process after a brief disconnect.

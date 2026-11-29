@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -68,6 +68,12 @@ impl<E: Into<anyhow::Error>> From<E> for SessionError {
     }
 }
 
+struct JobPermit {
+    _slot: OwnedSemaphorePermit,
+    #[cfg(windows)]
+    _work: crate::service_work::WorkPermit,
+}
+
 pub struct Agent {
     cfg: AgentConfig,
     device_id: Uuid,
@@ -84,6 +90,8 @@ pub struct Agent {
     events_rx: tokio::sync::Mutex<mpsc::Receiver<AgentMsg>>,
     #[cfg(windows)]
     terminal: crate::terminal::Runtime,
+    #[cfg(windows)]
+    work_gate: Option<crate::service_work::WorkGate>,
     started: Instant,
     /// Held for the agent's lifetime: one process per state directory (see `lock_state_dir`).
     _lock: std::fs::File,
@@ -103,8 +111,15 @@ impl Agent {
         let policy = crate::script::load_policy(&cfg.state_dir)?;
         let device_key_id = key_id(KeyKind::Device, key.public_key());
         let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let work_gate = crate::service::in_dispatcher()
+            .then(|| crate::service_work::WorkGate::initialize(&cfg.state_dir))
+            .transpose()?;
+        #[cfg(all(windows, not(target_arch = "x86_64")))]
+        let work_gate = None;
         #[cfg(windows)]
-        let terminal = crate::terminal::Runtime::new(cfg.state_dir.clone(), device_id)?;
+        let terminal =
+            crate::terminal::Runtime::new(cfg.state_dir.clone(), device_id, work_gate.clone())?;
         Ok(Arc::new(Self {
             cfg,
             device_id,
@@ -121,6 +136,8 @@ impl Agent {
             events_rx: tokio::sync::Mutex::new(events_rx),
             #[cfg(windows)]
             terminal,
+            #[cfg(windows)]
+            work_gate,
             started: Instant::now(),
             _lock: lock,
         }))
@@ -400,8 +417,8 @@ impl Agent {
                     }).await?;
                     ws.send(Message::Ping(Vec::new().into())).await?;
                     #[cfg(all(windows, target_arch = "x86_64"))]
-                    if crate::service::in_dispatcher() && !stop.is_cancelled() {
-                        crate::update_install::consider_queued(self.device_id);
+                    if let Some(gate) = self.work_gate.as_ref().filter(|_| !stop.is_cancelled()) {
+                        crate::update_install::consider_queued(self.device_id, gate.clone());
                     }
                     if let Err(e) = self.journal.prune() {
                         tracing::warn!(error = %format!("{e:#}"), "journal prune failed");
@@ -461,6 +478,26 @@ impl Agent {
         })
     }
 
+    fn admit_job(&self) -> Result<JobPermit, NotAccepted> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| NotAccepted::Busy)?;
+        #[cfg(windows)]
+        let work = crate::service_work::WorkGate::admit(self.work_gate.as_ref())
+            .map_err(|error| {
+                tracing::error!(%error, "could not reserve Windows service work");
+                NotAccepted::StorageError
+            })?
+            .ok_or(NotAccepted::Busy)?;
+        Ok(JobPermit {
+            _slot: slot,
+            #[cfg(windows)]
+            _work: work,
+        })
+    }
+
     fn on_offer(self: &Arc<Self>, job_id: Uuid, action: Action, timeout_secs: u32) -> JobReport {
         let not_accepted = |reason| JobReport {
             job_id,
@@ -474,8 +511,9 @@ impl Agent {
         if action.validate().is_err() {
             return not_accepted(NotAccepted::InvalidParams);
         }
-        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-            return not_accepted(NotAccepted::Busy);
+        let permit = match self.admit_job() {
+            Ok(permit) => permit,
+            Err(reason) => return not_accepted(reason),
         };
         let timeout =
             Duration::from_secs(timeout_secs.clamp(1, action.info().max_timeout_secs).into());
@@ -544,13 +582,14 @@ impl Agent {
         if let Err(why) = first {
             return refuse(why);
         }
-        let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-            return JobReport {
-                job_id,
-                phase: JobPhase::NotAccepted {
-                    reason: NotAccepted::Busy,
-                },
-            };
+        let permit = match self.admit_job() {
+            Ok(permit) => permit,
+            Err(reason) => {
+                return JobReport {
+                    job_id,
+                    phase: JobPhase::NotAccepted { reason },
+                }
+            }
         };
         match self
             .journal

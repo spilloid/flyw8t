@@ -13,7 +13,7 @@
     expired: "The reconnect window expired",
     agent_stopped: "The agent stopped the session",
     unavailable: "The agent could not open or resume PowerShell",
-    busy: "Another attachment is using this terminal",
+    busy: "The device is busy",
     invalid_input: "The agent refused terminal input",
     consent_declined: "Local approval declined",
     consent_timed_out: "Local approval timed out",

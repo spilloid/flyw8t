@@ -7,6 +7,7 @@ mod receipt;
 pub(crate) use queue::consider_queued;
 pub use queue::{apply_queued, stage};
 
+use crate::service_work::WorkGate;
 use crate::{connection, service, update_verify, winsec, AgentConfig, AGENT_VERSION};
 use anyhow::{bail, ensure, Context, Result};
 use flyw8t_protocol::agent_update::{
@@ -228,7 +229,7 @@ pub async fn apply(
         rollback_manifest,
         rollback_artifact,
     )?;
-    let enabled = async {
+    let prepared = async {
         match installation.policy(&plan).await? {
             AgentUpdatePolicy::Enabled => {}
             AgentUpdatePolicy::OrganizationPaused => {
@@ -238,6 +239,8 @@ pub async fn apply(
                 bail!("this device has opted out of automatic agent updates")
             }
         }
+        let reservation = WorkGate::reserve_if_present(state)?;
+        installation.require_running()?;
         ensure!(
             winsec::publish_private_file_once(
                 &installation.root.join(PENDING),
@@ -245,13 +248,16 @@ pub async fn apply(
             )?,
             "an agent replacement is already pending"
         );
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(reservation)
     }
     .await;
-    if let Err(error) = enabled {
-        cleanup_preparation(&staging);
-        return Err(error);
-    }
+    let _reservation = match prepared {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            cleanup_preparation(&staging);
+            return Err(error);
+        }
+    };
     installation.apply_pending(&plan, &staging)
 }
 
@@ -390,6 +396,7 @@ pub fn recover(state: &Path) -> Result<()> {
         .context("no pending agent replacement to recover")?;
     let staging = installation.root.join(plan.id.to_string());
     winsec::check_tree(&staging, true)?;
+    let _reservation = WorkGate::reserve_if_present(state)?;
     let pid = installation.restore(&plan, &staging)?;
     installation.finish(&staging, PREVIOUS_MANIFEST, &plan.previous)?;
     println!("Restored signed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.previous.version, hex::encode(plan.previous.sha256.0), plan.device);

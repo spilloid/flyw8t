@@ -16,6 +16,8 @@ pub mod runner;
 pub mod script;
 #[cfg(windows)]
 pub mod service;
+#[cfg(any(windows, test))]
+mod service_work;
 pub mod spent;
 pub mod terminal;
 pub mod tls;

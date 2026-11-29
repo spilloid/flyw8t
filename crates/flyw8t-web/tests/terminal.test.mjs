@@ -218,6 +218,7 @@ test("attended termination reasons are visible and remove input access", () => {
   for (const [reason, label, approved] of [
     ["consent_declined", "Local approval declined", false],
     ["consent_timed_out", "Local approval timed out", false],
+    ["busy", "The device is busy", false],
     ["participant_ended", "Ended by the person at the device", true],
     ["user_session_ended", "Windows desktop locked or changed", true],
   ]) {

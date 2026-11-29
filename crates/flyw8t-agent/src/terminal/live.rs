@@ -2,6 +2,7 @@
 
 use super::attended::{AttendedConsole, Phase};
 use super::windows_console::{Input, InteractiveConsole, INPUT_WINDOW};
+use crate::service_work::{WorkGate, WorkPermit};
 use flyw8t_protocol::messages::BackgroundTerminalPolicy;
 use flyw8t_protocol::terminal::{
     TerminalAccount, TerminalCommand, TerminalEndReason as End, TerminalEvent,
@@ -33,7 +34,11 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub fn new(state_dir: PathBuf, device: Uuid) -> std::io::Result<Self> {
+    pub fn new(
+        state_dir: PathBuf,
+        device: Uuid,
+        work_gate: Option<WorkGate>,
+    ) -> std::io::Result<Self> {
         let (sender, commands) = sync_channel(COMMANDS);
         let stop = Arc::new(AtomicU8::new(0));
         let stop_requested = stop.clone();
@@ -46,6 +51,8 @@ impl Runtime {
                     live: None,
                     waiting: None,
                     finished: VecDeque::new(),
+                    work_gate,
+                    unconfirmed_cleanup: None,
                 }
                 .run(commands, &stop_requested);
             })?;
@@ -154,6 +161,7 @@ struct Live {
     console: Console,
     view: View,
     policy_checked: Instant,
+    work: WorkPermit,
 }
 
 impl Live {
@@ -356,6 +364,7 @@ struct Waiting {
     deadline: Instant,
     challenge: Option<Uuid>,
     closure: Option<End>,
+    work: WorkPermit,
 }
 
 impl Waiting {
@@ -379,6 +388,8 @@ struct Worker {
     live: Option<Live>,
     waiting: Option<Waiting>,
     finished: VecDeque<Finished>,
+    work_gate: Option<WorkGate>,
+    unconfirmed_cleanup: Option<WorkPermit>,
 }
 
 impl Worker {
@@ -476,7 +487,7 @@ impl Worker {
                     Some(waiting.endpoint),
                 );
             } else {
-                tracing::warn!(terminal_id = %waiting.id, "attended terminal startup cleanup unconfirmed");
+                self.hold_unconfirmed_cleanup(waiting.id, waiting.work);
             }
             return;
         }
@@ -495,6 +506,7 @@ impl Worker {
                 waiting.id,
                 waiting.endpoint,
                 Console::SignedInUser(waiting.console),
+                waiting.work,
                 now,
             );
         } else if waiting.console.phase == Phase::Approved && waiting.challenge.is_none() {
@@ -721,6 +733,18 @@ impl Worker {
             endpoint.reject(id, End::PolicyDisabled);
             return;
         }
+        let work = match WorkGate::admit(self.work_gate.as_ref()) {
+            Ok(Some(work)) => work,
+            Ok(None) => {
+                endpoint.reject(id, End::Busy);
+                return;
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not reserve Windows service work for the terminal");
+                endpoint.reject(id, End::Unavailable);
+                return;
+            }
+        };
         if account == TerminalAccount::SignedInUser {
             let Some(requested_by) =
                 requested_by.filter(|name| !name.trim().is_empty() && name.len() <= 512)
@@ -737,6 +761,7 @@ impl Worker {
                         deadline: now + TERMINAL_CONSENT_TIMEOUT,
                         challenge: None,
                         closure: None,
+                        work,
                     })
                 }
                 Err(error) => {
@@ -754,10 +779,17 @@ impl Worker {
                 return;
             }
         };
-        self.attach_new(id, endpoint, Console::LocalSystem(console), now);
+        self.attach_new(id, endpoint, Console::LocalSystem(console), work, now);
     }
 
-    fn attach_new(&mut self, id: Uuid, endpoint: Endpoint, console: Console, now: Instant) {
+    fn attach_new(
+        &mut self,
+        id: Uuid,
+        endpoint: Endpoint,
+        console: Console,
+        work: WorkPermit,
+        now: Instant,
+    ) {
         let mut live = Live {
             id,
             console,
@@ -766,6 +798,7 @@ impl Worker {
                 until: now,
             },
             policy_checked: now,
+            work,
         };
         // The shell started without a command. Recheck the endpoint policy before
         // announcing that the attachment can now write to it.
@@ -773,6 +806,10 @@ impl Worker {
             endpoint.reject(id, End::PolicyDisabled);
         } else if live.attach(endpoint, 0, Instant::now()) {
             self.live = Some(live);
+            return;
+        }
+        if !live.console.shutdown() {
+            self.hold_unconfirmed_cleanup(id, live.work);
         }
     }
 
@@ -791,7 +828,7 @@ impl Worker {
             View::Detached { .. } => None,
         });
         if !result {
-            tracing::warn!(terminal_id = %live.id, "background PowerShell cleanup unconfirmed");
+            self.hold_unconfirmed_cleanup(live.id, live.work);
             return;
         }
         self.remember(live.id, reason, endpoint);
@@ -808,8 +845,13 @@ impl Worker {
                 .endpoint
                 .end(waiting.id, waiting.closure.unwrap_or(reason));
         } else {
-            tracing::warn!(terminal_id = %waiting.id, "attended terminal startup cleanup unconfirmed");
+            self.hold_unconfirmed_cleanup(waiting.id, waiting.work);
         }
+    }
+
+    fn hold_unconfirmed_cleanup(&mut self, id: Uuid, work: WorkPermit) {
+        tracing::warn!(terminal_id = %id, "terminal cleanup unconfirmed; holding the service work permit");
+        self.unconfirmed_cleanup.get_or_insert(work);
     }
 
     fn remember(&mut self, id: Uuid, reason: End, endpoint: Option<Endpoint>) {

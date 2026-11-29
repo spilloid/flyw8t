@@ -72,11 +72,17 @@ Promote the exact original `flyw8t-agent-vX.Y.Z-x86_64-pc-windows-msvc.exe` afte
 
 The fetch uses a dedicated socket to the enrolled origin. The device proves possession of its active enrollment key, and the server records its current organization and device policy for that exact release. An eligible device checks the signed manifest against its own release key and installed version before accepting the exact release identity and receiving bounded binary frames. The server rechecks the active enrollment and fleet policy after that acceptance and before sending bytes. It reserves room for one transfer per device and returns a retryable notification while the transfer slots are busy. The fetch verifies the exact byte count, digest, and embedded version. The delivery audit records the eligibility decision. The replacement receipt and authenticated reconnect establish the installed version.
 
-The Windows service still needs to connect delivery to protected staging, native publisher verification, and authenticated service replacement. The controller needs to defer restarts during active jobs and technician sessions and handle interrupted replacement recovery. The managed bootstrap still provisions the trusted key and exact signed baseline for old endpoints.
+The Windows service still needs to connect delivery to protected staging, native publisher verification, and authenticated service replacement. Interrupted replacement recovery remains a separate acceptance check. The managed bootstrap still provisions the trusted key and exact signed baseline for old endpoints.
 
 ## Fleet policy
 
 When the signed updater ships, automatic updates are enabled by default for enrolled agents that support it. An eligible agent receives the approved release as its rollout cohort opens and the device checks in. Its enrollment and job journal carry forward. An update waits for active jobs and technician sessions to finish before restarting the agent.
+
+On a supported Windows service, accepted jobs and both terminal account types hold a shared reservation in the protected agent state directory. A terminal holds it while asking for consent, while attached, and through the disconnect grace period until cleanup. An unconfirmed terminal cleanup keeps automatic replacement deferred for the life of the current agent process.
+
+For automatic queued replacement, the agent reserves exclusive access through the launch of its protected controller. The controller obtains its own exclusive reservation after checking policy. It checks that SCM still reports Running before consuming the queue and holds the reservation through replacement and reconnect. If work starts during the process handoff, or the controller observes the service stopping, the signed update stays queued. Job and terminal offers that reach the agent during the exclusive reservation receive the existing busy response. A separate operator stop can still race between the final SCM status check and the replacement's stop request.
+
+The manual `update-apply` and `update-recover` commands also honor a provisioned service work lock. An active reservation leaves the current service and any pending recovery record available. Recovery accepts a stopped service, and existing states that predate the lock retain their managed bootstrap or signed recovery path.
 
 Expose **Automatic agent updates** to administrators at the organization and device levels. A device can opt out or inherit the organization setting. Turning updates off for the organization pauses its whole fleet. An explicit opt-out persists across reconnects and upgrades, and policy changes appear in audit history. This also lets an administrator keep an Intune-managed fleet on its own update schedule.
 
