@@ -28,7 +28,7 @@ impl VersionCheck<'_> {
 
 #[cfg(test)]
 #[path = "../../flyw8t-protocol/tests/support/agent_update.rs"]
-mod release_fixture;
+pub(crate) mod release_fixture;
 
 #[cfg(test)]
 mod tests {

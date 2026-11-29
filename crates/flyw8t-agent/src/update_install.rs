@@ -1,5 +1,6 @@
 //! Locally administered replacement of the registered Windows agent service.
 
+mod baseline;
 mod queue;
 mod queue_poll;
 mod receipt;
@@ -105,7 +106,17 @@ impl Installation {
         read_optional_json(&self.root.join(PENDING))
     }
 
-    fn finish(&self, staging: &Path) -> Result<()> {
+    fn finish(&self, staging: &Path, manifest_name: &str, release: &Release) -> Result<()> {
+        let manifest = read_bounded(&staging.join(manifest_name), MAX_MANIFEST_BYTES)?;
+        let image = installed_bytes(&self.executable)?;
+        baseline::verify(&manifest, release, &self.key, &image)?;
+        let path = baseline::path(&self.root, release);
+        if !winsec::publish_private_file_once(&path, &manifest)? {
+            let recorded = read_bounded(&path, MAX_MANIFEST_BYTES)?;
+            baseline::verify(&recorded, release, &self.key, &image)?;
+        }
+        // The exact-image record is durable before the recovery record is consumed. If the
+        // updater stops here, recovery can still restore the previous image and retain its own record.
         move_file(
             &self.root.join(PENDING),
             &staging.join("finished.json"),
@@ -346,7 +357,7 @@ impl Installation {
         })();
         match upgrade {
         Ok(pid) => {
-            self.finish(staging).context(
+            self.finish(staging, NEXT_MANIFEST, &plan.candidate).context(
                 "the candidate authenticated but the recovery record could not be finalized",
             )?;
             println!("Installed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.candidate.version, hex::encode(plan.candidate.sha256.0), plan.device);
@@ -354,7 +365,7 @@ impl Installation {
         }
         Err(upgrade) => match self.restore(plan, staging) {
             Ok(pid) => {
-                self.finish(staging).context(
+                self.finish(staging, PREVIOUS_MANIFEST, &plan.previous).context(
                     "the signed fallback authenticated but the recovery record could not be finalized",
                 )?;
                 bail!(
@@ -380,7 +391,7 @@ pub fn recover(state: &Path) -> Result<()> {
     let staging = installation.root.join(plan.id.to_string());
     winsec::check_tree(&staging, true)?;
     let pid = installation.restore(&plan, &staging)?;
-    installation.finish(&staging)?;
+    installation.finish(&staging, PREVIOUS_MANIFEST, &plan.previous)?;
     println!("Restored signed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.previous.version, hex::encode(plan.previous.sha256.0), plan.device);
     Ok(())
 }
