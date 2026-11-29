@@ -574,3 +574,9 @@ The initial interlock workspace and Chromium runs on 10t7 reported 441 passes. T
 ## Script and terminal entry points, 2026-11-29
 
 The Windows device header opens the signed-script run page and the terminal policy check. The Scripts library links to a searchable, organization-scoped chooser for enrolled Windows devices. The device scope test confirms that an equally named device from another organization is absent, and the terminal protocol test follows the header action. Strict server and web Clippy plus focused PostgreSQL tests passed on 10t7. Chromium produced 240 captures across three widths and two color schemes. The device header, library, chooser, and script run page were inspected. The Windows script test also checks the chooser and approved revision form before running the signed revision; exact-candidate Windows CI remains required.
+
+## Authenticated Windows update staging, 2026-11-29
+
+The authenticated installed service downloads the approved release only after confirming a pinned key and matching installed baseline. The queue remains protected by the replacement lock and an explicit operator queue takes precedence over a download already in flight. The controller requires its own accepted SCM stop before replacing the image. An authenticated, running installed service can settle a surviving recovery record for the exact verified candidate or fallback. Verified rollback suppresses the failed digest on later automatic checks.
+
+On 10t7, formatting, strict all-target Clippy for Linux and Windows x64 GNU, and all 46 Linux agent tests passed. The executor's ping tests required the established isolated TEST-NET-1 route. Independent review and native acceptance with two protected-signer builds remain open on AnchorDesk #10212.

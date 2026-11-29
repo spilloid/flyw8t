@@ -5,9 +5,18 @@ use flyw8t_protocol::agent_update::{Release, SignedRelease};
 use std::path::{Path, PathBuf};
 
 pub(super) fn path(root: &Path, release: &Release) -> PathBuf {
+    release_path(root, "installed", release)
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn rejected_path(root: &Path, release: &Release) -> PathBuf {
+    release_path(root, "rejected", release)
+}
+
+fn release_path(root: &Path, kind: &str, release: &Release) -> PathBuf {
     let digest = release.sha256.to_string();
     root.join(format!(
-        "installed-{}-{}.json",
+        "{kind}-{}-{}.json",
         release.version,
         digest.trim_start_matches("sha256:")
     ))
@@ -77,6 +86,14 @@ mod tests {
         assert_ne!(
             path(Path::new("updates"), &release),
             path(Path::new("updates"), &different)
+        );
+        assert_ne!(
+            rejected_path(Path::new("updates"), &release),
+            rejected_path(Path::new("updates"), &different)
+        );
+        assert_ne!(
+            path(Path::new("updates"), &release),
+            rejected_path(Path::new("updates"), &release)
         );
         assert!(verify(&manifest, &release, &key, &different_image).is_err());
         assert!(verify(&manifest, &different, &key, &different_image).is_err());

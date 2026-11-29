@@ -418,7 +418,7 @@ impl Agent {
                     ws.send(Message::Ping(Vec::new().into())).await?;
                     #[cfg(all(windows, target_arch = "x86_64"))]
                     if let Some(gate) = self.work_gate.as_ref().filter(|_| !stop.is_cancelled()) {
-                        crate::update_install::consider_queued(self.device_id, gate.clone());
+                        crate::update_install::consider_update(&self.cfg, self.device_id, gate.clone(), stop.clone());
                     }
                     if let Err(e) = self.journal.prune() {
                         tracing::warn!(error = %format!("{e:#}"), "journal prune failed");
@@ -950,6 +950,15 @@ pub async fn fetch_approved_windows_update(
     installed_version: &str,
     trusted_key: &[u8; 32],
 ) -> Result<Option<DownloadedUpdate>> {
+    fetch_approved_windows_update_when(cfg, installed_version, trusted_key, |_| Ok(true)).await
+}
+
+pub(crate) async fn fetch_approved_windows_update_when(
+    cfg: &AgentConfig,
+    installed_version: &str,
+    trusted_key: &[u8; 32],
+    accept: impl FnOnce(&Release) -> Result<bool>,
+) -> Result<Option<DownloadedUpdate>> {
     let device_id = cfg.device_id.context("agent is not enrolled")?;
     let key = DeviceKey::load(&cfg.key_path())?;
     let tls = crate::tls::client_config(cfg.ca_cert_pem.as_deref())?;
@@ -982,6 +991,9 @@ pub async fn fetch_approved_windows_update(
         "update manifest exceeds the size limit"
     );
     manifest.verify_newer_metadata(trusted_key, installed_version)?;
+    if !accept(&manifest.release)? {
+        return Ok(None);
+    }
     send(
         &mut ws,
         &AgentMsg::AgentUpdateBundleAccept {

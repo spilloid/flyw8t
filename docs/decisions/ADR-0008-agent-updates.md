@@ -31,7 +31,7 @@ Both signing and verification use `flyw8t-agent-windows-x64-update.json` by defa
 
 Use `--release-version` to verify a staged pair before publication. The release version should come from the intended tag and the public key from the trusted channel used to distribute it. This mode checks the exact signed version, filename, embedded build version and artifact bytes. Use `--current-version` to check that a candidate is newer than an installed version. Both modes require the same plain Windows x64 agent image that the endpoint accepts and refuse a site enrollment installer. Authenticode verification remains part of release qualification.
 
-Published 0.2.0 Windows binaries remain usable as manual installers. Update candidates need the embedded build version, which those binaries predate. The offline verifier accepts `--current-version 0.2.0` when evaluating a newer compatible candidate. Endpoints on 0.2.0 need a managed bootstrap before they can receive automatic updates.
+Published 0.2.0 Windows binaries remain usable as manual installers. Update candidates and fallbacks require the embedded build version, which those binaries predate. The offline verifier accepts `--current-version 0.2.0` when evaluating a newer compatible candidate. From elevated managed deployment, verify the new stock executable, run `service uninstall` on the existing agent, then `service install` from the verified executable. Keep the existing state directory and enrollment. Verify the endpoint reconnects with its existing device ID before importing its baseline. Upgrade the managed assignment and its detection rule to that version together.
 
 Run `update-trust pin` as Administrator after enrollment. Supply the verification key from the offline signer through your trusted channel. The pin lives in the protected default Windows agent state directory. The first successfully stored key is the pin. Repeating it succeeds, and a request to pin a different key returns an error. Use `update-trust status` to inspect the local pin.
 
@@ -39,11 +39,14 @@ On the Windows x64 agent, `update-check` verifies an update against the running 
 
 ```powershell
 flyw8t-agent update-trust pin --public-key $env:FLYW8T_RELEASE_PUBLIC_KEY
+flyw8t-agent update-trust baseline --manifest C:\Managed\flyw8t-agent-windows-x64-update.json
 flyw8t-agent update-trust status
 flyw8t-agent update-check --manifest flyw8t-agent-windows-x64-update.json --artifact flyw8t-agent-v0.3.1-x86_64-pc-windows-msvc.exe
 ```
 
 For an offline diagnostic, `update-check --public-key KEY` uses the explicitly supplied key for that invocation. The saved pin applies when the argument is omitted.
+
+Run `update-trust baseline` from the stock agent build you just installed. Supply the separately signed manifest for that exact installed executable. The command validates the standard service registration, pinned manifest, exact embedded version and Authenticode publisher and timestamp before persisting a protected baseline keyed by version and SHA-256. It can run while the service is connected. This also bootstraps endpoints upgraded by an older controller that did not retain a baseline. Later replacements retain the exact installed candidate or fallback manifest automatically.
 
 After the enrolled server supports update preflight, add `--fleet-policy` to check whether a verified local candidate is eligible under the current fleet preference. This mode requires the locally pinned release key and queries the existing enrollment over a short-lived authenticated socket. Run as an administrator on the enrolled device. An organization pause or device opt-out yields an error. An unavailable server, revoked credential or unsupported policy query also yields an error. The long-lived agent connection and its work continue during the check.
 
@@ -72,7 +75,7 @@ Promote the exact original `flyw8t-agent-vX.Y.Z-x86_64-pc-windows-msvc.exe` afte
 
 The fetch uses a dedicated socket to the enrolled origin. The device proves possession of its active enrollment key, and the server records its current organization and device policy for that exact release. An eligible device checks the signed manifest against its own release key and installed version before accepting the exact release identity and receiving bounded binary frames. The server rechecks the active enrollment and fleet policy after that acceptance and before sending bytes. It reserves room for one transfer per device and returns a retryable notification while the transfer slots are busy. The fetch verifies the exact byte count, digest, and embedded version. The delivery audit records the eligibility decision. The replacement receipt and authenticated reconnect establish the installed version.
 
-The Windows service still needs to connect delivery to protected staging, native publisher verification, and authenticated service replacement. Interrupted replacement recovery remains a separate acceptance check. The managed bootstrap still provisions the trusted key and exact signed baseline for old endpoints.
+The authenticated Windows service checks at most once per minute. It preserves an existing local queue and checks the protected baseline before asking for a release. The service verifies both signed images and their Authenticode publishers on protected local copies before publishing a new queue. The controller applies a fresh fleet policy check before attempting replacement. A later check retries an interrupted fetch. After a verified rollback, the exact failed version and digest are recorded locally so the same approved bytes are skipped on later automatic checks. An administrator can still explicitly stage a signed bundle.
 
 ## Fleet policy
 
@@ -80,9 +83,11 @@ When the signed updater ships, automatic updates are enabled by default for enro
 
 On a supported Windows service, accepted jobs and both terminal account types hold a shared reservation in the protected agent state directory. A terminal holds it while asking for consent, while attached, and through the disconnect grace period until cleanup. An unconfirmed terminal cleanup keeps automatic replacement deferred for the life of the current agent process.
 
-For automatic queued replacement, the agent reserves exclusive access through the launch of its protected controller. The controller obtains its own exclusive reservation after checking policy. It checks that SCM still reports Running before consuming the queue and holds the reservation through replacement and reconnect. If work starts during the process handoff, or the controller observes the service stopping, the signed update stays queued. Job and terminal offers that reach the agent during the exclusive reservation receive the existing busy response. A separate operator stop can still race between the final SCM status check and the replacement's stop request.
+For automatic queued replacement, the agent reserves exclusive access through the launch of its protected controller. The controller obtains its own exclusive reservation after checking policy. It checks that SCM still reports Running before consuming the queue and requires SCM to accept its own Stop request before replacing the image. The service publishes Stop Pending when it receives a stop or shutdown control. An occupied work reservation or a refused stop leaves the signed update queued. The controller holds the reservation through replacement and reconnect. Job and terminal offers that reach the agent during the reservation receive the existing busy response.
 
 The manual `update-apply` and `update-recover` commands also honor a provisioned service work lock. An active reservation leaves the current service and any pending recovery record available. Recovery accepts a stopped service, and existing states that predate the lock retain their managed bootstrap or signed recovery path.
+
+If an interrupted controller leaves a pending record and the service subsequently authenticates, the service checks the enrolled device, registered running process, and exact signed installed image against the recovery record. It finalizes the matching candidate or fallback after obtaining the replacement lock. When neither image can authenticate or the record does not match, use `update-recover` from the original signed release copy with the recovery files intact.
 
 Expose **Automatic agent updates** to administrators at the organization and device levels. A device can opt out or inherit the organization setting. Turning updates off for the organization pauses its whole fleet. An explicit opt-out persists across reconnects and upgrades, and policy changes appear in audit history. This also lets an administrator keep an Intune-managed fleet on its own update schedule.
 

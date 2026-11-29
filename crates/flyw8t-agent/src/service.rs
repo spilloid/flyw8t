@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use windows_service::service::{
@@ -12,7 +12,9 @@ use windows_service::service::{
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType, SessionChangeReason,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
@@ -272,8 +274,19 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> Result<()> {
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
+    let status_handle = Arc::new(OnceLock::<ServiceStatusHandle>::new());
+    let stop_status = Arc::clone(&status_handle);
     let handle = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            if let Some(handle) = stop_status.get() {
+                if let Err(error) = handle.set_service_status(service_status(
+                    ServiceState::StopPending,
+                    ServiceControlAccept::empty(),
+                    0,
+                )) {
+                    tracing::warn!(%error, "could not report that the Windows agent is stopping");
+                }
+            }
             stop.cancel();
             ServiceControlHandlerResult::NoError
         }
@@ -289,20 +302,8 @@ fn run_service() -> Result<()> {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let status = |state, accept, code| ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: state,
-        controls_accepted: accept,
-        exit_code: ServiceExitCode::Win32(code),
-        checkpoint: u32::from(state == ServiceState::StartPending),
-        wait_hint: if state == ServiceState::StartPending {
-            Duration::from_secs(30)
-        } else {
-            Duration::ZERO
-        },
-        process_id: None,
-    };
-    handle.set_service_status(status(
+    status_handle.set(handle).expect("new status handle slot");
+    handle.set_service_status(service_status(
         ServiceState::StartPending,
         ServiceControlAccept::empty(),
         0,
@@ -319,7 +320,7 @@ fn run_service() -> Result<()> {
                 };
                 let cfg = crate::AgentConfig::load(&state_dir)?;
                 let agent = crate::Agent::new(cfg)?;
-                handle.set_service_status(status(
+                handle.set_service_status(service_status(
                     ServiceState::Running,
                     ServiceControlAccept::STOP
                         | ServiceControlAccept::SHUTDOWN
@@ -333,10 +334,30 @@ fn run_service() -> Result<()> {
     // reported the same way and will fail again on restart, visibly, in the agent's log
     // (`logs\agent.log` in the state directory). A crash shows in the System event log (7031).
     let code = if result.is_ok() { 0 } else { 1 };
-    handle.set_service_status(status(
+    handle.set_service_status(service_status(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         code,
     ))?;
     result
+}
+
+fn service_status(state: ServiceState, accept: ServiceControlAccept, code: u32) -> ServiceStatus {
+    let pending = matches!(
+        state,
+        ServiceState::StartPending | ServiceState::StopPending
+    );
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: ServiceExitCode::Win32(code),
+        checkpoint: u32::from(pending),
+        wait_hint: if pending {
+            Duration::from_secs(30)
+        } else {
+            Duration::ZERO
+        },
+        process_id: None,
+    }
 }

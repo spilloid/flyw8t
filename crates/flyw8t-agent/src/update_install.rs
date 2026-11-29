@@ -4,7 +4,7 @@ mod baseline;
 mod queue;
 mod queue_poll;
 mod receipt;
-pub(crate) use queue::consider_queued;
+pub(crate) use queue::consider_update;
 pub use queue::{apply_queued, stage};
 
 use crate::service_work::WorkGate;
@@ -56,8 +56,18 @@ struct Installation {
     _lock: File,
 }
 
+enum InstallationUse {
+    Replacement,
+    BaselineImport,
+    ServiceStaging,
+}
+
 impl Installation {
     fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_for(state_dir, InstallationUse::Replacement)
+    }
+
+    fn open_for(state_dir: &Path, purpose: InstallationUse) -> Result<Self> {
         ensure!(
             crate::config::is_default_state_dir(state_dir)?,
             "Windows agent replacement uses only the default state directory"
@@ -66,13 +76,36 @@ impl Installation {
         winsec::check_private_dir(state_dir.parent().context("missing state root")?)?;
         winsec::check_private_dir(&state_dir)?;
         let executable = service::install_path()?;
-        ensure!(
-            !std::env::current_exe()?
-                .canonicalize()?
-                .as_os_str()
-                .eq_ignore_ascii_case(executable.canonicalize()?.as_os_str()),
-            "run the updater from a separate verified agent copy outside the installation folder"
-        );
+        let running_installed_image = std::env::current_exe()?
+            .canonicalize()?
+            .as_os_str()
+            .eq_ignore_ascii_case(executable.canonicalize()?.as_os_str());
+        let staging_service = match purpose {
+            InstallationUse::Replacement => {
+                ensure!(
+                    !running_installed_image,
+                    "run the updater from a separate verified agent copy outside the installation folder"
+                );
+                None
+            }
+            InstallationUse::BaselineImport => None,
+            InstallationUse::ServiceStaging => {
+                ensure!(
+                    running_installed_image
+                        && service::in_dispatcher()
+                        && crate::runner::current_windows_execution_account()
+                            == Some(flyw8t_protocol::script::WindowsExecutionAccount::LocalSystem),
+                    "download staging requires the installed LocalSystem service"
+                );
+                let registered = service::open_standard_service(
+                    &executable,
+                    &state_dir,
+                    ServiceAccess::empty(),
+                )?;
+                Self::require_current_service(&registered)?;
+                Some(registered)
+            }
+        };
         let root = staging_root()?;
         ensure!(
             winsec::ensure_dir(&root, winsec::READABLE)?,
@@ -83,7 +116,16 @@ impl Installation {
         let lock = OpenOptions::new().write(true).open(lock_path)?;
         lock.try_lock()
             .context("another Windows agent replacement holds the update lock")?;
-        let service = service::open_standard_service(&executable, &state_dir, ServiceAccess::STOP)?;
+        let service = match staging_service {
+            Some(service) => service,
+            None => {
+                let access = match purpose {
+                    InstallationUse::Replacement => ServiceAccess::STOP,
+                    _ => ServiceAccess::empty(),
+                };
+                service::open_standard_service(&executable, &state_dir, access)?
+            }
+        };
         let key = update_verify::key_pin::load(&state_dir)?
             .context("pin the release public key before replacing the installed agent")?;
         let config = AgentConfig::load(&state_dir)?;
@@ -103,19 +145,23 @@ impl Installation {
             .context("the installed agent is not enrolled")
     }
 
+    fn require_current_service(service: &Service) -> Result<()> {
+        let status = service.query_status()?;
+        ensure!(
+            status.current_state == ServiceState::Running
+                && status.process_id == Some(std::process::id()),
+            "only the running registered Flyw8t service may stage a downloaded release"
+        );
+        Ok(())
+    }
+
     fn pending(&self) -> Result<Option<Plan>> {
         read_optional_json(&self.root.join(PENDING))
     }
 
     fn finish(&self, staging: &Path, manifest_name: &str, release: &Release) -> Result<()> {
         let manifest = read_bounded(&staging.join(manifest_name), MAX_MANIFEST_BYTES)?;
-        let image = installed_bytes(&self.executable)?;
-        baseline::verify(&manifest, release, &self.key, &image)?;
-        let path = baseline::path(&self.root, release);
-        if !winsec::publish_private_file_once(&path, &manifest)? {
-            let recorded = read_bounded(&path, MAX_MANIFEST_BYTES)?;
-            baseline::verify(&recorded, release, &self.key, &image)?;
-        }
+        self.retain_baseline(&manifest, release)?;
         // The exact-image record is durable before the recovery record is consumed. If the
         // updater stops here, recovery can still restore the previous image and retain its own record.
         move_file(
@@ -125,6 +171,61 @@ impl Installation {
         )?;
         if let Err(error) = fs::remove_dir_all(staging) {
             tracing::warn!(%error, "could not remove completed agent update staging files");
+        }
+        Ok(())
+    }
+
+    fn finish_rollback(&self, plan: &Plan, staging: &Path) -> Result<()> {
+        plan.candidate.validate_metadata()?;
+        let rejected = baseline::rejected_path(&self.root, &plan.candidate);
+        if !winsec::publish_private_file_once(&rejected, &serde_json::to_vec(&plan.candidate)?)? {
+            winsec::check_private_file(&rejected)?;
+        }
+        self.finish(staging, PREVIOUS_MANIFEST, &plan.previous)
+    }
+
+    fn finalize_interrupted_reconnect(&self, device: Uuid) -> Result<()> {
+        let Some(plan) = self.pending()? else {
+            return Ok(());
+        };
+        ensure!(
+            device == self.device()? && device == plan.device,
+            "the enrolled device changed during the interrupted replacement"
+        );
+        let staging = self.root.join(plan.id.to_string());
+        winsec::check_tree(&staging, true)?;
+        let (manifest, release) = if AGENT_VERSION == plan.candidate.version {
+            (NEXT_MANIFEST, &plan.candidate)
+        } else if AGENT_VERSION == plan.previous.version {
+            (PREVIOUS_MANIFEST, &plan.previous)
+        } else {
+            bail!("this service version is outside the interrupted update plan");
+        };
+        // The service reached its authenticated poll and is the registered running
+        // SCM process. The signed manifest verifies the exact installed bytes again.
+        let installed =
+            update_verify::check_rollback(&staging.join(manifest), &self.executable, &self.key)?;
+        ensure!(
+            &installed == release,
+            "the installed release differs from the update plan"
+        );
+        if manifest == NEXT_MANIFEST {
+            self.finish(&staging, manifest, release)?;
+        } else {
+            self.finish_rollback(&plan, &staging)?;
+        }
+        tracing::info!(device_id = %device, version = %release.version, "finalized an interrupted update after authenticated reconnect");
+        Ok(())
+    }
+
+    fn retain_baseline(&self, manifest: &[u8], release: &Release) -> Result<()> {
+        let image = installed_bytes(&self.executable)?;
+        baseline::verify(manifest, release, &self.key, &image)?;
+        let path = baseline::path(&self.root, release);
+        if !winsec::publish_private_file_once(&path, manifest)? {
+            winsec::check_private_file(&path)?;
+            let recorded = read_bounded(&path, MAX_MANIFEST_BYTES)?;
+            baseline::verify(&recorded, release, &self.key, &image)?;
         }
         Ok(())
     }
@@ -211,6 +312,18 @@ impl Installation {
     }
 }
 
+/// Import a signed manifest for the exact registered Windows agent after a managed install.
+pub fn import_baseline(state: &Path, manifest: &Path) -> Result<Release> {
+    let installation = Installation::open_for(state, InstallationUse::BaselineImport)?;
+    installation.require_idle()?;
+    installation.device()?;
+    let release =
+        update_verify::check_rollback(manifest, &installation.executable, &installation.key)?;
+    let manifest = read_bounded(manifest, MAX_MANIFEST_BYTES)?;
+    installation.retain_baseline(&manifest, &release)?;
+    Ok(release)
+}
+
 /// Replace the installed service image with a signed candidate after a fresh policy decision.
 pub async fn apply(
     state: &Path,
@@ -268,14 +381,7 @@ fn prepare(
     rollback_manifest: &Path,
     rollback_artifact: &Path,
 ) -> Result<(Plan, PathBuf)> {
-    let device = installation.device()?;
-    let id = Uuid::new_v4();
-    let staging = installation.root.join(id.to_string());
-    ensure!(
-        winsec::create_dir(&staging, winsec::READABLE)? == winsec::Created::New,
-        "cannot create a fresh staging directory"
-    );
-    let result = (|| {
+    prepare_bundle(installation, |staging| {
         copy_bounded(manifest, &staging.join(NEXT_MANIFEST), MAX_MANIFEST_BYTES)?;
         copy_bounded(artifact, &staging.join(NEXT), MAX_WINDOWS_AGENT_BYTES)?;
         copy_bounded(
@@ -287,7 +393,23 @@ fn prepare(
             rollback_artifact,
             &staging.join(PREVIOUS),
             MAX_WINDOWS_AGENT_BYTES,
-        )?;
+        )
+    })
+}
+
+fn prepare_bundle(
+    installation: &Installation,
+    populate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(Plan, PathBuf)> {
+    let device = installation.device()?;
+    let id = Uuid::new_v4();
+    let staging = installation.root.join(id.to_string());
+    ensure!(
+        winsec::create_dir(&staging, winsec::READABLE)? == winsec::Created::New,
+        "cannot create a fresh staging directory"
+    );
+    let result = (|| {
+        populate(&staging)?;
         let plan = installation.verify_bundle(&staging, id, device)?;
         Ok::<_, anyhow::Error>((plan, staging.clone()))
     })();
@@ -371,7 +493,7 @@ impl Installation {
         }
         Err(upgrade) => match self.restore(plan, staging) {
             Ok(pid) => {
-                self.finish(staging, PREVIOUS_MANIFEST, &plan.previous).context(
+                self.finish_rollback(plan, staging).context(
                     "the signed fallback authenticated but the recovery record could not be finalized",
                 )?;
                 bail!(
@@ -398,7 +520,7 @@ pub fn recover(state: &Path) -> Result<()> {
     winsec::check_tree(&staging, true)?;
     let _reservation = WorkGate::reserve_if_present(state)?;
     let pid = installation.restore(&plan, &staging)?;
-    installation.finish(&staging, PREVIOUS_MANIFEST, &plan.previous)?;
+    installation.finish_rollback(&plan, &staging)?;
     println!("Restored signed {} (SHA-256 {}) and verified an authenticated reconnect from service process {pid} for {}.", plan.previous.version, hex::encode(plan.previous.sha256.0), plan.device);
     Ok(())
 }

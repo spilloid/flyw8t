@@ -5,6 +5,7 @@ use flyw8t_protocol::script::WindowsExecutionAccount;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const QUEUED: &str = "queued.json";
@@ -30,19 +31,7 @@ pub fn stage(
         rollback_manifest,
         rollback_artifact,
     )?;
-    let staged = (|| {
-        prepare_controller(&installation, &plan, &staging)?;
-        let prepared = staging.join(QUEUED);
-        ensure!(
-            winsec::publish_private_file_once(&prepared, &serde_json::to_vec(&plan)?)?,
-            "the queued release receipt already exists"
-        );
-        move_file(&prepared, &queued, true).context("publishing the staged agent update receipt")
-    })();
-    if let Err(error) = staged {
-        cleanup_preparation(&staging);
-        return Err(error);
-    }
+    publish_queue(&installation, &plan, &staging, true, || Ok(()))?;
     if let Some(previous) = previous {
         cleanup_preparation(&installation.root.join(previous.id.to_string()));
     }
@@ -53,6 +42,82 @@ pub fn stage(
         plan.device
     );
     Ok(())
+}
+
+/// Stage an approved download for the current service. An operator's queued update takes precedence.
+fn stage_downloaded(
+    state: &Path,
+    device: Uuid,
+    update: &connection::DownloadedUpdate,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let installation = Installation::open_for(state, InstallationUse::ServiceStaging)?;
+    ensure!(
+        installation.device()? == device,
+        "the service enrollment changed after download"
+    );
+    if shutdown.is_cancelled()
+        || installation.pending()?.is_some()
+        || installation.root.join(QUEUED).try_exists()?
+    {
+        return Ok(());
+    }
+
+    // Verify the download before creating staging files. The queue's existing verifier then runs
+    // native publisher checks on these exact protected copies before a plan can be published.
+    update
+        .manifest
+        .verify(&installation.key, AGENT_VERSION, &update.artifact)?;
+    let candidate_manifest = serde_json::to_vec(&update.manifest)?;
+    ensure!(
+        candidate_manifest.len() <= MAX_MANIFEST_BYTES,
+        "the downloaded manifest exceeds its size limit"
+    );
+    let installed = installed_bytes(&installation.executable)?;
+    let previous = Release::from_artifact(AGENT_VERSION.into(), &installed)?;
+    let path = baseline::path(&installation.root, &previous);
+    winsec::check_private_file(&path)
+        .context("the exact installed release needs its protected signed baseline")?;
+    let previous_manifest = read_bounded(&path, MAX_MANIFEST_BYTES)?;
+    baseline::verify(&previous_manifest, &previous, &installation.key, &installed)?;
+
+    let (plan, staging) = prepare_bundle(&installation, |staging| {
+        write_new(&staging.join(NEXT_MANIFEST), &candidate_manifest)?;
+        write_new(&staging.join(NEXT), &update.artifact)?;
+        write_new(&staging.join(PREVIOUS_MANIFEST), &previous_manifest)?;
+        write_new(&staging.join(PREVIOUS), &installed)
+    })?;
+    publish_queue(&installation, &plan, &staging, false, || {
+        ensure!(
+            !shutdown.is_cancelled(),
+            "the installed service is stopping"
+        );
+        Installation::require_current_service(&installation.service)
+    })
+}
+
+fn publish_queue(
+    installation: &Installation,
+    plan: &Plan,
+    staging: &Path,
+    replace: bool,
+    before_publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let staged = (|| {
+        prepare_controller(installation, plan, staging)?;
+        let prepared = staging.join(QUEUED);
+        ensure!(
+            winsec::publish_private_file_once(&prepared, &serde_json::to_vec(plan)?)?,
+            "the queued release receipt already exists"
+        );
+        before_publish()?;
+        move_file(&prepared, &installation.root.join(QUEUED), replace)
+            .context("publishing the staged agent update receipt")
+    })();
+    if staged.is_err() {
+        cleanup_preparation(staging);
+    }
+    staged
 }
 
 fn prepare_controller(installation: &Installation, plan: &Plan, staging: &Path) -> Result<()> {
@@ -118,43 +183,128 @@ async fn apply_verified_queue(state: &Path) -> Result<()> {
     }
     move_file(&queued, &installation.root.join(PENDING), false)
         .context("committing the queued update and its recovery record")?;
+
+    // Require SCM to accept this controller's stop. A separate stop which reached
+    // SCM first must leave the service alone and preserve the signed queue.
+    if let Err(error) = installation.service.stop() {
+        move_file(&installation.root.join(PENDING), &queued, false)
+            .context("restoring the signed queue after SCM refused the update stop")?;
+        return Err(error).context("SCM refused the queued update controller's stop");
+    }
     installation.apply_pending(&plan, &staging)
 }
 
 /// Schedule a small, bounded check only from an authenticated service session.
-pub(crate) fn consider_queued(device: Uuid, work_gate: WorkGate) {
+pub(crate) fn consider_update(
+    config: &AgentConfig,
+    device: Uuid,
+    work_gate: WorkGate,
+    shutdown: CancellationToken,
+) {
     if !POLL.lock().unwrap().start(Instant::now()) {
         return;
     }
+    let config = config.clone();
+    let runtime = tokio::runtime::Handle::current();
     if let Err(error) = std::thread::Builder::new()
-        .name("flyw8t-update-queue".into())
+        .name("flyw8t-update-poll".into())
         .spawn(move || {
-            if let Err(error) = launch_controller(device, &work_gate) {
-                tracing::warn!(%error, "queued agent update check failed");
+            if let Err(error) = poll(&config, device, &work_gate, &shutdown, &runtime) {
+                tracing::warn!(error = %format!("{error:#}"), "agent update check failed");
             }
             POLL.lock().unwrap().finish();
         })
     {
-        tracing::warn!(%error, "could not start a queued agent update check");
+        tracing::warn!(%error, "could not start an agent update check");
         POLL.lock().unwrap().finish();
     }
 }
 
-fn launch_controller(device: Uuid, work_gate: &WorkGate) -> Result<()> {
+fn poll(
+    config: &AgentConfig,
+    device: Uuid,
+    work_gate: &WorkGate,
+    shutdown: &CancellationToken,
+    runtime: &tokio::runtime::Handle,
+) -> Result<()> {
     let root = staging_root()?;
-    let queued = root.join(QUEUED);
-    if root.join(PENDING).try_exists()? || !queued.try_exists()? {
+    if shutdown.is_cancelled() || !root.try_exists()? {
         return Ok(());
     }
     winsec::check_tree(&root, true)?;
+    if root.join(PENDING).try_exists()? {
+        return Installation::open_for(&config.state_dir, InstallationUse::ServiceStaging)?
+            .finalize_interrupted_reconnect(device);
+    }
+    if !root.join(QUEUED).try_exists()? {
+        // An endpoint busy with a job or terminal can check again later. Do not keep
+        // its work reservation through a network fetch or native signature checks.
+        if work_gate.try_replace()?.is_none() {
+            return Ok(());
+        }
+        let Some(key) = download_key(&root, &config.state_dir)? else {
+            return Ok(());
+        };
+        let update = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => Ok(None),
+                result = connection::fetch_approved_windows_update_when(config, AGENT_VERSION, &key, |release| {
+                    let rejected = baseline::rejected_path(&root, release);
+                    if rejected.try_exists()? {
+                        winsec::check_private_file(&rejected)?;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                }) => result,
+            }
+        })?;
+        if let Some(update) = update {
+            stage_downloaded(&config.state_dir, device, &update, shutdown)?;
+        }
+    }
+    launch_controller(&root, &config.state_dir, device, work_gate, shutdown)
+}
+
+fn download_key(root: &Path, state: &Path) -> Result<Option<[u8; 32]>> {
+    let Some(key) = update_verify::key_pin::load(state)? else {
+        return Ok(None);
+    };
+    let image = installed_bytes(&service::install_path()?)?;
+    let release = Release::from_artifact(AGENT_VERSION.into(), &image)?;
+    let path = baseline::path(root, &release);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    winsec::check_private_file(&path)?;
+    baseline::verify(
+        &read_bounded(&path, MAX_MANIFEST_BYTES)?,
+        &release,
+        &key,
+        &image,
+    )?;
+    Ok(Some(key))
+}
+
+fn launch_controller(
+    root: &Path,
+    state: &Path,
+    device: Uuid,
+    work_gate: &WorkGate,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let queued = root.join(QUEUED);
+    if shutdown.is_cancelled() || root.join(PENDING).try_exists()? || !queued.try_exists()? {
+        return Ok(());
+    }
+    winsec::check_tree(root, true)?;
     let Some(plan): Option<Plan> = read_optional_json(&queued)? else {
         return Ok(());
     };
     if plan.device != device || plan.previous.version != AGENT_VERSION {
         return Ok(());
     }
-    let state = crate::config::default_state_dir()?;
-    let key = update_verify::key_pin::load(&state)?.context("the local release key is unpinned")?;
+    let key = update_verify::key_pin::load(state)?.context("the local release key is unpinned")?;
     let path = root.join(CONTROLLER);
     let manifest = root.join(plan.id.to_string()).join(PREVIOUS_MANIFEST);
     let controller = update_verify::check_rollback(&manifest, &path, &key)?;
@@ -166,9 +316,15 @@ fn launch_controller(device: Uuid, work_gate: &WorkGate) -> Result<()> {
     let Some(launch_reservation) = work_gate.try_replace()? else {
         return Ok(());
     };
+    let service =
+        service::open_standard_service(&service::install_path()?, state, ServiceAccess::empty())?;
+    if shutdown.is_cancelled() {
+        return Ok(());
+    }
+    Installation::require_current_service(&service)?;
     let mut child = Command::new(&path)
         .arg("update-apply-queued")
-        .current_dir(&root)
+        .current_dir(root)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -6,7 +6,9 @@ All notable changes to flyw8t. Dates are UTC.
 
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
 - Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
-- Serve a configured signed Windows agent release over an authenticated, fleet-policy-checked update fetch and record delivery eligibility in Device Activity. The service updater must still connect the fetch to Windows staging and replacement.
+- Deliver a configured signed Windows agent release over an authenticated, fleet-policy-checked fetch and record delivery eligibility in Device Activity. The Windows service stages publisher-verified update and fallback files when its release key and exact installed baseline are configured.
+- Import an offline-signed manifest for the exact installed Windows agent with `flyw8t-agent update-trust baseline`. After a verified rollback, the service skips the same release version and digest on later automatic checks.
+- Finalize an interrupted Windows replacement when the signed candidate or fallback is installed and the registered service authenticates again. Require Windows to accept the controller's stop request before an automatic replacement changes the installed image.
 - Bind Windows support helper consent to the named local window and close the helper session when that window, Windows logon, or desktop changes.
 - Open PowerShell in the browser through an opted-in Windows agent. The terminal verifies the LocalSystem account, supports Ctrl+C and prompt replies, and can reattach to the same process after a brief disconnect.
 - Request an attended PowerShell terminal under the signed-in Windows user's account. The person at the device approves the request and can end it locally. The agent fences input while Windows confirms sign-out and sends the outcome to the browser and Device Activity.

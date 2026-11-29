@@ -103,7 +103,7 @@ enum Command {
     /// Restore the signed fallback for an interrupted Windows service replacement.
     #[cfg(all(windows, target_arch = "x86_64"))]
     UpdateRecover,
-    /// Pin or inspect the local Windows agent release verification key.
+    /// Manage the local Windows agent release key and installed baseline.
     #[cfg(all(windows, target_arch = "x86_64"))]
     UpdateTrust {
         #[command(subcommand)]
@@ -161,6 +161,11 @@ enum UpdateTrustCmd {
     },
     /// Show the release verification key pinned on this machine.
     Status,
+    /// Import the offline-signed manifest for the installed stock release. Run as Administrator.
+    Baseline {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
 }
 
 #[cfg(windows)]
@@ -475,6 +480,15 @@ fn main() -> Result<()> {
                     Some(key) => println!("Pinned release public key {}.", hex::encode(key)),
                     None => println!("Release public key is unpinned."),
                 },
+                UpdateTrustCmd::Baseline { manifest } => {
+                    let release =
+                        flyw8t_agent::update_install::import_baseline(&state_dir, &manifest)?;
+                    println!(
+                        "Recorded signed installed baseline {} (SHA-256 {}).",
+                        release.version,
+                        hex::encode(release.sha256.0)
+                    );
+                }
             }
             Ok(())
         }
