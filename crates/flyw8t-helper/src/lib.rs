@@ -20,6 +20,8 @@ use tokio_tungstenite::tungstenite::Message;
 mod media;
 #[cfg(feature = "native-media-test")]
 pub use media::SyntheticVideo;
+#[cfg(all(windows, feature = "native-window-media"))]
+pub use media::WindowVideo;
 
 /// What the helper's own file name says: `flyw8t-helper-<token>.<base64url(server URL)>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +282,9 @@ pub enum Outcome {
     Lost,
     /// The participant's approved window or interactive desktop changed.
     ControlContextEnded,
+    /// The participant stopped the approved window preview using the local hotkey.
+    #[cfg(all(windows, feature = "native-window-media"))]
+    StoppedLocally,
 }
 
 #[derive(Deserialize)]
@@ -343,13 +348,26 @@ pub async fn run_synthetic_video(
     if !launch.server_url.starts_with("http://") {
         bail!("synthetic native media requires a plaintext loopback fixture");
     }
-    pair(launch, consent, Some(video)).await
+    pair(launch, consent, Some(media::Video::synthetic(video))).await
+}
+
+/// Show the named-window preview in the technician's existing authenticated browser session.
+#[cfg(all(windows, feature = "native-window-media"))]
+pub async fn run_window_video(launch: &Launch, window: Arc<impl WindowVideo>) -> Result<Outcome> {
+    let result = pair(
+        launch,
+        window.clone(),
+        Some(media::Video::Window(window.clone())),
+    )
+    .await;
+    window.cancel();
+    result
 }
 
 async fn pair(
     launch: &Launch,
     consent: Arc<dyn Consent>,
-    #[cfg(feature = "native-media-test")] video: Option<SyntheticVideo>,
+    #[cfg(feature = "native-media-test")] video: Option<media::Video>,
 ) -> Result<Outcome> {
     launch.check()?;
     let mut request = launch
@@ -422,7 +440,13 @@ async fn pair(
         }
     };
     let context_ended = allowed && hello.control && !consent.control_context_current();
-    let answer = if allowed && !context_ended {
+    #[cfg(all(windows, feature = "native-window-media"))]
+    let window_preview = matches!(&video, Some(media::Video::Window(_)));
+    #[cfg(not(all(windows, feature = "native-window-media")))]
+    let window_preview = false;
+    let answer = if allowed && !context_ended && window_preview && hello.control {
+        "approve_window_view"
+    } else if allowed && !context_ended && !window_preview {
         "approve"
     } else {
         "decline"
@@ -430,7 +454,7 @@ async fn pair(
     tx.send(Message::text(json!({ "type": answer }).to_string()))
         .await
         .context("sending the answer")?;
-    if !allowed || context_ended {
+    if answer == "decline" {
         let _ = tx.close().await;
         return Ok(if context_ended {
             Outcome::ControlContextEnded

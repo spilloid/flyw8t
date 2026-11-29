@@ -1,10 +1,12 @@
-//! Local exercise of native WebRTC media after both support grants, ADR-0012 step 2b.
+//! Native WebRTC media after both support grants and local security code confirmation.
 
 use super::{Consent, Outcome, ServerMsg};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+#[cfg(all(windows, feature = "native-window-media"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -38,6 +40,46 @@ pub struct SyntheticVideo {
     pub confirmed: oneshot::Receiver<bool>,
 }
 
+/// The window binding and UI belong to the native helper process.
+#[cfg(all(windows, feature = "native-window-media"))]
+pub trait WindowVideo: Consent {
+    /// Ask the participant to compare this code, then verify the original window is in front.
+    fn confirm_code(&self, code: &str) -> bool;
+    /// Start capture only after the code is confirmed. Dropping the receiver stops the source.
+    /// Set `stopped` immediately when the participant uses the local Stop control.
+    fn start(&self, stopped: Arc<AtomicBool>) -> Result<mpsc::Receiver<Result<Vec<u8>>>>;
+}
+
+pub(super) enum Video {
+    Synthetic {
+        keyframe: Vec<u8>,
+        shown_code: Option<oneshot::Sender<String>>,
+        confirmed: Option<oneshot::Receiver<bool>>,
+    },
+    #[cfg(all(windows, feature = "native-window-media"))]
+    Window(Arc<dyn WindowVideo>),
+}
+
+impl Video {
+    pub(super) fn synthetic(video: SyntheticVideo) -> Self {
+        Self::Synthetic {
+            keyframe: video.keyframe,
+            shown_code: Some(video.shown_code),
+            confirmed: Some(video.confirmed),
+        }
+    }
+
+    // Opening a local security-code dialog temporarily takes focus. Media remains disabled
+    // during the whole prompt and the native dialog verifies the pinned window on return.
+    fn owns_confirmation_dialog(&self) -> bool {
+        match self {
+            Self::Synthetic { .. } => false,
+            #[cfg(all(windows, feature = "native-window-media"))]
+            Self::Window(_) => true,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(super) enum Signal {
@@ -51,16 +93,23 @@ pub(super) async fn follow<S, T>(
     tx: &mut T,
     consent: &dyn Consent,
     session: Uuid,
-    video: SyntheticVideo,
+    video: Video,
 ) -> Result<Outcome>
 where
     S: Stream<Item = ServerMsg> + Unpin,
     T: Sink<Message, Error = Error> + Unpin,
 {
-    ensure!(
-        !video.keyframe.is_empty() && video.keyframe.len() <= 64 * 1024,
-        "invalid fixture frame"
-    );
+    let loopback = match &video {
+        Video::Synthetic { keyframe, .. } => {
+            ensure!(
+                !keyframe.is_empty() && keyframe.len() <= 64 * 1024,
+                "invalid fixture frame"
+            );
+            true
+        }
+        #[cfg(all(windows, feature = "native-window-media"))]
+        Video::Window(_) => false,
+    };
     let setup = tokio::time::sleep(Duration::from_secs(25));
     tokio::pin!(setup);
     let mut ticks = tokio::time::interval(FRAME_INTERVAL);
@@ -84,7 +133,7 @@ where
         }
     };
 
-    // Exactly one send-only video track. The fixture creates no audio and no data channel.
+    // Exactly one send-only video track, with no audio and no data channel.
     let capability = RTCRtpCodecCapability {
         mime_type: MIME_TYPE_H264.into(),
         clock_rate: 90_000,
@@ -102,8 +151,10 @@ where
         RTPCodecType::Video,
     )?;
     let mut settings = SettingEngine::default();
-    settings.set_include_loopback_candidate(true);
-    settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    if loopback {
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+    }
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let certificate = RTCCertificate::from_key_pair(key)?;
     let local = certificate
@@ -144,9 +195,13 @@ where
         peer.set_local_description(offer).await?;
         send(tx, json!({"type": "signal", "data": {"sdp": peer.local_description().await.context("missing native offer")?}})).await?;
 
-        let sample = Sample { data: video.keyframe.into(), duration: FRAME_INTERVAL, ..Default::default() };
-        let mut show_code = Some(video.shown_code);
-        let mut confirmation = video.confirmed;
+        let mut code_shown = false;
+        let mut confirmation: Option<oneshot::Receiver<bool>> = None;
+        let mut video = video;
+        #[cfg(all(windows, feature = "native-window-media"))]
+        let mut frames = None;
+        #[cfg(all(windows, feature = "native-window-media"))]
+        let stopped = Arc::new(AtomicBool::new(false));
         let mut pending = Vec::new();
         let mut accepted_answer = false;
         let mut approved = false;
@@ -176,22 +231,67 @@ where
                     _ => {}
                 },
                 _ = &mut setup, if !running => bail!("native video setup timed out"),
-                confirmed = &mut confirmation, if show_code.is_none() && !approved => {
+                confirmed = async { confirmation.as_mut().expect("code shown").await }, if code_shown && !approved => {
                     if !confirmed.unwrap_or(false) { return Ok(Outcome::Declined); }
+                    if !consent.control_context_current() { return Ok(Outcome::ControlContextEnded); }
+                    #[cfg(all(windows, feature = "native-window-media"))]
+                    if let Video::Window(source) = &video {
+                        frames = Some(source.start(stopped.clone())?);
+                    }
                     approved = true;
                 }
                 _ = ticks.tick() => {
-                    if !consent.control_context_current() { return Ok(Outcome::ControlContextEnded); }
+                    if (!code_shown || approved || !video.owns_confirmation_dialog()) && !consent.control_context_current() {
+                        return Ok(Outcome::ControlContextEnded);
+                    }
                     match peer.connection_state() {
                         RTCPeerConnectionState::Connected => {
-                            if let Some(show_code) = show_code.take() {
+                            #[cfg(all(windows, feature = "native-window-media"))]
+                            if stopped.load(Ordering::Acquire) {
+                                send(tx, json!({"type": "end"})).await?;
+                                return Ok(Outcome::StoppedLocally);
+                            }
+                            if !code_shown {
                                 let der = transport.get_remote_certificate().await;
                                 ensure!(!der.is_empty(), "missing actual technician certificate");
                                 let remote = hash(&der);
                                 let code = verified_code(session, &commitment, &remote, &local)?;
-                                if show_code.send(code).is_err() { return Ok(Outcome::Declined); }
+                                match &mut video {
+                                    Video::Synthetic { shown_code, confirmed, .. } => {
+                                        let show_code = shown_code.take().context("fixture code already shown")?;
+                                        if show_code.send(code).is_err() { return Ok(Outcome::Declined); }
+                                        confirmation = Some(confirmed.take().context("fixture confirmation already attached")?);
+                                    }
+                                    #[cfg(all(windows, feature = "native-window-media"))]
+                                    Video::Window(source) => {
+                                        let source = source.clone();
+                                        let (answer, response) = oneshot::channel();
+                                        tokio::task::spawn_blocking(move || {
+                                            let _ = answer.send(source.confirm_code(&code));
+                                        });
+                                        confirmation = Some(response);
+                                    }
+                                }
+                                code_shown = true;
                             }
                             if !approved { continue; }
+                            let access_unit = match &video {
+                                Video::Synthetic { keyframe, .. } => keyframe.clone(),
+                                #[cfg(all(windows, feature = "native-window-media"))]
+                                Video::Window(_) => {
+                                    let receiver = frames.as_mut().context("no approved capture source")?;
+                                    match receiver.try_recv() {
+                                        Ok(Ok(bytes)) => bytes,
+                                        Ok(Err(error)) => return Err(error),
+                                        Err(mpsc::error::TryRecvError::Empty) => continue,
+                                        Err(mpsc::error::TryRecvError::Disconnected) => bail!("the approved window source stopped"),
+                                    }
+                                }
+                            };
+                            #[cfg(all(windows, feature = "native-window-media"))]
+                            if stopped.load(Ordering::Acquire) { continue; }
+                            if !consent.control_context_current() { return Ok(Outcome::ControlContextEnded); }
+                            let sample = Sample { data: access_unit.into(), duration: FRAME_INTERVAL, ..Default::default() };
                             tokio::time::timeout(FRAME_INTERVAL, track.write_sample(&sample)).await??;
                             if !running {
                                 send(tx, json!({"type": "media", "state": "connected"})).await?;

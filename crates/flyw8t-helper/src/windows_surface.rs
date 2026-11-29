@@ -92,9 +92,23 @@ impl Surface {
         (&self.title, &self.executable)
     }
 
-    #[cfg(all(test, feature = "native-capture-test"))]
+    #[cfg(any(
+        feature = "native-window-media",
+        all(test, feature = "native-capture-test")
+    ))]
     pub(super) fn capture_handle(&self) -> Option<usize> {
         self.current().then_some(self.hwnd)
+    }
+
+    pub(super) fn wait_for_focus(&self) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1250);
+        while !self.current() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
     }
 
     pub(super) fn current(&self) -> bool {

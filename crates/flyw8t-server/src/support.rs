@@ -113,6 +113,7 @@ impl Who {
 enum In {
     ScreenshotPermission { grant_id: Uuid, allow: bool },
     Approve,
+    ApproveWindowView,
     Decline,
     Signal { data: Value },
     Media { state: String },
@@ -570,6 +571,7 @@ async fn change_with(
     // flowing) belong in the central audit log, not only in the session's own events.
     let started = match kind {
         "control_consented" => Some("support.control.helper_consent"),
+        "window_view_consented" => Some("support.view.helper_consent"),
         "media_connected" => Some("support.media_connected"),
         _ => None,
     };
@@ -1762,6 +1764,22 @@ async fn on_message(
                 nothing(state, "nothing to approve");
             }
         }
+        (Side::Helper, In::ApproveWindowView) => {
+            if change(
+                state,
+                id,
+                &[AwaitingHelper],
+                Connecting,
+                who,
+                "window_view_consented",
+                "participant allowed viewing the selected window in the helper",
+            )
+            .await?
+            .is_none()
+            {
+                nothing(state, "nothing to approve");
+            }
+        }
         (Side::Helper, In::Decline) => {
             change(
                 state,
@@ -1824,6 +1842,12 @@ async fn on_message(
         }
         (Side::Technician, In::Approve | In::Decline) => {
             nothing(state, "only the person being helped can allow or decline");
+        }
+        (_, In::ApproveWindowView) => {
+            nothing(
+                state,
+                "only the helper can approve viewing the selected window",
+            );
         }
     }
     Ok(())

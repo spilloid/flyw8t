@@ -1133,6 +1133,16 @@ async fn helper_ws(server: &TestServer, token: &str) -> Result<Ws, String> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
 async fn control_needs_the_helper_and_its_own_consent() {
+    helper_consent_round_trip(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn native_window_view_records_only_view_permission() {
+    helper_consent_round_trip(true).await;
+}
+
+async fn helper_consent_round_trip(window_view: bool) {
     let helper_file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(helper_file.path(), b"MZ test helper").unwrap();
     let mut cfg = test_config(&fresh_database().await);
@@ -1251,8 +1261,25 @@ async fn control_needs_the_helper_and_its_own_consent() {
     // Nothing flows until the helper's own Allow; the browser cannot give it.
     send(&mut part, json!({"type": "approve"})).await;
     recv_kind(&mut part, "error").await;
+    if window_view {
+        send(&mut part, json!({"type": "approve_window_view"})).await;
+        recv_kind(&mut part, "error").await;
+    }
     assert_eq!(db_state(&server, inv.session).await, "awaiting_helper");
-    send(&mut helper, json!({"type": "approve"})).await;
+    let (approval, event, audit) = if window_view {
+        (
+            "approve_window_view",
+            "window_view_consented",
+            "support.view.helper_consent",
+        )
+    } else {
+        (
+            "approve",
+            "control_consented",
+            "support.control.helper_consent",
+        )
+    };
+    send(&mut helper, json!({"type": approval})).await;
     until_state(&mut tech, "connecting").await;
     until_state(&mut helper, "connecting").await;
 
@@ -1304,24 +1331,25 @@ async fn control_needs_the_helper_and_its_own_consent() {
             .await
             .unwrap();
     let kinds: Vec<String> = kinds.into_iter().map(|k| k.0).collect();
-    for k in [
-        "consented",
-        "helper_attached",
-        "control_consented",
-        "media_connected",
-    ] {
+    for k in ["consented", "helper_attached", event, "media_connected"] {
         assert!(kinds.contains(&k.to_string()), "{k} missing from {kinds:?}");
     }
     for a in [
         "support.control.browser_consent",
         "support.helper.attach",
-        "support.control.helper_consent",
+        audit,
         "support.media_connected",
     ] {
         assert!(
             !audit_rows(&server, a).await.is_empty(),
             "audit missing {a}"
         );
+    }
+    if window_view {
+        assert!(kinds.iter().all(|kind| kind != "control_consented"));
+        assert!(audit_rows(&server, "support.control.helper_consent")
+            .await
+            .is_empty());
     }
     server.stop().await;
 }

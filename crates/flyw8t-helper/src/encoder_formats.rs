@@ -1,9 +1,11 @@
-//! Input and output bounds for the test-only H.264 encoder.
+//! Input and output bounds for the H.264 encoder.
 
 use anyhow::{bail, ensure, Context, Result};
 
 pub(super) const MAX_ACCESS_UNIT_BYTES: usize = 512 * 1024;
 pub(super) const MAX_SEQUENCE_HEADER_BYTES: usize = 8 * 1024;
+pub(super) const MAX_NV12_WIDTH: u32 = 1280;
+pub(super) const MAX_NV12_HEIGHT: u32 = 720;
 const MAX_PARAMETER_SET_BYTES: usize = 4 * 1024;
 const MAX_NALS: usize = 64;
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -17,8 +19,8 @@ pub(super) struct Nv12Layout {
 impl Nv12Layout {
     pub(super) fn new(width: u32, height: u32) -> Result<Self> {
         ensure!(
-            (2..=1280).contains(&width)
-                && (2..=720).contains(&height)
+            (2..=MAX_NV12_WIDTH).contains(&width)
+                && (2..=MAX_NV12_HEIGHT).contains(&height)
                 && width.is_multiple_of(2)
                 && height.is_multiple_of(2),
             "NV12 requires even dimensions within 1280x720"

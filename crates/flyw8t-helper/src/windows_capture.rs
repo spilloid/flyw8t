@@ -1,7 +1,10 @@
-//! Test-only acquisition of the exact window approved in the local prompt.
+//! Windows Graphics Capture acquisition of the exact locally approved window.
 
-use super::{capture_layout::BgraLayout, windows::Open, windows_surface::Surface};
+#[cfg(test)]
+use super::windows::Open;
+use super::{capture_layout::BgraLayout, windows_surface::Surface};
 use anyhow::{ensure, Context, Result};
+#[cfg(test)]
 use flyw8t_helper::ConsentRequest;
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -31,12 +34,25 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
-struct CaptureConsent {
-    selected: Surface,
+#[cfg(test)]
+const FIXTURE_MARKER_BGR: [u8; 3] = [208, 168, 32];
+#[cfg(test)]
+const FIXTURE_MARKER_PIXELS: usize = 1024;
+
+pub(super) struct CaptureConsent {
+    selected: Arc<Surface>,
     active: Cell<bool>,
 }
 
 impl CaptureConsent {
+    pub(super) fn new(selected: Arc<Surface>) -> Self {
+        Self {
+            selected,
+            active: Cell::new(true),
+        }
+    }
+
+    #[cfg(test)]
     fn ask() -> Result<Self> {
         let selected = Surface::foreground().context("no eligible foreground window")?;
         let request = ConsentRequest {
@@ -57,23 +73,16 @@ impl CaptureConsent {
             Open::default().ask_yes_no(&title, &text),
             "capture declined"
         );
-        let grant = Self {
-            selected,
-            active: Cell::new(true),
-        };
-        // Wait only for the original pinned window to regain focus after the local dialog closes.
-        // Acquisition starts after the full context check passes.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1250);
-        let mut context = grant.current_window();
-        while context.is_err() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            context = grant.current_window();
-        }
-        context.context("the selected window did not regain focus after consent")?;
+        ensure!(
+            selected.wait_for_focus(),
+            "the selected window did not regain focus after consent"
+        );
+        let grant = Self::new(Arc::new(selected));
+        grant.current_window()?;
         Ok(grant)
     }
 
-    fn current_window(&self) -> Result<HWND> {
+    pub(super) fn current_window(&self) -> Result<HWND> {
         ensure!(self.active.get(), "capture consent ended");
         let raw = self
             .selected
@@ -107,14 +116,14 @@ impl Drop for Apartment {
     }
 }
 
-struct WindowFrames<'a> {
+pub(super) struct WindowFrames<'a> {
     grant: &'a CaptureConsent,
     pipeline: Option<FramePipeline>,
     _apartment: Apartment,
 }
 
 impl<'a> WindowFrames<'a> {
-    fn start(grant: &'a CaptureConsent) -> Result<Self> {
+    pub(super) fn start(grant: &'a CaptureConsent) -> Result<Self> {
         let hwnd = grant.current_window()?;
         let apartment = Apartment::enter()?;
         ensure!(
@@ -131,7 +140,16 @@ impl<'a> WindowFrames<'a> {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Vec<u8>>> {
+    #[cfg(feature = "native-window-media")]
+    pub(super) fn layout(&self) -> Result<BgraLayout> {
+        Ok(self
+            .pipeline
+            .as_ref()
+            .context("capture already stopped")?
+            .layout)
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<Vec<u8>>> {
         let result = (|| {
             self.grant.current_window()?;
             let pipeline = self.pipeline.as_ref().context("capture already stopped")?;
@@ -352,10 +370,10 @@ fn captures_one_consented_window_and_stops_on_local_revocation() -> Result<()> {
             exact = exact.max(
                 pixels
                     .iter()
-                    .filter(|pixel| pixel[..3] == [208, 168, 32])
+                    .filter(|pixel| pixel[..3] == FIXTURE_MARKER_BGR)
                     .count(),
             );
-            if exact >= 1024 {
+            if exact >= FIXTURE_MARKER_PIXELS {
                 break;
             }
             near = near.max(
@@ -388,8 +406,74 @@ fn captures_one_consented_window_and_stops_on_local_revocation() -> Result<()> {
         "{nonzero} nonzero-color pixels in frames without the marker. Revocation released capture."
     );
     ensure!(
-        exact >= 1024,
+        exact >= FIXTURE_MARKER_PIXELS,
         "the approved window's synthetic color marker is missing"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "native-encoder-test")]
+#[test]
+#[ignore = "requires a consenting Windows participant and the synthetic foreground fixture"]
+fn captures_and_encodes_one_consented_synthetic_window() -> Result<()> {
+    use super::windows_encoder::Encoder;
+    use std::time::{Duration, Instant};
+
+    ensure!(
+        std::env::var("FLYW8T_LOCAL_CAPTURE_ENCODE_FIXTURE").as_deref() == Ok("1"),
+        "set the local capture-and-encode fixture flag with the synthetic window in the foreground"
+    );
+    let grant = CaptureConsent::ask()?;
+    let mut capture = WindowFrames::start(&grant)?;
+    let source = capture
+        .pipeline
+        .as_ref()
+        .context("capture ended early")?
+        .layout;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (layout, pixels) = loop {
+        ensure!(
+            Instant::now() < deadline,
+            "the synthetic marker was absent from the encoder crop"
+        );
+        if let Some(frame) = capture.next()? {
+            let (layout, pixels) = source.crop_for_encoder(frame)?;
+            let markers = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|pixel| pixel[..3] == FIXTURE_MARKER_BGR)
+                .take(FIXTURE_MARKER_PIXELS)
+                .count();
+            if markers == FIXTURE_MARKER_PIXELS {
+                break (layout, pixels);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    };
+
+    // Capture and the Media Foundation transform live on the same owning MTA thread.
+    grant.current_window()?;
+    let mut encoder = Encoder::new(layout)?;
+    grant.current_window()?;
+    let mut encoded = encoder.encode_bgra(&pixels)?;
+    drop(pixels);
+    grant.current_window()?;
+    encoded.extend(encoder.finish()?);
+    grant.current_window()?;
+    ensure!(
+        encoded.len() == 1 && encoded[0].keyframe,
+        "expected exactly one H.264 IDR access unit"
+    );
+    let output_bytes = encoded[0].bytes.len();
+    drop(encoded);
+
+    grant.active.set(false);
+    assert!(capture.next().is_err());
+    assert!(capture.pipeline.is_none());
+    println!(
+        "Consented synthetic window {}x{} encoded as {}x{} H.264 IDR ({output_bytes} bytes). Revocation released capture.",
+        source.width, source.height, layout.width, layout.height
     );
     Ok(())
 }

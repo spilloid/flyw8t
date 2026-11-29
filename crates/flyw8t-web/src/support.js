@@ -243,6 +243,11 @@
       remote = certificates();
     }
     if (!remote.length) {
+      if (control) {
+        root.dataset.sas = 'unavailable';
+        endHere('connection_failed', 'This browser could not verify the helper connection. Try a browser that can show the security code.');
+        return false;
+      }
       root.dataset.sas = 'unavailable';
       setText('sas', 'not available in this browser');
       show('sas-box', true);

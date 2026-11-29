@@ -1,4 +1,4 @@
-//! Test-only Microsoft Media Foundation H.264 encoding with no capture or network source.
+//! Bounded Microsoft Media Foundation H.264 encoding for the approved window.
 
 use super::encoder_formats::{
     AccessUnit, AnnexBOutput, Nv12Layout, MAX_ACCESS_UNIT_BYTES, MAX_SEQUENCE_HEADER_BYTES,
@@ -16,8 +16,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateAlignedMemoryBuffer, MFCreateMediaType, MFCreateSample, MFMediaType_Video,
     MFNominalRange_16_235, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601, MFSTARTUP_NOSOCKET,
-    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_INPUT_STREAM_INFO, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_INCOMPLETE,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MF_E_ATTRIBUTENOTFOUND, MF_E_INVALIDMEDIATYPE, MF_E_TRANSFORM_NEED_MORE_INPUT,
@@ -26,6 +25,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_YUV_MATRIX, MF_VERSION,
+};
+#[cfg(test)]
+use windows::Win32::Media::MediaFoundation::{
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -40,7 +43,7 @@ struct MediaFoundation(PhantomData<Rc<()>>);
 
 impl MediaFoundation {
     fn start() -> Result<Self> {
-        // SAFETY: the fixture owns this thread's MTA initialization and balances it on Drop.
+        // SAFETY: the encoder owns this thread's MTA initialization and balances it on Drop.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
         // SAFETY: Media Foundation is started once on this initialized application thread.
         if let Err(error) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) } {
@@ -61,7 +64,7 @@ impl Drop for MediaFoundation {
     }
 }
 
-struct Encoder {
+pub(super) struct Encoder {
     transform: IMFTransform,
     layout: Nv12Layout,
     output: AnnexBOutput,
@@ -70,7 +73,7 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(layout: Nv12Layout) -> Result<Self> {
+    pub(super) fn new(layout: Nv12Layout) -> Result<Self> {
         let foundation = MediaFoundation::start()?;
         // SAFETY: activate the SDK's exact Microsoft software encoder CLSID on the owned MTA.
         let transform: IMFTransform =
@@ -113,7 +116,7 @@ impl Encoder {
         })
     }
 
-    fn encode_bgra(&mut self, bgra: &[u8]) -> Result<Vec<AccessUnit>> {
+    pub(super) fn encode_bgra(&mut self, bgra: &[u8]) -> Result<Vec<AccessUnit>> {
         let nv12 = self.layout.convert_bgra(bgra)?;
         self.encode_nv12(&nv12)
     }
@@ -155,7 +158,8 @@ impl Encoder {
         self.collect()
     }
 
-    fn finish(mut self) -> Result<Vec<AccessUnit>> {
+    #[cfg(test)]
+    pub(super) fn finish(mut self) -> Result<Vec<AccessUnit>> {
         // SAFETY: this is the final operation on the configured synchronous transform.
         unsafe {
             self.transform

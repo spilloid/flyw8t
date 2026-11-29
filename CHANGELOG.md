@@ -5,6 +5,7 @@ All notable changes to flyw8t. Dates are UTC.
 ## 0.3.0 (in development)
 
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
+- Build an opt-in Windows helper preview that sends the selected window to the authenticated browser viewer after the participant compares security codes. The helper records view consent and supports local Stop.
 - Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
 - Deliver a configured signed Windows agent release over an authenticated, fleet-policy-checked fetch and record delivery eligibility in Device Activity. The Windows service stages publisher-verified update and fallback files when its release key and exact installed baseline are configured.
 - Import an offline-signed manifest for the exact installed Windows agent with `flyw8t-agent update-trust baseline`. After a verified rollback, the service skips the same release version and digest on later automatic checks.
@@ -21,7 +22,6 @@ All notable changes to flyw8t. Dates are UTC.
 - Verify the complete release binary inventory before GitHub publication and check downloaded assets against it.
 - Device Activity distinguishes enabled and disabled background terminal policy observations.
 - Require an exact publisher match when verifying signed Windows release executables.
-- Show the background terminal policy check directly in a Windows device's Connect section, with an explanation when it is unavailable.
 - Return a device-scoped browser link to the connection options with the `device_terminal_handoff` MCP tool.
 - Clarify device connection actions and distinguish recorded screen-share media connections from Windows desktop launches in Device Activity.
 - Record browser screen-share connections after the transport and security-code checks finish and the technician receives a frame.

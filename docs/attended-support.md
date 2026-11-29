@@ -28,6 +28,12 @@ From an active enrolled device, **Start a screen share** preselects the device a
 
 The console never calls a browser screen view "remote desktop" or "remote control".
 
+### Windows window-sharing preview
+
+For a lab server and two computers on the same LAN, build `flyw8t-helper` with `--features native-window-media` and configure the server's `FLYW8T_HELPER_PATH` to use that build. Start a helper invitation through Support. The Windows participant first approves the invitation in the browser. Bring the intended ordinary window to the foreground before the native helper shows its named-window prompt. Compare the helper's security code with the technician's code, choose **Yes** only if the codes match, and return to the approved window. The technician's authenticated browser displays the selected window up to 1280 × 720. Large windows show a centered area.
+
+Press **Ctrl+Alt+Shift+S** or use **End session** on either page to stop. Changing the active window, logging out, locking Windows, resizing the window or losing the support session stops sharing. The helper records local viewing consent in the session audit. This preview uses a direct WebRTC connection and grants viewing only. It is available as a separate lab build while keyboard, mouse, MCP access and signed helper distribution are still under development.
+
 ## Components and reuse
 
 ```text
