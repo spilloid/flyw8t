@@ -45,6 +45,7 @@ An unexpected browser or network disconnect detaches the view. The console check
 Ctrl+C interrupts the foreground command and leaves the prompt open. The **End session** action closes the process and its job when the agent receives it. When the agent is unreachable, show termination as pending. Once the grace period expires, disable resume and report cleanup as unconfirmed until the agent supplies evidence. Permission revocation rejects reattachment and requests immediate termination when the agent is reachable. Local policy disable ends the process on the endpoint. Record detach, reattach, and confirmed termination in Device Activity with the technician, device, account class, and reason. Keep command text and terminal output out of Activity and Audit.
 
 An approved signed-in-user terminal can reattach within the same grace period while the same unlocked Windows logon and local approval remain active. Local End, Windows lock, sign-out, or a console user change ends the session.
+If the participant link closes first, the agent stops accepting input and can wait up to ten seconds for Windows to confirm the end of the original desktop session. A reconnect during this check stays read-only and can receive the final result.
 
 ## Acceptance on Windows
 

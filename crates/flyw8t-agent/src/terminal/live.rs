@@ -187,14 +187,21 @@ impl Live {
             account: self.console.account(),
             offset,
         };
-        if !self.console.set_writer(Some(endpoint.id)) {
-            endpoint.reject(self.id, End::Unavailable);
-            return false;
-        }
-        if !endpoint.send(self.id, ready) {
+        let writable = self.console.set_writer(Some(endpoint.id));
+        let announced = self.console.with_open_link(|| {
+            if writable {
+                endpoint.send(self.id, ready)
+            } else {
+                endpoint.reject(self.id, End::Unavailable);
+                false
+            }
+        });
+        if announced == Some(false) {
             self.console.set_writer(None);
             return false;
         }
+        // A closing link keeps the endpoint only to deliver the final outcome.
+        // It receives no Ready, input acknowledgement, output, or renewal.
         self.view = View::Attached(Attachment {
             endpoint,
             lease: now + TERMINAL_LEASE,
@@ -267,6 +274,17 @@ enum Console {
 }
 
 impl Console {
+    fn is_closing(&self) -> bool {
+        matches!(self, Self::SignedInUser(console) if console.is_closing())
+    }
+
+    fn with_open_link<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::LocalSystem(_) => Some(action()),
+            Self::SignedInUser(console) => console.with_open_link(action),
+        }
+    }
+
     fn account(&self) -> TerminalAccount {
         match self {
             Self::LocalSystem(_) => TerminalAccount::LocalSystem,
@@ -438,6 +456,9 @@ impl Worker {
             }
             View::Detached { until, .. } if *until <= now => return Some(End::Expired),
             _ => {}
+        }
+        if live.console.is_closing() {
+            return None;
         }
         live.flush().err()
     }
@@ -615,7 +636,7 @@ impl Worker {
                 live.attach(endpoint, offset, now);
             }
             TerminalCommand::Input { sequence, data, .. } => {
-                if live.attached_to(&endpoint).is_none() {
+                if live.console.is_closing() || live.attached_to(&endpoint).is_none() {
                     return;
                 }
                 if !Self::enabled(&self.state_dir, self.device) {
@@ -637,17 +658,23 @@ impl Worker {
                         data,
                     })
                 {
-                    self.finish(End::Busy, None);
+                    if !live.console.is_closing() {
+                        self.finish(End::Busy, None);
+                    }
                     return;
                 }
                 live.attached_to(&endpoint).unwrap().enqueued = sequence;
             }
             TerminalCommand::Renew { check, .. } => {
-                if let Some(attached) = live.attached_to(&endpoint).filter(|_| !check.is_nil()) {
-                    attached.lease = now + TERMINAL_LEASE;
-                    attached
-                        .endpoint
-                        .send(id, TerminalEvent::LeaseRenewed { attachment, check });
+                if let View::Attached(attached) = &mut live.view {
+                    if attached.endpoint.matches(&endpoint) && !check.is_nil() {
+                        let _ = live.console.with_open_link(|| {
+                            attached.lease = now + TERMINAL_LEASE;
+                            attached
+                                .endpoint
+                                .send(id, TerminalEvent::LeaseRenewed { attachment, check });
+                        });
+                    }
                 }
             }
             TerminalCommand::Detach { .. } => {

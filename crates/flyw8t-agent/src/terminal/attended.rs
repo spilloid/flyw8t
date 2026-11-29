@@ -57,7 +57,9 @@ const FRAME_LIMIT: usize = 32 * 1024;
 const QUEUE: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSOLE_CHECK: Duration = Duration::from_millis(250);
-const LOGOFF_RECHECK: Duration = Duration::from_secs(4);
+// The participant pipe can close several seconds before Windows logs off the
+// desktop. Keep the pipe closed while waiting briefly for independent evidence.
+const LOGOFF_RECHECK: Duration = Duration::from_secs(10);
 const LOGOFF_POLL: Duration = Duration::from_millis(100);
 
 fn windows_logoffs() -> &'static broadcast::Sender<u32> {
@@ -182,9 +184,24 @@ pub(super) enum Phase {
 }
 
 #[derive(Default)]
+struct Writer {
+    attachment: Option<Uuid>,
+    closing: bool,
+}
+
+#[derive(Default)]
 struct LocalStream {
-    writer: Mutex<Option<Uuid>>,
+    writer: Mutex<Writer>,
     output: Mutex<ReplayBuffer>,
+}
+
+impl LocalStream {
+    fn fence_closed_link(&self) {
+        *self.writer.lock().unwrap() = Writer {
+            attachment: None,
+            closing: true,
+        };
+    }
 }
 
 pub(super) struct AttendedConsole {
@@ -287,14 +304,28 @@ impl AttendedConsole {
     }
 
     pub fn set_writer(&self, attachment: Option<Uuid>) -> bool {
-        *self.stream.writer.lock().unwrap() = attachment;
+        let mut writer = self.stream.writer.lock().unwrap();
+        if writer.closing {
+            return attachment.is_none();
+        }
+        writer.attachment = attachment;
         self.commands
             .try_send(Instruction::Writer { attachment })
             .is_ok()
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.stream.writer.lock().unwrap().closing
+    }
+
+    pub fn with_open_link<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        let writer = self.stream.writer.lock().unwrap();
+        (!writer.closing).then(action)
+    }
+
     pub fn write(&self, input: Input) -> bool {
-        self.commands.try_send(Instruction::Input(input)).is_ok()
+        let writer = self.stream.writer.lock().unwrap();
+        !writer.closing && self.commands.try_send(Instruction::Input(input)).is_ok()
     }
 
     pub fn take_written(&mut self) -> Option<(Uuid, u64)> {
@@ -310,7 +341,7 @@ impl AttendedConsole {
     }
 
     pub fn cancel(&self) {
-        *self.stream.writer.lock().unwrap() = None;
+        self.stream.writer.lock().unwrap().attachment = None;
         self.cancel.cancel();
     }
 
@@ -501,24 +532,24 @@ async fn serve_participant(
                         processes.asked_to_start = true;
                     }
                     Instruction::Writer { attachment } if processes.shell.is_some() => {
-                        if *stream.writer.lock().unwrap() != attachment { continue }
+                        if stream.writer.lock().unwrap().attachment != attachment { continue }
                     }
                     Instruction::Input(ref input) if processes.shell.is_some() => {
                         // A detached browser may have left commands in the broker queue. The
                         // current attachment is fenced immediately, before its Writer message
                         // can reach the pipe. Bytes already in the pipe remain unacknowledged.
-                        if *stream.writer.lock().unwrap() != Some(input.attachment) { continue }
+                        if stream.writer.lock().unwrap().attachment != Some(input.attachment) { continue }
                     }
                     _ => return Ok(End::InvalidInput),
                 }
                 if let Err(error) = send(&mut pipe, &command).await {
-                    return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await;
+                    return after_participant_exit(error, processes, &identity, cancel, stream, &mut logoffs).await;
                 }
             }
             message = recv::<_, Observation>(&mut pipe) => {
                 let message = match message {
                     Ok(message) => message,
-                    Err(error) => return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await,
+                    Err(error) => return after_participant_exit(error, processes, &identity, cancel, stream, &mut logoffs).await,
                 };
                 let notice = match message {
                     Observation::Decision { allowed: false } if !approved => return Ok(End::ConsentDeclined),
@@ -531,7 +562,7 @@ async fn serve_participant(
                         if !same_console(&identity) { return Ok(End::UserSessionEnded) }
                         processes.shell = Some(match verify_shell(pid, &identity) {
                             Ok(shell) => shell,
-                            Err(error) => return after_participant_exit(error, processes, &identity, cancel, &mut logoffs).await,
+                            Err(error) => return after_participant_exit(error, processes, &identity, cancel, stream, &mut logoffs).await,
                         });
                         Notice::Ready
                     }
@@ -582,6 +613,7 @@ async fn after_participant_exit(
     processes: &Processes,
     identity: &Identity,
     cancel: &CancellationToken,
+    stream: &LocalStream,
     logoffs: &mut broadcast::Receiver<u32>,
 ) -> Result<End> {
     if !processes.asked_to_start
@@ -592,7 +624,8 @@ async fn after_participant_exit(
     }
 
     // Windows can tear down the participant before updating its console snapshot.
-    // The pipe has stopped; nothing can be forwarded while we wait for evidence.
+    // Fence the writer before waiting for Windows so a resume cannot announce Ready.
+    stream.fence_closed_link();
     let deadline = time::sleep(LOGOFF_RECHECK);
     tokio::pin!(deadline);
     let mut ticker = time::interval(LOGOFF_POLL);
@@ -625,6 +658,44 @@ fn only_link_closure_errors_need_a_logoff_recheck() {
     )));
     assert!(!participant_pipe_closed(
         &io::Error::from(io::ErrorKind::PermissionDenied).into()
+    ));
+}
+
+#[test]
+fn a_closed_participant_link_rejects_writers_and_allows_detach() {
+    let (commands, mut command_rx) = mpsc::channel(QUEUE);
+    let (_notice_tx, notices) = mpsc::channel(QUEUE);
+    let (_done_tx, done) = std_mpsc::sync_channel(1);
+    let console = AttendedConsole {
+        commands,
+        stream: Arc::new(LocalStream::default()),
+        notices,
+        cancel: CancellationToken::new(),
+        done,
+        outcome: None,
+        phase: Phase::Ready,
+        written: Default::default(),
+    };
+    let attachment = Uuid::new_v4();
+    assert!(console.set_writer(Some(attachment)));
+    assert!(matches!(
+        command_rx.try_recv(),
+        Ok(Instruction::Writer { attachment: Some(current) }) if current == attachment
+    ));
+
+    console.stream.fence_closed_link();
+    assert!(console.is_closing());
+    assert_eq!(console.with_open_link(|| true), None);
+    assert!(!console.set_writer(Some(Uuid::new_v4())));
+    assert!(!console.write(Input {
+        attachment,
+        sequence: 1,
+        data: "x".into(),
+    }));
+    assert!(console.set_writer(None));
+    assert!(matches!(
+        command_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
     ));
 }
 
