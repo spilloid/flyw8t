@@ -297,6 +297,16 @@ pub async fn device_activity(
                          WHEN 'device.background_terminal_policy.result' THEN
                              CASE WHEN a.detail->>'status' IN ('enabled', 'disabled') AND a.outcome = 'success'
                                   THEN a.action || '.' || (a.detail->>'status') ELSE a.action END
+                         WHEN 'device.background_terminal.started' THEN
+                             CASE WHEN a.detail->>'agent_account' = 'signed_in_user'
+                                  THEN a.action || '.signed_in_user' ELSE a.action END
+                         WHEN 'device.background_terminal.ended' THEN
+                             CASE WHEN a.detail->>'reason' IN ('participant_ended', 'user_session_ended',
+                                                               'consent_declined', 'consent_timed_out')
+                                  THEN a.action || '.' || (a.detail->>'reason') ELSE a.action END
+                         WHEN 'device.background_terminal.rejected' THEN
+                             CASE WHEN a.detail->>'reason' IN ('consent_declined', 'consent_timed_out')
+                                  THEN a.action || '.' || (a.detail->>'reason') ELSE a.action END
                          ELSE a.action END AS action,
                     a.outcome, NULL::uuid AS job, NULL::text AS job_action,
                     CASE WHEN a.action IN ('device.support.connected', 'device.support.ended')
@@ -413,14 +423,34 @@ pub async fn device_activity(
                         "Background terminal access confirmation recorded"
                     }
                     "device.background_terminal.attachment" => "Background terminal attached",
+                    "device.background_terminal.consent_granted" => {
+                        "Participant approved signed-in user PowerShell"
+                    }
                     "device.background_terminal.started" => "Background PowerShell started",
+                    "device.background_terminal.started.signed_in_user" => {
+                        "Signed-in user PowerShell started"
+                    }
                     "device.background_terminal.detached" => "Background terminal detached",
                     "device.background_terminal.reattached" => "Background terminal reattached",
                     "device.background_terminal.end_requested" => {
                         "Background terminal end requested"
                     }
                     "device.background_terminal.ended" => "Background terminal ended",
+                    "device.background_terminal.ended.participant_ended" => {
+                        "Participant ended signed-in user PowerShell"
+                    }
+                    "device.background_terminal.ended.user_session_ended" => {
+                        "Windows desktop locked or changed"
+                    }
                     "device.background_terminal.rejected" => "Background terminal rejected",
+                    "device.background_terminal.rejected.consent_declined"
+                    | "device.background_terminal.ended.consent_declined" => {
+                        "Participant declined signed-in user PowerShell"
+                    }
+                    "device.background_terminal.rejected.consent_timed_out"
+                    | "device.background_terminal.ended.consent_timed_out" => {
+                        "Signed-in user approval timed out"
+                    }
                     "device.background_terminal.end_unconfirmed" => {
                         "Background terminal end unconfirmed"
                     }

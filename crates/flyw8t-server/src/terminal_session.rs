@@ -12,10 +12,10 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use flyw8t_domain::Permission;
-use flyw8t_protocol::script::WindowsExecutionAccount;
 use flyw8t_protocol::terminal::{
-    TerminalCommand, TerminalEndReason, TerminalEvent, CAP_BACKGROUND_TERMINAL,
-    TERMINAL_FRAME_BYTES, TERMINAL_GRACE, TERMINAL_LEASE, TERMINAL_RENEWAL,
+    TerminalAccount, TerminalCommand, TerminalEndReason, TerminalEvent, CAP_BACKGROUND_TERMINAL,
+    CAP_SIGNED_IN_TERMINAL, TERMINAL_CONSENT_TIMEOUT, TERMINAL_FRAME_BYTES, TERMINAL_GRACE,
+    TERMINAL_LEASE, TERMINAL_RENEWAL,
 };
 use flyw8t_protocol::ServerMsg;
 use futures_util::{SinkExt, StreamExt};
@@ -29,7 +29,6 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const ACCOUNT: WindowsExecutionAccount = WindowsExecutionAccount::LocalSystem;
 const MAX_SESSIONS: usize = 32;
 const QUEUE: usize = 128;
 const MAX_BROWSER_MESSAGE: usize = 6 * TERMINAL_FRAME_BYTES + 256;
@@ -49,12 +48,14 @@ struct Entry {
     device: Uuid,
     organization: Uuid,
     owner: Uuid,
+    account: TerminalAccount,
     browser_session: Uuid,
     cookie_digest: Vec<u8>,
     socket_limit: Arc<Semaphore>,
     browser: mpsc::Sender<BrowserMessage>,
     agent: mpsc::Sender<AgentMessage>,
     overflow: CancellationToken,
+    end_requested: CancellationToken,
 }
 
 enum BrowserMessage {
@@ -62,6 +63,7 @@ enum BrowserMessage {
         attachment: Uuid,
         offset: u64,
         frames: mpsc::Sender<BrowserFrame>,
+        closing: CancellationToken,
     },
     Input {
         attachment: Uuid,
@@ -106,6 +108,7 @@ impl Hub {
         device: Uuid,
         organization: Uuid,
         connection: Uuid,
+        account: TerminalAccount,
     ) -> AppResult<Uuid> {
         let browser_session = browser_identity(actor)?;
         let cookie_digest = actor.session_token.clone().ok_or(AppError::Unauthorized)?;
@@ -113,6 +116,7 @@ impl Hub {
         let (browser, browser_rx) = mpsc::channel(QUEUE);
         let (agent, agent_rx) = mpsc::channel(QUEUE);
         let overflow = CancellationToken::new();
+        let end_requested = CancellationToken::new();
         let mut sessions = self.0.lock().unwrap();
         if sessions.values().any(|entry| entry.device == device) {
             return Err(AppError::Conflict(
@@ -128,12 +132,14 @@ impl Hub {
                 device,
                 organization,
                 owner: actor.user_id,
+                account,
                 browser_session,
                 cookie_digest,
                 socket_limit: Arc::new(Semaphore::new(2)),
                 browser,
                 agent,
                 overflow: overflow.clone(),
+                end_requested: end_requested.clone(),
             },
         );
         drop(sessions);
@@ -141,6 +147,7 @@ impl Hub {
         let mut terminal = Terminal {
             state: state.clone(),
             actor: actor.clone(),
+            account,
             device,
             organization,
             id: session_id,
@@ -150,6 +157,7 @@ impl Hub {
             binding: None,
             browser: None,
             output_seen: 0,
+            end_requested,
         };
         tokio::spawn(async move {
             terminal.run(browser_rx, agent_rx, overflow).await;
@@ -272,7 +280,7 @@ pub(crate) async fn session_page(
             device,
             &name,
             id,
-            ACCOUNT,
+            entry.account,
         ))?;
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
@@ -311,7 +319,7 @@ pub(crate) async fn session_ws(
             .max_frame_size(MAX_BROWSER_MESSAGE)
             .on_upgrade(move |socket| async move {
                 let _slot = socket_slot;
-                browser_socket(socket, entry.browser, p.csrf).await;
+                browser_socket(socket, entry.browser, p.csrf, entry.account).await;
             }))
     }
     .await;
@@ -336,6 +344,7 @@ pub(crate) async fn request_end(
             mpsc::error::TrySendError::Closed(_) => AppError::NotFound,
             mpsc::error::TrySendError::Full(_) => AppError::RateLimited,
         })?;
+    entry.end_requested.cancel();
     drop(tx);
     Ok((
         StatusCode::ACCEPTED,
@@ -347,12 +356,24 @@ pub(crate) async fn request_end(
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum BrowserInput {
-    Attach { csrf: String, offset: u64 },
-    Input { sequence: u64, data: String },
+    Attach {
+        csrf: String,
+        offset: u64,
+    },
+    Input {
+        attachment: Option<Uuid>,
+        sequence: u64,
+        data: String,
+    },
     Close,
 }
 
-async fn browser_socket(socket: WebSocket, tx: mpsc::Sender<BrowserMessage>, csrf: String) {
+async fn browser_socket(
+    socket: WebSocket,
+    tx: mpsc::Sender<BrowserMessage>,
+    csrf: String,
+    account: TerminalAccount,
+) {
     let (mut send, mut recv) = socket.split();
     let opening = time::timeout(ATTACH_TIMEOUT, recv.next()).await;
     let Ok(Some(Ok(Message::Text(first)))) = opening else {
@@ -370,13 +391,15 @@ async fn browser_socket(socket: WebSocket, tx: mpsc::Sender<BrowserMessage>, csr
     }
     let attachment = Uuid::new_v4();
     let (frames, mut events) = mpsc::channel(QUEUE);
+    let closing = CancellationToken::new();
     if !matches!(
         time::timeout(
             IO_TIMEOUT,
             tx.send(BrowserMessage::Attach {
                 attachment,
                 offset,
-                frames
+                frames,
+                closing: closing.clone(),
             })
         )
         .await,
@@ -389,7 +412,10 @@ async fn browser_socket(socket: WebSocket, tx: mpsc::Sender<BrowserMessage>, csr
     let mut last_pong = Instant::now();
     let mut keepalive = time::interval_at(last_pong + TERMINAL_RENEWAL, TERMINAL_RENEWAL);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let ping = axum::body::Bytes::copy_from_slice(attachment.as_bytes());
+    // The transport heartbeat must not reveal the writable attachment
+    // before the agent's verified Ready is sent to the browser.
+    let ping = axum::body::Bytes::copy_from_slice(Uuid::new_v4().as_bytes());
+    let mut ready_sent = false;
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
@@ -404,18 +430,36 @@ async fn browser_socket(socket: WebSocket, tx: mpsc::Sender<BrowserMessage>, csr
             }
             frame = events.recv() => {
                 let Some(frame) = frame else { break };
+                let ready = matches!(&frame, BrowserFrame::Terminal(TerminalEvent::Ready {
+                    attachment: ready_attachment, ..
+                }) if *ready_attachment == attachment);
                 if !matches!(time::timeout(IO_TIMEOUT, send.send(frame.text())).await, Ok(Ok(())))
                 {
                     break;
                 }
+                ready_sent |= ready;
             }
             frame = recv.next() => {
                 let message = match frame {
                     Some(Ok(Message::Text(frame))) => match serde_json::from_str(frame.as_str()) {
-                        Ok(BrowserInput::Input { sequence, data }) if !data.is_empty() && data.len() <= TERMINAL_FRAME_BYTES => {
+                        Ok(BrowserInput::Input { attachment: proof, sequence, data })
+                            if !data.is_empty() && data.len() <= TERMINAL_FRAME_BYTES =>
+                        {
+                            // Signed-in input needs evidence unique to Ready. A frame
+                            // submitted before consent cannot be processed after it.
+                            if closing.is_cancelled()
+                                || (account == TerminalAccount::SignedInUser
+                                    && (!ready_sent || proof != Some(attachment)))
+                                || proof.is_some_and(|proof| proof != attachment)
+                            {
+                                continue;
+                            }
                             BrowserMessage::Input { attachment, sequence, data }
                         }
-                        Ok(BrowserInput::Close) => BrowserMessage::Close { attachment },
+                        Ok(BrowserInput::Close) => {
+                            closing.cancel();
+                            BrowserMessage::Close { attachment }
+                        }
                         _ => break,
                     },
                     Some(Ok(Message::Pong(value))) if value == ping => {
@@ -483,7 +527,9 @@ impl EndpointLease {
 struct BrowserAttachment {
     id: Uuid,
     frames: mpsc::Sender<BrowserFrame>,
+    closing: CancellationToken,
     ready: bool,
+    consent: OpeningConsent,
     resume: Option<Resume>,
     requested_offset: u64,
     next_output: u64,
@@ -491,6 +537,12 @@ struct BrowserAttachment {
     last_ack: u64,
     ready_before: Instant,
     lease: EndpointLease,
+}
+
+enum OpeningConsent {
+    NotRequired,
+    Waiting { until: Instant },
+    Confirmed,
 }
 
 #[derive(Clone, Copy)]
@@ -516,6 +568,7 @@ enum Phase {
 struct Terminal {
     state: Shared,
     actor: Principal,
+    account: TerminalAccount,
     device: Uuid,
     organization: Uuid,
     id: Uuid,
@@ -525,6 +578,7 @@ struct Terminal {
     binding: Option<Binding>,
     browser: Option<BrowserAttachment>,
     output_seen: u64,
+    end_requested: CancellationToken,
 }
 
 impl Terminal {
@@ -554,6 +608,11 @@ impl Terminal {
         self.state
             .registry
             .has_capability(self.device, conn, CAP_BACKGROUND_TERMINAL)
+            && (self.account == TerminalAccount::LocalSystem
+                || self
+                    .state
+                    .registry
+                    .has_capability(self.device, conn, CAP_SIGNED_IN_TERMINAL))
     }
 
     fn send_agent(&self, connection: Uuid, command: TerminalCommand) -> bool {
@@ -574,7 +633,7 @@ impl Terminal {
             .detail(json!({
                 "session_id": self.id,
                 "browser_session_id": self.actor.session_id,
-                "agent_account": ACCOUNT,
+                "agent_account": self.account,
                 "reason": reason,
             }))
     }
@@ -596,8 +655,9 @@ impl Terminal {
                 attachment,
                 offset,
                 frames,
+                closing,
             } => {
-                self.attach(attachment, offset, frames).await;
+                self.attach(attachment, offset, frames, closing).await;
             }
             BrowserMessage::Input {
                 attachment,
@@ -627,8 +687,26 @@ impl Terminal {
             .is_some_and(|browser| browser.id == id)
     }
 
-    async fn attach(&mut self, attachment: Uuid, offset: u64, frames: mpsc::Sender<BrowserFrame>) {
-        if offset > self.output_seen || frames.is_closed() {
+    fn close_requested(&self) -> bool {
+        self.end_requested.is_cancelled()
+            || self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| browser.closing.is_cancelled())
+    }
+
+    async fn attach(
+        &mut self,
+        attachment: Uuid,
+        offset: u64,
+        frames: mpsc::Sender<BrowserFrame>,
+        closing: CancellationToken,
+    ) {
+        if offset > self.output_seen
+            || frames.is_closed()
+            || closing.is_cancelled()
+            || self.end_requested.is_cancelled()
+        {
             return;
         }
         if self
@@ -675,13 +753,21 @@ impl Terminal {
         let command = if resume.is_some() {
             TerminalCommand::Resume {
                 attachment,
-                account: ACCOUNT,
+                account: self.account,
                 offset,
             }
         } else {
             TerminalCommand::Open {
                 attachment,
-                account: ACCOUNT,
+                account: self.account,
+                requested_by: (self.account == TerminalAccount::SignedInUser).then(|| {
+                    self.actor
+                        .display_name
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(100)
+                        .collect()
+                }),
             }
         };
         if !matches!(
@@ -694,9 +780,12 @@ impl Terminal {
             Ok(Ok(()))
         ) || Instant::now() >= resume.map_or(self.start_before, |r| r.until)
             || frames.is_closed()
+            || closing.is_cancelled()
+            || self.end_requested.is_cancelled()
         {
             return;
         }
+        let opened = Instant::now();
         if !self.send_agent(connection, command) {
             return;
         }
@@ -710,14 +799,26 @@ impl Terminal {
         self.browser = Some(BrowserAttachment {
             id: attachment,
             frames,
+            closing,
             ready: false,
+            consent: if self.account == TerminalAccount::SignedInUser && resume.is_none() {
+                OpeningConsent::Waiting {
+                    until: opened + TERMINAL_CONSENT_TIMEOUT,
+                }
+            } else {
+                OpeningConsent::NotRequired
+            },
             resume,
             requested_offset: offset,
             next_output: offset,
             next_input: 1,
             last_ack: 0,
-            ready_before: Instant::now() + ATTACH_TIMEOUT,
-            lease: EndpointLease::new(Instant::now()),
+            ready_before: if self.account == TerminalAccount::SignedInUser && resume.is_none() {
+                opened + TERMINAL_CONSENT_TIMEOUT + ATTACH_TIMEOUT
+            } else {
+                opened + ATTACH_TIMEOUT
+            },
+            lease: EndpointLease::new(opened),
         });
         self.phase = Phase::Attached;
         if !audit_committed {
@@ -733,6 +834,10 @@ impl Terminal {
             return;
         };
         if !browser.ready {
+            return;
+        }
+        if self.close_requested() {
+            self.end(TerminalEndReason::Closed).await;
             return;
         }
         if let Some(expired_at) = browser.lease.expired_at(Instant::now()) {
@@ -756,6 +861,11 @@ impl Terminal {
                     return;
                 }
             };
+        if self.close_requested() {
+            drop(tx);
+            self.end(TerminalEndReason::Closed).await;
+            return;
+        }
         if let Some(expired_at) = self.endpoint_expired_at(Instant::now()) {
             drop(tx);
             self.detach_at(expired_at).await;
@@ -790,6 +900,17 @@ impl Terminal {
     }
 
     async fn detach_at(&mut self, lost_at: Instant) {
+        if self.account == TerminalAccount::SignedInUser
+            && self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| !browser.ready && browser.resume.is_none())
+        {
+            // Approval belongs to this attachment. A lost opening cannot be
+            // resumed, even if the original device later sends an approval.
+            self.end(TerminalEndReason::Closed).await;
+            return;
+        }
         let resume =
             self.browser
                 .take()
@@ -813,6 +934,80 @@ impl Terminal {
             .as_ref()
             .filter(|browser| browser.ready)
             .and_then(|browser| browser.lease.expired_at(now))
+    }
+
+    async fn consent_granted(&mut self, binding: Binding, challenge: Uuid) {
+        let Some(browser) = &self.browser else { return };
+        let OpeningConsent::Waiting { until } = browser.consent else {
+            return;
+        };
+        if challenge.is_nil() || browser.frames.is_closed() || self.close_requested() {
+            self.end(TerminalEndReason::Closed).await;
+            return;
+        }
+        if Instant::now() >= until {
+            self.end(TerminalEndReason::ConsentTimedOut).await;
+            return;
+        }
+        let (mut tx, _) =
+            match live_access(&self.state, &self.actor, self.device, self.organization).await {
+                Ok(access) => access,
+                Err(error) => {
+                    self.end(access_end_reason(error)).await;
+                    return;
+                }
+            };
+        let consent = self.audit_event("device.background_terminal.consent_granted", None);
+        let persisted = time::timeout(AUTH_TIMEOUT, async {
+            consent.record(&mut *tx).await?;
+            tx.commit().await
+        })
+        .await;
+        if !matches!(persisted, Ok(Ok(()))) {
+            self.end(TerminalEndReason::Unavailable).await;
+            return;
+        }
+        // A consent evidence commit can fail after the insert. Never let
+        // Windows launch before that commit succeeds. Reacquire authority
+        // locks so a revocation after the commit still wins.
+        let (tx, _) =
+            match live_access(&self.state, &self.actor, self.device, self.organization).await {
+                Ok(access) => access,
+                Err(error) => {
+                    self.end(access_end_reason(error)).await;
+                    return;
+                }
+            };
+        if Instant::now() >= until {
+            drop(tx);
+            self.end(TerminalEndReason::ConsentTimedOut).await;
+            return;
+        }
+        if browser.frames.is_closed()
+            || self.close_requested()
+            || !self.conn_supports_terminal(binding.connection)
+        {
+            drop(tx);
+            self.end(TerminalEndReason::Closed).await;
+            return;
+        }
+        // Keep the authority locks through dispatch. The proof is opaque
+        // endpoint evidence and never goes to either the browser or Audit.
+        if !self.send_agent(
+            binding.connection,
+            TerminalCommand::ConfirmConsent {
+                attachment: binding.attachment,
+                challenge,
+            },
+        ) {
+            drop(tx);
+            self.end(TerminalEndReason::Unavailable).await;
+            return;
+        }
+        drop(tx);
+        if let Some(browser) = &mut self.browser {
+            browser.consent = OpeningConsent::Confirmed;
+        }
     }
 
     async fn end(&mut self, reason: TerminalEndReason) {
@@ -906,6 +1101,14 @@ impl Terminal {
             }
             Phase::Attached => {
                 let Some(browser) = &self.browser else { return };
+                if self.close_requested() {
+                    self.end(TerminalEndReason::Closed).await;
+                    return;
+                }
+                if matches!(browser.consent, OpeningConsent::Waiting { until } if now >= until) {
+                    self.end(TerminalEndReason::ConsentTimedOut).await;
+                    return;
+                }
                 if !browser.ready && now >= browser.ready_before {
                     if browser.resume.is_some() {
                         // A probe of a stale TCP connection can time out long
@@ -973,6 +1176,7 @@ impl Terminal {
             | TerminalEvent::Output { attachment, .. }
             | TerminalEvent::Ack { attachment, .. }
             | TerminalEvent::LeaseRenewed { attachment, .. }
+            | TerminalEvent::ConsentGranted { attachment, .. }
             | TerminalEvent::Ended { attachment, .. }
             | TerminalEvent::Rejected { attachment, .. } => *attachment,
         };
@@ -1011,12 +1215,27 @@ impl Terminal {
             }
             return;
         }
+        if let TerminalEvent::ConsentGranted { challenge, .. } = &message.event {
+            self.consent_granted(binding, *challenge).await;
+            return;
+        }
         let Some(browser) = &self.browser else { return };
         match &message.event {
             TerminalEvent::Ready {
                 account, offset, ..
             } if !browser.ready => {
-                if *account != ACCOUNT || *offset < browser.requested_offset {
+                if self.close_requested() {
+                    self.end(TerminalEndReason::Closed).await;
+                    return;
+                }
+                if browser.frames.is_closed() {
+                    self.detach().await;
+                    return;
+                }
+                if *account != self.account
+                    || *offset < browser.requested_offset
+                    || matches!(browser.consent, OpeningConsent::Waiting { .. })
+                {
                     self.end(TerminalEndReason::Unavailable).await;
                     return;
                 }
@@ -1027,6 +1246,7 @@ impl Terminal {
                     self.end(TerminalEndReason::Expired).await;
                     return;
                 }
+                let ready_before = browser.ready_before;
                 let (mut tx, _) =
                     match live_access(&self.state, &self.actor, self.device, self.organization)
                         .await
@@ -1052,6 +1272,28 @@ impl Terminal {
                 .await;
                 if !matches!(persisted, Ok(Ok(()))) {
                     self.end(TerminalEndReason::Unavailable).await;
+                    return;
+                }
+                if self.close_requested() {
+                    self.end(TerminalEndReason::Closed).await;
+                    return;
+                }
+                if browser.frames.is_closed() || !self.conn_supports_terminal(binding.connection) {
+                    self.detach().await;
+                    return;
+                }
+                let checked_at = Instant::now();
+                if resume.is_some_and(|resume| checked_at >= resume.until) {
+                    self.detach().await;
+                    self.end(TerminalEndReason::Expired).await;
+                    return;
+                }
+                if checked_at >= ready_before {
+                    if resumed {
+                        self.detach().await;
+                    } else {
+                        self.end(TerminalEndReason::Unavailable).await;
+                    }
                     return;
                 }
                 if let Some(browser) = &mut self.browser {

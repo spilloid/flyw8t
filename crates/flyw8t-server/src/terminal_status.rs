@@ -6,8 +6,7 @@ use crate::Shared;
 use axum::extract::{Path, State};
 use axum::Json;
 use flyw8t_domain::Permission;
-use flyw8t_protocol::script::WindowsExecutionAccount;
-use flyw8t_protocol::terminal::TerminalEndReason;
+use flyw8t_protocol::terminal::{TerminalAccount, TerminalEndReason};
 use serde::Serialize;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -29,7 +28,7 @@ enum Evidence {
 pub(crate) struct Status {
     device_id: Uuid,
     session_id: Uuid,
-    account: WindowsExecutionAccount,
+    account: TerminalAccount,
     state: Evidence,
     #[serde(with = "time::serde::rfc3339")]
     observed_at: OffsetDateTime,
@@ -91,7 +90,8 @@ async fn status(
                     AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > now())
                     AND 'read' = ANY(t.scopes)))
             AND a.action IN ('device.background_terminal.attachment',
-                 'device.background_terminal.started', 'device.background_terminal.detached',
+                 'device.background_terminal.consent_granted', 'device.background_terminal.started',
+                 'device.background_terminal.detached',
                  'device.background_terminal.reattached', 'device.background_terminal.end_requested',
                  'device.background_terminal.ended', 'device.background_terminal.rejected',
                  'device.background_terminal.end_unconfirmed')
@@ -123,7 +123,9 @@ async fn status(
         {
             Evidence::TerminationUnconfirmed
         }
-        "device.background_terminal.attachment" => Evidence::Starting,
+        "device.background_terminal.attachment" | "device.background_terminal.consent_granted" => {
+            Evidence::Starting
+        }
         "device.background_terminal.started" | "device.background_terminal.reattached" => {
             Evidence::Attached
         }

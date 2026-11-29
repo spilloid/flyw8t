@@ -61,6 +61,7 @@ struct TerminalStatus {
 #[serde(rename_all = "snake_case")]
 enum TerminalAccount {
     LocalSystem,
+    SignedInUser,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -87,6 +88,10 @@ enum TerminalEndReason {
     Unavailable,
     Busy,
     InvalidInput,
+    ConsentDeclined,
+    ConsentTimedOut,
+    ParticipantEnded,
+    UserSessionEnded,
 }
 
 #[derive(Deserialize)]

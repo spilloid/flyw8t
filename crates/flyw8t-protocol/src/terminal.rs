@@ -1,28 +1,45 @@
 //! Frames for a human technician's live PowerShell session on an opted-in agent.
 
-use crate::script::WindowsExecutionAccount;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use uuid::Uuid;
 
 pub const CAP_BACKGROUND_TERMINAL: &str = "background_terminal.v1";
+pub const CAP_SIGNED_IN_TERMINAL: &str = "signed_in_terminal.v1";
 pub const TERMINAL_FRAME_BYTES: usize = 4096;
 pub const TERMINAL_REPLAY_BYTES: usize = 256 * 1024;
 pub const TERMINAL_LEASE: Duration = Duration::from_secs(15);
 pub const TERMINAL_RENEWAL: Duration = Duration::from_secs(5);
 pub const TERMINAL_GRACE: Duration = Duration::from_secs(5 * 60);
+pub const TERMINAL_CONSENT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The endpoint must verify the requested mode before reporting Ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalAccount {
+    LocalSystem,
+    SignedInUser,
+}
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TerminalCommand {
     Open {
         attachment: Uuid,
-        account: WindowsExecutionAccount,
+        account: TerminalAccount,
+        /// Display text for the local attended prompt, never an authorization input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<String>,
     },
     Resume {
         attachment: Uuid,
-        account: WindowsExecutionAccount,
+        account: TerminalAccount,
         offset: u64,
+    },
+    /// Confirm the still-authorized browser attachment after local consent.
+    ConfirmConsent {
+        attachment: Uuid,
+        challenge: Uuid,
     },
     Input {
         attachment: Uuid,
@@ -45,9 +62,15 @@ pub enum TerminalCommand {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TerminalEvent {
+    /// The local participant has approved. No shell is available until the
+    /// current server connection confirms this attachment and the agent sends Ready.
+    ConsentGranted {
+        attachment: Uuid,
+        challenge: Uuid,
+    },
     Ready {
         attachment: Uuid,
-        account: WindowsExecutionAccount,
+        account: TerminalAccount,
         /// First available byte at or after the requested replay offset.
         offset: u64,
     },
@@ -86,6 +109,10 @@ pub enum TerminalEndReason {
     Unavailable,
     Busy,
     InvalidInput,
+    ConsentDeclined,
+    ConsentTimedOut,
+    ParticipantEnded,
+    UserSessionEnded,
 }
 
 impl std::fmt::Debug for TerminalCommand {
@@ -104,6 +131,70 @@ impl std::fmt::Debug for TerminalEvent {
 mod tests {
     use super::*;
     use crate::{AgentMsg, ServerMsg};
+
+    #[test]
+    fn local_system_open_is_compatible_with_agents_that_deny_unknown_fields() {
+        let attachment = Uuid::nil();
+        let open = TerminalCommand::Open {
+            attachment,
+            account: TerminalAccount::LocalSystem,
+            requested_by: None,
+        };
+        let legacy = serde_json::json!({
+            "type": "open",
+            "attachment": attachment,
+            "account": "local_system"
+        });
+        assert_eq!(serde_json::to_value(&open).unwrap(), legacy);
+        assert_eq!(
+            serde_json::from_value::<TerminalCommand>(legacy).unwrap(),
+            open
+        );
+    }
+
+    #[test]
+    fn attended_open_has_its_own_mode_and_prompt_label() {
+        let open = TerminalCommand::Open {
+            attachment: Uuid::nil(),
+            account: TerminalAccount::SignedInUser,
+            requested_by: Some("Technician".into()),
+        };
+        let wire = serde_json::to_value(&open).unwrap();
+        assert_eq!(wire["account"], "signed_in_user");
+        assert_eq!(wire["requested_by"], "Technician");
+        assert_eq!(
+            serde_json::from_value::<TerminalCommand>(wire).unwrap(),
+            open
+        );
+    }
+
+    #[test]
+    fn attended_consent_is_distinct_from_shell_readiness() {
+        let attachment = Uuid::from_u128(2);
+        let challenge = Uuid::from_u128(3);
+        let grant = TerminalEvent::ConsentGranted {
+            attachment,
+            challenge,
+        };
+        let wire = serde_json::to_value(&grant).unwrap();
+        assert_eq!(wire["type"], "consent_granted");
+        assert_eq!(wire["challenge"], challenge.to_string());
+        assert_eq!(
+            serde_json::from_value::<TerminalEvent>(wire).unwrap(),
+            grant
+        );
+
+        let confirm = TerminalCommand::ConfirmConsent {
+            attachment,
+            challenge,
+        };
+        let wire = serde_json::to_value(&confirm).unwrap();
+        assert_eq!(wire["type"], "confirm_consent");
+        assert_eq!(
+            serde_json::from_value::<TerminalCommand>(wire).unwrap(),
+            confirm
+        );
+    }
 
     #[test]
     fn terminal_frames_round_trip_without_debugging_contents() {

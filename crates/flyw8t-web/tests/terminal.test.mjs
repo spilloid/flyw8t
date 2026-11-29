@@ -17,11 +17,11 @@ class Events {
   }
 }
 
-function browser(fetch) {
+function browser(fetch, account = "local_system") {
   const nodes = new Map();
   const panel = {
     dataset: { terminalWs: "/devices/test/background-terminal/sessions/session/ws",
-      terminalCsrf: "browser-csrf", terminalAccount: "local_system" },
+      terminalCsrf: "browser-csrf", terminalAccount: account, terminalConsentWaitMs: "55000" },
     querySelector(selector) {
       if (!nodes.has(selector)) nodes.set(selector, new Events());
       return nodes.get(selector);
@@ -123,7 +123,7 @@ function browser(fetch) {
     pair[1].fn();
   }
 
-  return { sockets, term, node, type, ready, runTimer };
+  return { sockets, term, node, type, ready, timers, runTimer };
 }
 
 test("opens only for the verified account, sends typed input and confirms close", () => {
@@ -174,6 +174,79 @@ test("keeps automatic terminal replies and untrusted DOM input local", () => {
   assert.match(b.node("warning").textContent, /exceeds 4 KiB/);
   b.type("permitted");
   assert.deepEqual(socket.sent[1], { type: "input", sequence: 1, data: "permitted" });
+});
+
+test("signed-in terminal is read-only until the exact approved account is ready", () => {
+  const b = browser(undefined, "signed_in_user");
+  const socket = b.sockets[0];
+  socket.open();
+  assert.equal(b.node("status").textContent, "Awaiting local approval");
+  assert.deepEqual([...b.timers.values()].map(({ delay }) => delay), [55000]);
+  assert.equal(b.term.options.disableStdin, true);
+  assert.equal(b.node("interrupt").disabled, true);
+  assert.equal(b.node("end").textContent, "Cancel request");
+  assert.equal(b.node("end").disabled, false);
+  b.type("pending input");
+  b.node("interrupt").emit("click", { isTrusted: true });
+  assert.deepEqual(socket.sent, [{ type: "attach", csrf: "browser-csrf", offset: 0 }]);
+  socket.receive({ type: "ready", account: "signed_in_user", attachment: "approved", offset: 0 });
+  assert.equal(b.term.options.disableStdin, false);
+  assert.equal(b.node("status").textContent, "Connected");
+  assert.equal(b.node("end").textContent, "End session");
+  b.type("approved input");
+  assert.deepEqual(socket.sent[1], { type: "input", sequence: 1, data: "approved input", attachment: "approved" });
+
+  const wrong = browser(undefined, "signed_in_user");
+  wrong.ready(wrong.sockets[0], "wrong-account", 0, "local_system");
+  assert.equal(wrong.term.options.disableStdin, true);
+  assert.equal(wrong.sockets[0].readyState, 3);
+  assert.equal(wrong.timers.size, 0);
+});
+
+test("signed-in approval loss never retries the original request", () => {
+  const b = browser(undefined, "signed_in_user");
+  const socket = b.sockets[0];
+  socket.open();
+  socket.close(1006);
+  assert.equal(b.node("status").textContent, "Approval unconfirmed");
+  assert.equal(b.term.options.disableStdin, true);
+  assert.equal(b.sockets.length, 1);
+  assert.equal(b.timers.size, 0);
+});
+
+test("attended termination reasons are visible and remove input access", () => {
+  for (const [reason, label, approved] of [
+    ["consent_declined", "Local approval declined", false],
+    ["consent_timed_out", "Local approval timed out", false],
+    ["participant_ended", "Ended by the person at the device", true],
+    ["user_session_ended", "Windows desktop locked or changed", true],
+  ]) {
+    const b = browser(undefined, "signed_in_user");
+    const socket = b.sockets[0];
+    if (approved) b.ready(socket, "first", 0, "signed_in_user");
+    else socket.open();
+    socket.receive({ type: approved ? "ended" : "rejected", attachment: "first", reason });
+    assert.equal(b.node("status").textContent, label);
+    assert.equal(b.term.options.disableStdin, true);
+    assert.equal(b.node("end").disabled, true);
+    assert.equal(b.timers.size, 0);
+  }
+});
+
+test("canceling approval stays read-only when a matching ready frame arrives late", () => {
+  const b = browser(undefined, "signed_in_user");
+  const socket = b.sockets[0];
+  socket.open();
+  b.node("end").emit("click", { isTrusted: true });
+  assert.deepEqual(socket.sent[1], { type: "close" });
+  assert.equal(b.node("status").textContent, "Canceling request");
+  socket.receive({ type: "ready", account: "signed_in_user", attachment: "first", offset: 0 });
+  assert.equal(b.node("status").textContent, "Canceling request");
+  assert.equal(b.term.options.disableStdin, true);
+  b.type("late input");
+  assert.equal(socket.sent.length, 2);
+  socket.receive({ type: "ended", attachment: "first", reason: "closed" });
+  assert.equal(b.node("status").textContent, "Approval request canceled");
 });
 
 test("resumes from the last rendered byte without replaying input", () => {

@@ -2,6 +2,7 @@ use crate::fmt;
 use crate::model::*;
 use flyw8t_domain::finding::{freshness, Freshness};
 use flyw8t_domain::job::{outcome, ExecState, Tone, ALL_STATES};
+use flyw8t_protocol::terminal::{TerminalAccount, TERMINAL_CONSENT_TIMEOUT};
 use flyw8t_protocol::{script::WindowsExecutionAccount, CATALOG};
 use leptos::prelude::*;
 use time::{Duration, OffsetDateTime};
@@ -1286,7 +1287,10 @@ pub enum BackgroundTerminalPolicyCheck {
 
 pub enum BackgroundTerminalStep {
     Policy(Option<String>),
-    LivePolicy { admission: String },
+    LivePolicy {
+        admission: String,
+        signed_in_available: bool,
+    },
     Confirmation,
 }
 
@@ -1316,6 +1320,13 @@ pub fn background_terminal_policy_result(
         BackgroundTerminalStep::Confirmation => "Background terminal access",
     };
     let live = matches!(&step, BackgroundTerminalStep::LivePolicy { .. });
+    let signed_in_available = matches!(
+        &step,
+        BackgroundTerminalStep::LivePolicy {
+            signed_in_available: true,
+            ..
+        }
+    );
     let finding = match result {
         Enabled if matches!(&step, BackgroundTerminalStep::Confirmation) => {
             "Technician access verified."
@@ -1331,12 +1342,19 @@ pub fn background_terminal_policy_result(
     };
     let confirmation = match step {
         BackgroundTerminalStep::Policy(Some(secret))
-        | BackgroundTerminalStep::LivePolicy { admission: secret } => Some(view! {
+        | BackgroundTerminalStep::LivePolicy {
+            admission: secret, ..
+        } => Some(view! {
             <form method="post" action=format!("/devices/{device}/background-terminal/admission") class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <input type="hidden" name="admission" value=secret/>
                 {live.then(|| view! { <input type="hidden" name="start_terminal" value="1"/> })}
                 <button type="submit">{if live { "Open background terminal" } else { "Verify session access" }}</button>
+                {signed_in_available.then(|| view! {
+                    <button type="submit" class="secondary" name="account" value="signed_in_user" aria-describedby="signed-in-terminal-note">
+                        "Request signed-in user terminal"
+                    </button>
+                })}
                 <span class="muted small">"This confirmation is valid for 30 seconds in this sign-in session."</span>
             </form>
         }),
@@ -1351,6 +1369,9 @@ pub fn background_terminal_policy_result(
             <h2 id="terminal-policy-finding">{finding}</h2>
             {agent_account.map(|account| view! { <p><strong>"Current agent account: "</strong>{windows_execution_account_label(account)}</p> })}
             {confirmation}
+            {signed_in_available.then(|| view! {
+                <p class="muted small" id="signed-in-terminal-note">"The person at the device must approve a signed-in user terminal and can end it locally."</p>
+            })}
             {(!live).then(|| view! { <p>"Interactive PowerShell sessions are still in development."</p> })}
             <p class="muted small">"Checked at "<time datetime=fmt::iso(ctx.now)>{fmt::timestamp(ctx.now)}</time></p>
         </section>
@@ -1363,35 +1384,51 @@ pub fn background_terminal_page(
     device: uuid::Uuid,
     name: &str,
     session_id: uuid::Uuid,
-    account: WindowsExecutionAccount,
+    account: TerminalAccount,
 ) -> String {
     let ws = format!("/devices/{device}/background-terminal/sessions/{session_id}/ws");
-    let account_value = match account {
-        WindowsExecutionAccount::LocalSystem => "local_system",
-        WindowsExecutionAccount::LocalService => "local_service",
-        WindowsExecutionAccount::NetworkService => "network_service",
-        WindowsExecutionAccount::OtherWindowsAccount => "other_windows_account",
+    let signed_in = account == TerminalAccount::SignedInUser;
+    let (title, account_label, account_value) = match account {
+        TerminalAccount::LocalSystem => (
+            "Background terminal",
+            windows_execution_account_label(WindowsExecutionAccount::LocalSystem),
+            "local_system",
+        ),
+        TerminalAccount::SignedInUser => (
+            "Signed-in user terminal",
+            "Signed-in user (attended)",
+            "signed_in_user",
+        ),
     };
+    let consent_wait_ms = signed_in.then(|| {
+        (TERMINAL_CONSENT_TIMEOUT + std::time::Duration::from_secs(10))
+            .as_millis()
+            .to_string()
+    });
     let body = view! {
         <p class="crumbs">
             <a href="/devices">"Devices"</a>" / "<a href=format!("/devices/{device}")>{name.to_owned()}</a>
         </p>
-        <h1>"Background terminal"</h1>
+        <h1>{title}</h1>
         <section class="card background-terminal" id="background-terminal" aria-label="PowerShell session"
-            data-terminal-ws=ws data-terminal-csrf=ctx.csrf.clone() data-terminal-account=account_value>
+            data-terminal-ws=ws data-terminal-csrf=ctx.csrf.clone() data-terminal-account=account_value
+            data-terminal-consent-wait-ms=consent_wait_ms>
             <div class="terminal-toolbar">
                 <div>
                     <h2>"PowerShell"</h2>
-                    <p class="muted small">{windows_execution_account_label(account)}</p>
+                    <p class="muted small">{account_label}</p>
+                    {signed_in.then(|| view! {
+                        <p class="muted small">"To use a different account, end this terminal and open a new one from the device page."</p>
+                    })}
                 </div>
                 <div class="terminal-controls">
                     <button id="background-terminal-interrupt" class="secondary" type="button" disabled=true>"Send Ctrl+C"</button>
-                    <button id="background-terminal-end" class="bad" type="button" disabled=true>"End session"</button>
+                    <button id="background-terminal-end" class="bad" type="button" disabled=true>{if signed_in { "Cancel request" } else { "End session" }}</button>
                 </div>
             </div>
             <div class="terminal-notices">
-                <p id="background-terminal-status" class="badge neutral" role="status">"Connecting"</p>
-                <p id="background-terminal-detail" class="muted small"></p>
+                <p id="background-terminal-status" class="badge neutral" role="status">{if signed_in { "Requesting local approval" } else { "Connecting" }}</p>
+                <p id="background-terminal-detail" class="muted small">{signed_in.then_some("The person at the device must approve before you can type.")}</p>
                 <p id="background-terminal-warning" class="small" role="alert" hidden=true></p>
             </div>
             <div class="terminal-viewport" role="region" aria-label="Terminal screen">
@@ -1401,7 +1438,7 @@ pub fn background_terminal_page(
         </section>
     };
     shell_with(
-        "Background terminal",
+        title,
         ctx,
         Nav::Devices,
         None,
@@ -4143,7 +4180,7 @@ mod tests {
     fn live_terminal_uses_admission_and_same_origin_assets() {
         let device = Uuid::from_u128(1);
         let session = Uuid::from_u128(2);
-        let account = WindowsExecutionAccount::LocalSystem;
+        let account = TerminalAccount::LocalSystem;
         let check = background_terminal_policy_result(
             &ctx(),
             device,
@@ -4151,23 +4188,63 @@ mod tests {
             BackgroundTerminalPolicyCheck::Enabled,
             BackgroundTerminalStep::LivePolicy {
                 admission: "one-time".into(),
+                signed_in_available: false,
             },
-            Some(account),
+            Some(WindowsExecutionAccount::LocalSystem),
         );
         assert!(check.contains(&format!("/devices/{device}/background-terminal/admission")));
         assert!(check.contains("name=\"start_terminal\" value=\"1\""));
         assert!(check.contains("Open background terminal"));
         assert!(check.contains("LocalSystem"));
+        assert!(!check.contains("signed_in_user"));
 
         let page = background_terminal_page(&ctx(), device, "<script> device", session, account);
         assert!(page.contains(&format!(
             "data-terminal-ws=\"/devices/{device}/background-terminal/sessions/{session}/ws\""
         )));
         assert!(page.contains("data-terminal-account=\"local_system\""));
+        assert!(!page.contains("data-terminal-consent-wait-ms="));
         assert!(page.contains("data-terminal-csrf=\"tok&quot;en\""));
         assert!(page.contains("&lt;script&gt; device"));
         assert!(page.contains("/static/xterm.css"));
         assert!(page.find("/static/xterm.js").unwrap() < page.find("/static/terminal.js").unwrap());
+    }
+
+    #[test]
+    fn signed_in_terminal_offers_a_separate_approval_request() {
+        let device = Uuid::from_u128(1);
+        let check = background_terminal_policy_result(
+            &ctx(),
+            device,
+            "Test device",
+            BackgroundTerminalPolicyCheck::Enabled,
+            BackgroundTerminalStep::LivePolicy {
+                admission: "one-time".into(),
+                signed_in_available: true,
+            },
+            Some(WindowsExecutionAccount::LocalSystem),
+        );
+        assert!(check.contains("Open background terminal"));
+        assert!(check.contains("name=\"account\" value=\"signed_in_user\""));
+        assert!(check.contains("Request signed-in user terminal"));
+        assert!(check.contains("The person at the device must approve"));
+
+        let page = background_terminal_page(
+            &ctx(),
+            device,
+            "Test device",
+            Uuid::from_u128(2),
+            TerminalAccount::SignedInUser,
+        );
+        let consent_wait_ms =
+            (TERMINAL_CONSENT_TIMEOUT + std::time::Duration::from_secs(10)).as_millis();
+        assert!(page.contains(&format!(
+            "data-terminal-consent-wait-ms=\"{consent_wait_ms}\""
+        )));
+        assert!(page.contains("data-terminal-account=\"signed_in_user\""));
+        assert!(page.contains("Signed-in user (attended)"));
+        assert!(page.contains("Requesting local approval"));
+        assert!(page.contains("Cancel request"));
     }
 
     fn user(role: &str) -> UserDetail {

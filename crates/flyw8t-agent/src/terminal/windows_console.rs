@@ -3,6 +3,7 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use flyw8t_protocol::script::WindowsExecutionAccount;
 use flyw8t_protocol::terminal::{TERMINAL_FRAME_BYTES, TERMINAL_REPLAY_BYTES};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -72,6 +73,10 @@ fn load_pseudoconsole_api() -> Result<(CreateConsole, CloseConsole)> {
             std::mem::transmute::<KernelSymbol, CloseConsole>(close),
         )
     })
+}
+
+pub(super) fn supported() -> bool {
+    load_pseudoconsole_api().is_ok()
 }
 
 struct Pseudoconsole {
@@ -267,6 +272,8 @@ fn verify_child(child: &OwnedHandle, pid: u32, job: &OwnedHandle, session: u32) 
 
 pub(super) const INPUT_WINDOW: usize = 16;
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Input {
     pub attachment: Uuid,
     pub sequence: u64,
@@ -274,12 +281,32 @@ pub(super) struct Input {
 }
 
 #[derive(Default)]
-struct ReplayBuffer {
+pub(super) struct ReplayBuffer {
     next: u64,
     bytes: VecDeque<u8>,
 }
 
 impl ReplayBuffer {
+    pub fn append_at(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        if offset < self.next
+            || bytes.is_empty()
+            || bytes.len() > TERMINAL_FRAME_BYTES
+            || offset.checked_add(bytes.len() as u64).is_none()
+        {
+            return false;
+        }
+        if offset > self.next {
+            self.bytes.clear();
+            self.next = offset;
+        }
+        self.append(bytes);
+        true
+    }
+
+    pub fn replay_start(&self, requested: u64) -> Option<u64> {
+        (requested <= self.next).then(|| requested.max(self.first()))
+    }
+
     fn append(&mut self, bytes: &[u8]) {
         let overflow = (self.bytes.len() + bytes.len()).saturating_sub(TERMINAL_REPLAY_BYTES);
         self.bytes.drain(..overflow);
@@ -291,7 +318,7 @@ impl ReplayBuffer {
         self.next - self.bytes.len() as u64
     }
 
-    fn read_at(&self, offset: u64) -> Option<(u64, Vec<u8>)> {
+    pub fn read_at(&self, offset: u64) -> Option<(u64, Vec<u8>)> {
         let offset = offset.max(self.first());
         if offset >= self.next {
             return None;
@@ -306,6 +333,7 @@ pub(super) struct InteractiveConsole {
     job: Option<OwnedHandle>,
     console: Option<Pseudoconsole>,
     child: OwnedHandle,
+    pid: u32,
     write: Option<SyncSender<Input>>,
     active_writer: Arc<Mutex<Option<Uuid>>>,
     output: Arc<Mutex<ReplayBuffer>>,
@@ -325,6 +353,38 @@ impl InteractiveConsole {
             process_session(std::process::id())? == 0,
             "background PowerShell requires Windows Session 0"
         );
+        Self::in_session(0, |child| {
+            ensure!(
+                crate::runner::child_windows_execution_account(child) == Some(account),
+                "the background PowerShell process did not inherit LocalSystem"
+            );
+            Ok(())
+        })
+    }
+
+    pub fn start_for_user(expected: &super::windows_identity::Identity) -> Result<Self> {
+        use super::windows_identity::{
+            current_identity, process_identity, require_unlocked_console,
+        };
+
+        ensure!(
+            current_identity()? == *expected,
+            "the participant identity has changed"
+        );
+        require_unlocked_console(expected.session)?;
+        Self::in_session(expected.session, |child| {
+            ensure!(
+                process_identity(child.as_raw_handle())? == *expected,
+                "PowerShell did not inherit the approved desktop identity"
+            );
+            require_unlocked_console(expected.session)
+        })
+    }
+
+    fn in_session(
+        session: u32,
+        verify_account: impl FnOnce(&OwnedHandle) -> Result<()>,
+    ) -> Result<Self> {
         let (create, close) = load_pseudoconsole_api()?;
         let job = kill_on_close_job()?;
         let (console_input, input) = pipe()?;
@@ -347,11 +407,8 @@ impl InteractiveConsole {
         let child = spawn(&console, &job);
         drop((console_input, console_output));
         let (child, pid) = child?;
-        verify_child(&child, pid, &job, 0)?;
-        ensure!(
-            crate::runner::child_windows_execution_account(&child) == Some(account),
-            "the background PowerShell process did not inherit LocalSystem"
-        );
+        verify_child(&child, pid, &job, session)?;
+        verify_account(&child)?;
         let (write, input_rx) = sync_channel::<Input>(INPUT_WINDOW);
         let (acknowledge, written) = channel();
         let active_writer = Arc::new(Mutex::new(None));
@@ -379,6 +436,7 @@ impl InteractiveConsole {
             job: Some(job),
             console: Some(console),
             child,
+            pid,
             write: Some(write),
             active_writer,
             output: retained,
@@ -402,8 +460,11 @@ impl InteractiveConsole {
     }
 
     pub fn replay_start(&self, requested: u64) -> Option<u64> {
-        let output = self.output.lock().unwrap();
-        (requested <= output.next).then(|| requested.max(output.first()))
+        self.output.lock().unwrap().replay_start(requested)
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     pub fn read_at(&self, offset: u64) -> Option<(u64, Vec<u8>)> {
@@ -460,6 +521,17 @@ fn replay_buffer_preserves_absolute_offsets_after_overflow() {
         Some((TERMINAL_REPLAY_BYTES as u64, b"last".to_vec()))
     );
     assert!(output.read_at(output.next).is_none());
+}
+
+#[test]
+fn participant_output_preserves_a_gap_and_rejects_replayed_bytes() {
+    let mut output = ReplayBuffer::default();
+    assert!(output.append_at(0, b"first"));
+    assert!(!output.append_at(1, b"old"));
+    assert!(output.append_at(12, b"latest"));
+    assert_eq!(output.replay_start(5), Some(12));
+    assert_eq!(output.read_at(5), Some((12, b"latest".to_vec())));
+    assert!(!output.append_at(u64::MAX, b"overflow"));
 }
 
 #[test]

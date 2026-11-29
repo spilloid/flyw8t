@@ -10,7 +10,16 @@ use flyw8t_protocol::messages::{
     AgentMsg, AgentUpdatePolicy, CapturedStream, ExecOutcome, Finished, JobPhase, JobReport,
     RefusalCode,
 };
+use flyw8t_protocol::messages::{
+    BackgroundTerminalPolicy as TerminalPolicy, CAP_BACKGROUND_TERMINAL_POLICY,
+};
 use flyw8t_protocol::script::WindowsExecutionAccount;
+use flyw8t_protocol::terminal::{
+    TerminalAccount, TerminalCommand, TerminalEndReason, TerminalEvent, CAP_BACKGROUND_TERMINAL,
+    CAP_SIGNED_IN_TERMINAL,
+};
+use serde_json::{json, Value};
+
 use flyw8t_protocol::{auth, ServerMsg, PROTOCOL_VERSION};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
@@ -113,65 +122,57 @@ async fn next(ws: &mut Ws) -> ServerMsg {
     }
 }
 
+async fn report_policy(agent: &mut RawAgent) {
+    let ServerMsg::CheckBackgroundTerminalPolicy { request_id } = next(&mut agent.ws).await else {
+        panic!("expected a background terminal policy request");
+    };
+    agent
+        .send(&AgentMsg::BackgroundTerminalPolicyStatus {
+            request_id,
+            policy: TerminalPolicy::Enabled,
+            agent_account: Some(WindowsExecutionAccount::LocalSystem),
+        })
+        .await;
+}
+
+async fn send_json(socket: &mut Ws, frame: Value) {
+    socket.send(Message::text(frame.to_string())).await.unwrap();
+}
+
+async fn receive_json(socket: &mut Ws) -> Value {
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("browser terminal event deadline")
+            .expect("browser terminal socket open")
+            .unwrap();
+        match next {
+            Message::Text(body) => return serde_json::from_str(&body).unwrap(),
+            Message::Close(frame) => panic!("terminal socket closed: {frame:?}"),
+            _ => {}
+        }
+    }
+}
+
+async fn next_terminal(agent: &mut RawAgent) -> ServerMsg {
+    loop {
+        let message = next(&mut agent.ws).await;
+        match &message {
+            ServerMsg::BackgroundTerminal {
+                command: TerminalCommand::Renew { .. },
+                ..
+            } => {}
+            ServerMsg::BackgroundTerminal { .. } => return message,
+            _ => panic!("expected terminal command, received {message:?}"),
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
 async fn browser_terminal_binds_live_input_and_output_to_the_admitted_sign_in() {
     use axum::http::{header, StatusCode};
-    use flyw8t_protocol::messages::{
-        BackgroundTerminalPolicy as Policy, CAP_BACKGROUND_TERMINAL_POLICY,
-    };
-    use flyw8t_protocol::terminal::{
-        TerminalCommand, TerminalEndReason, TerminalEvent, CAP_BACKGROUND_TERMINAL,
-    };
-    use serde_json::{json, Value};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-    async fn report_policy(agent: &mut RawAgent) {
-        let ServerMsg::CheckBackgroundTerminalPolicy { request_id } = next(&mut agent.ws).await
-        else {
-            panic!("expected a background terminal policy request");
-        };
-        agent
-            .send(&AgentMsg::BackgroundTerminalPolicyStatus {
-                request_id,
-                policy: Policy::Enabled,
-                agent_account: Some(WindowsExecutionAccount::LocalSystem),
-            })
-            .await;
-    }
-
-    async fn send_json(socket: &mut Ws, frame: Value) {
-        socket.send(Message::text(frame.to_string())).await.unwrap();
-    }
-
-    async fn receive_json(socket: &mut Ws) -> Value {
-        loop {
-            let next = tokio::time::timeout(Duration::from_secs(10), socket.next())
-                .await
-                .expect("browser terminal event deadline")
-                .expect("browser terminal socket open")
-                .unwrap();
-            match next {
-                Message::Text(body) => return serde_json::from_str(&body).unwrap(),
-                Message::Close(frame) => panic!("terminal socket closed: {frame:?}"),
-                _ => {}
-            }
-        }
-    }
-
-    async fn next_terminal(agent: &mut RawAgent) -> ServerMsg {
-        loop {
-            let message = next(&mut agent.ws).await;
-            match &message {
-                ServerMsg::BackgroundTerminal {
-                    command: TerminalCommand::Renew { .. },
-                    ..
-                } => {}
-                ServerMsg::BackgroundTerminal { .. } => return message,
-                _ => panic!("expected terminal command, received {message:?}"),
-            }
-        }
-    }
 
     let server = start_fresh().await;
     let (admin, org, agent) = enrolled(&server).await;
@@ -239,15 +240,17 @@ async fn browser_terminal_binds_live_input_and_output_to_the_admitted_sign_in() 
     .await;
     let ServerMsg::BackgroundTerminal {
         session_id,
-        command: TerminalCommand::Open {
-            attachment,
-            account,
-        },
+        command:
+            TerminalCommand::Open {
+                attachment,
+                account,
+                requested_by: None,
+            },
     } = next_terminal(&mut live).await
     else {
         panic!("expected terminal open on the authenticated Windows agent");
     };
-    assert_eq!(account, WindowsExecutionAccount::LocalSystem);
+    assert_eq!(account, TerminalAccount::LocalSystem);
     live.send(&AgentMsg::BackgroundTerminal {
         session_id,
         event: TerminalEvent::Ready {
@@ -467,6 +470,507 @@ async fn browser_terminal_binds_live_input_and_output_to_the_admitted_sign_in() 
     assert_eq!(evidence["reason"], "closed");
     assert_eq!(evidence["session_id"], session_id.to_string());
     assert!(evidence.get("input").is_none() && evidence.get("output").is_none());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn signed_in_terminal_requires_a_fresh_offered_account_and_approved_attachment() {
+    use axum::http::{header, StatusCode};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    async fn admission(
+        server: &TestServer,
+        admin: &Browser,
+        live: &mut RawAgent,
+        device: Uuid,
+    ) -> (String, bool) {
+        let check = format!("/devices/{device}/background-terminal/check");
+        let (_, response) = tokio::join!(report_policy(live), admin.post(server, &check, &[]));
+        assert_eq!(response.status, StatusCode::OK);
+        let secret = extract(&response.body, r#"name="admission" value="([^"]+)""#).unwrap();
+        (secret, response.body.contains(r#"value="signed_in_user""#))
+    }
+
+    fn browser_request(server: &TestServer, admin: &Browser, room: &str) -> impl IntoClientRequest {
+        let mut request = format!("ws://{}{room}/ws", server.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert(header::COOKIE, admin.cookie.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, server.url().parse().unwrap());
+        request
+    }
+
+    async fn attach(server: &TestServer, admin: &Browser, room: &str) -> Ws {
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async(browser_request(server, admin, room))
+                .await
+                .unwrap();
+        send_json(
+            &mut socket,
+            json!({"type":"attach","csrf":admin.csrf,"offset":0}),
+        )
+        .await;
+        socket
+    }
+
+    async fn open(
+        server: &TestServer,
+        admin: &Browser,
+        live: &mut RawAgent,
+        device: Uuid,
+    ) -> (String, Ws, Uuid, Uuid) {
+        let (secret, signed_in_offered) = admission(server, admin, live, device).await;
+        assert!(signed_in_offered);
+        let path = format!("/devices/{device}/background-terminal/admission");
+        let invalid = [
+            ("admission", secret.as_str()),
+            ("start_terminal", "1"),
+            ("account", "administrator"),
+        ];
+        assert_eq!(
+            admin.post(server, &path, &invalid).await.status,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let fields = [
+            ("admission", secret.as_str()),
+            ("start_terminal", "1"),
+            ("account", "signed_in_user"),
+        ];
+        let (_, opened) = tokio::join!(report_policy(live), admin.post(server, &path, &fields));
+        assert_eq!(opened.status, StatusCode::SEE_OTHER, "{}", opened.body);
+        let room = opened.location();
+        let page = admin.get(server, &room).await;
+        assert!(page
+            .body
+            .contains(r#"data-terminal-account="signed_in_user""#));
+        let socket = attach(server, admin, &room).await;
+        let ServerMsg::BackgroundTerminal {
+            session_id,
+            command:
+                TerminalCommand::Open {
+                    attachment,
+                    account: TerminalAccount::SignedInUser,
+                    requested_by: Some(name),
+                },
+        } = next_terminal(live).await
+        else {
+            panic!("expected signed-in-user request with authenticated technician display name");
+        };
+        assert!(!name.is_empty());
+        (room, socket, session_id, attachment)
+    }
+
+    async fn assert_idle(live: &mut RawAgent) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), live.ws.next())
+                .await
+                .is_err(),
+            "agent unexpectedly received a command",
+        );
+    }
+
+    async fn approved(live: &mut RawAgent, session_id: Uuid, attachment: Uuid) {
+        let challenge = Uuid::new_v4();
+        live.send(&AgentMsg::BackgroundTerminal {
+            session_id,
+            event: TerminalEvent::ConsentGranted {
+                attachment,
+                challenge,
+            },
+        })
+        .await;
+        assert_eq!(
+            next_terminal(live).await,
+            ServerMsg::BackgroundTerminal {
+                session_id,
+                command: TerminalCommand::ConfirmConsent {
+                    attachment,
+                    challenge
+                },
+            }
+        );
+        live.send(&AgentMsg::BackgroundTerminal {
+            session_id,
+            event: TerminalEvent::ConsentGranted {
+                attachment,
+                challenge,
+            },
+        })
+        .await;
+        assert_idle(live).await;
+    }
+
+    async fn assert_closed(
+        live: &mut RawAgent,
+        session_id: Uuid,
+        attachment: Uuid,
+        reason: TerminalEndReason,
+    ) {
+        assert_eq!(
+            next_terminal(live).await,
+            ServerMsg::BackgroundTerminal {
+                session_id,
+                command: TerminalCommand::Close { attachment, reason },
+            }
+        );
+    }
+
+    async fn confirm_closed(
+        socket: &mut Ws,
+        live: &mut RawAgent,
+        session_id: Uuid,
+        attachment: Uuid,
+        reason: TerminalEndReason,
+    ) {
+        live.send(&AgentMsg::BackgroundTerminal {
+            session_id,
+            event: TerminalEvent::Ended { attachment, reason },
+        })
+        .await;
+        let mut response = receive_json(socket).await;
+        if response["type"] == "termination_pending" {
+            response = receive_json(socket).await;
+        }
+        assert_eq!(response["type"], "ended");
+        let final_frame = tokio::time::timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap();
+        assert!(matches!(
+            final_frame,
+            None | Some(Ok(Message::Close(_))) | Some(Err(_))
+        ));
+    }
+
+    let server = start_fresh().await;
+    let (admin, _, agent) = enrolled(&server).await;
+    let device = agent.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let base_capabilities = &[CAP_BACKGROUND_TERMINAL_POLICY, CAP_BACKGROUND_TERMINAL];
+    let mut old =
+        RawAgent::authenticate_with_capabilities(&server, &agent, false, base_capabilities).await;
+    wait_connected(&server, device).await;
+    let (unoffered, signed_in_offered) = admission(&server, &admin, &mut old, device).await;
+    assert!(!signed_in_offered);
+
+    let old_connection = server.state.registry.current_conn(device).unwrap();
+    let signed_in_capabilities = &[
+        CAP_BACKGROUND_TERMINAL_POLICY,
+        CAP_BACKGROUND_TERMINAL,
+        CAP_SIGNED_IN_TERMINAL,
+    ];
+    let mut live =
+        RawAgent::authenticate_with_capabilities(&server, &agent, false, signed_in_capabilities)
+            .await;
+    wait_for("replacement capability", Duration::from_secs(5), || async {
+        server
+            .state
+            .registry
+            .current_conn(device)
+            .is_some_and(|current| current != old_connection)
+    })
+    .await;
+    let path = format!("/devices/{device}/background-terminal/admission");
+    let forged = [
+        ("admission", unoffered.as_str()),
+        ("start_terminal", "1"),
+        ("account", "signed_in_user"),
+    ];
+    assert_eq!(
+        admin.post(&server, &path, &forged).await.status,
+        StatusCode::CONFLICT
+    );
+    assert_idle(&mut live).await;
+
+    // Ready alone cannot replace the attachment-specific consent exchange.
+    let (_, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::Ready {
+            attachment,
+            account: TerminalAccount::SignedInUser,
+            offset: 0,
+        },
+    })
+    .await;
+    assert_closed(&mut live, id, attachment, TerminalEndReason::Unavailable).await;
+    confirm_closed(
+        &mut socket,
+        &mut live,
+        id,
+        attachment,
+        TerminalEndReason::Unavailable,
+    )
+    .await;
+
+    // Endpoint approval still does not authorize a different execution account.
+    let (_, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    approved(&mut live, id, attachment).await;
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::Ready {
+            attachment,
+            account: TerminalAccount::LocalSystem,
+            offset: 0,
+        },
+    })
+    .await;
+    assert_closed(&mut live, id, attachment, TerminalEndReason::Unavailable).await;
+    confirm_closed(
+        &mut socket,
+        &mut live,
+        id,
+        attachment,
+        TerminalEndReason::Unavailable,
+    )
+    .await;
+
+    // A deferred audit constraint rejects COMMIT after the insert succeeded.
+    // The device must receive Close without ever receiving ConfirmConsent.
+    sqlx::query(
+        "CREATE FUNCTION refuse_terminal_consent_commit() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture refused commit'; END $$",
+    )
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER refuse_terminal_consent_commit
+         AFTER INSERT ON audit_events DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.action = 'device.background_terminal.consent_granted')
+         EXECUTE FUNCTION refuse_terminal_consent_commit()",
+    )
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let (_, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::ConsentGranted {
+            attachment,
+            challenge: Uuid::new_v4(),
+        },
+    })
+    .await;
+    assert_closed(&mut live, id, attachment, TerminalEndReason::Unavailable).await;
+    confirm_closed(
+        &mut socket,
+        &mut live,
+        id,
+        attachment,
+        TerminalEndReason::Unavailable,
+    )
+    .await;
+    sqlx::query("DROP TRIGGER refuse_terminal_consent_commit ON audit_events")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+
+    let (room, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    let status_path = format!("{room}/status");
+    wait_for("pending consent status", Duration::from_secs(3), || async {
+        let status = admin.get(&server, &status_path).await;
+        serde_json::from_str::<Value>(&status.body).is_ok_and(|status| {
+            status["state"] == "starting" && status["account"] == "signed_in_user"
+        })
+    })
+    .await;
+    let Some(Ok(Message::Ping(ping))) = tokio::time::timeout(Duration::from_secs(8), socket.next())
+        .await
+        .expect("pre-approval browser heartbeat")
+    else {
+        panic!("expected Ping while waiting for local approval");
+    };
+    let before_ready = Uuid::from_slice(&ping).expect("browser heartbeat nonce");
+    assert_ne!(
+        before_ready, attachment,
+        "Ping exposed Ready's writable attachment"
+    );
+    socket.send(Message::Pong(ping)).await.unwrap();
+    send_json(
+        &mut socket,
+        json!({"type":"input","sequence":1,"data":"early fixture bytes"}),
+    )
+    .await;
+    send_json(
+        &mut socket,
+        json!({"type":"input","attachment":before_ready,"sequence":1,"data":"queued with Ping nonce"}),
+    )
+    .await;
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::ConsentGranted {
+            attachment: Uuid::new_v4(),
+            challenge: Uuid::new_v4(),
+        },
+    })
+    .await;
+    assert_idle(&mut live).await;
+    approved(&mut live, id, attachment).await;
+    let status = admin.get(&server, &status_path).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&status.body).unwrap()["state"],
+        "starting"
+    );
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::Ready {
+            attachment,
+            account: TerminalAccount::SignedInUser,
+            offset: 0,
+        },
+    })
+    .await;
+    assert_eq!(receive_json(&mut socket).await["type"], "ready");
+    send_json(
+        &mut socket,
+        json!({"type":"input","attachment":before_ready,"sequence":1,"data":"wrong attachment"}),
+    )
+    .await;
+    assert_idle(&mut live).await;
+    send_json(
+        &mut socket,
+        json!({"type":"input","attachment":attachment,"sequence":1,"data":"fixture"}),
+    )
+    .await;
+    assert_eq!(
+        next_terminal(&mut live).await,
+        ServerMsg::BackgroundTerminal {
+            session_id: id,
+            command: TerminalCommand::Input {
+                attachment,
+                sequence: 1,
+                data: "fixture".into()
+            },
+        }
+    );
+    send_json(&mut socket, json!({"type":"close"})).await;
+    assert_closed(&mut live, id, attachment, TerminalEndReason::Closed).await;
+    confirm_closed(
+        &mut socket,
+        &mut live,
+        id,
+        attachment,
+        TerminalEndReason::Closed,
+    )
+    .await;
+
+    // Loss before Ready cancels the local approval request. A new browser
+    // attachment to the same room cannot cause either Resume or ConfirmConsent.
+    let (room, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    socket.close(None).await.unwrap();
+    assert_closed(&mut live, id, attachment, TerminalEndReason::Closed).await;
+    let mut refused = attach(&server, &admin, &room).await;
+    let refused = tokio::time::timeout(Duration::from_secs(3), refused.next())
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused,
+        None | Some(Ok(Message::Close(_))) | Some(Err(_))
+    ));
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::ConsentGranted {
+            attachment,
+            challenge: Uuid::new_v4(),
+        },
+    })
+    .await;
+    assert_idle(&mut live).await;
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::Ended {
+            attachment,
+            reason: TerminalEndReason::Closed,
+        },
+    })
+    .await;
+    wait_for("closed room released", Duration::from_secs(3), || async {
+        admin.get(&server, &room).await.status == StatusCode::NOT_FOUND
+    })
+    .await;
+
+    // Supersede the enrolled socket while processing the old Ready waits
+    // on the actor's row lock. The new connection can receive cancellation
+    // but the stale Ready must never make this browser writable.
+    let (_, mut socket, id, attachment) = open(&server, &admin, &mut live, device).await;
+    approved(&mut live, id, attachment).await;
+    let mut held = server.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM users WHERE email = $1 FOR UPDATE")
+        .bind(ADMIN_EMAIL)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    live.send(&AgentMsg::BackgroundTerminal {
+        session_id: id,
+        event: TerminalEvent::Ready {
+            attachment,
+            account: TerminalAccount::SignedInUser,
+            offset: 0,
+        },
+    })
+    .await;
+    wait_for(
+        "Ready waits for actor authorization",
+        Duration::from_secs(2),
+        || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+              WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE 'SELECT u.role FROM users%')",
+            )
+            .bind(blocker)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap()
+        },
+    )
+    .await;
+    use flyw8t_server::registry::{Conn, Registry};
+    let (replacement_tx, mut replacement_rx) = tokio::sync::mpsc::channel(4);
+    let conn = Conn {
+        conn_id: Uuid::new_v4(),
+        seq: Registry::next_seq(),
+        since: OffsetDateTime::now_utc(),
+        tx: replacement_tx,
+        close: tokio_util::sync::CancellationToken::new(),
+        physical_console_check: false,
+        capabilities: signed_in_capabilities
+            .iter()
+            .map(|name| (*name).into())
+            .collect(),
+    };
+    assert!(server.state.registry.register(device, conn));
+    held.rollback().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), replacement_rx.recv())
+            .await
+            .unwrap(),
+        Some(ServerMsg::BackgroundTerminal {
+            session_id: id,
+            command: TerminalCommand::Close {
+                attachment,
+                reason: TerminalEndReason::Closed
+            },
+        }),
+    );
+    assert_eq!(
+        receive_json(&mut socket).await["type"],
+        "termination_pending"
+    );
+    socket.close(None).await.unwrap();
     server.stop().await;
 }
 

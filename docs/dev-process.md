@@ -490,3 +490,11 @@ On the native rerun, disabling the test VM's network adapter made the browser sh
 In a second native run, End stayed available while the device link was down and input was disabled. The browser showed termination pending. It reported confirmed closure 5.2 seconds after the link returned, and Device Activity recorded the end.
 
 The correction passed workspace Clippy and 425 tests on 10t7, including the browser capture suite.
+
+## Attended signed-in-user terminal, 2026-11-29
+
+Separate Windows agent, server, and browser implementations were integrated from the `6d3e3c4` candidate, with an independent same-family review. Review moved the consent audit commit before launch authorization, kept the writer identifier private until Ready, fenced Ready and dispatch against a replaced agent connection, and required pending helper cleanup evidence on service stop. LocalSystem retains its existing wire format and lease behavior.
+
+Protocol and read-only MCP tests passed on 10t7. Browser tests verified input stays locked until the expected account reports Ready. Disabling the account match or retrying an interrupted approval each failed its regression. A Windows MSVC-target scratch check compiled the agent terminal modules against their Windows APIs. Native participant acceptance and the live-meeting installation remain open on AnchorDesk #10209.
+
+The first enrolled Windows lab run reached the desktop helper transport and failed with Win32 pipe error 232. The helper now checks the service session through the connected pipe, alongside the service PID and SYSTEM ownership checks. With the rebuilt GNU lab artifact, both technician cancellation and approval timeout ended the Session 1 helper before PowerShell launched. The browser refused the closed routes and showed no terminal data. The LocalSystem browser regression passed on the initial lab build. A participant still needs to verify the visible prompt, approve and end a signed-in-user shell, and exercise sign-out and desktop switching.

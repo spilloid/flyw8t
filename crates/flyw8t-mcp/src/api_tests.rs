@@ -200,13 +200,17 @@ async fn advertises_diagnostics_only_after_opt_in() {
 
 #[tokio::test]
 async fn terminal_status_only_reads_matching_lifecycle_metadata() {
-    for returned_device in [DEVICE, JOB] {
+    for (returned_device, account, reason) in [
+        (DEVICE, "local_system", "closed"),
+        (DEVICE, "signed_in_user", "participant_ended"),
+        (JOB, "signed_in_user", "user_session_ended"),
+    ] {
         let (mut server, thread) = fixture(
             true,
             "200 OK",
             json!({
                 "device_id": returned_device, "session_id": REQUEST, "state": "ended",
-                "account": "local_system", "reason": "closed", "observed_at": "2026-11-28T04:25:00Z",
+                "account": account, "reason": reason, "observed_at": "2026-11-28T04:25:00Z",
                 "output": "fixture-terminal-content"
             }),
             |headers, body| {
@@ -232,7 +236,10 @@ async fn terminal_status_only_reads_matching_lifecycle_metadata() {
         thread.join().unwrap();
         assert!(!response.to_string().contains("fixture-terminal-content"));
         if returned_device == DEVICE {
-            assert_eq!(response["result"]["structuredContent"]["state"], "ended");
+            let status = &response["result"]["structuredContent"];
+            assert_eq!(status["state"], "ended");
+            assert_eq!(status["account"], account);
+            assert_eq!(status["reason"], reason);
         } else {
             assert_eq!(response["result"]["isError"], true);
         }

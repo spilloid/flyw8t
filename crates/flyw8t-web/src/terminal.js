@@ -15,6 +15,10 @@
     unavailable: "The agent could not open or resume PowerShell",
     busy: "Another attachment is using this terminal",
     invalid_input: "The agent refused terminal input",
+    consent_declined: "Local approval declined",
+    consent_timed_out: "Local approval timed out",
+    participant_ended: "Ended by the person at the device",
+    user_session_ended: "Windows desktop locked or changed",
   };
 
   function mount() {
@@ -27,6 +31,8 @@
     const warning = panel.querySelector("#background-terminal-warning");
     const interrupt = panel.querySelector("#background-terminal-interrupt");
     const end = panel.querySelector("#background-terminal-end");
+    const signedIn = panel.dataset.terminalAccount === "signed_in_user";
+    const consentWaitMs = Number(panel.dataset.terminalConsentWaitMs);
     const target = new URL(panel.dataset.terminalWs, location.href);
     if (target.origin !== location.origin || typeof Terminal !== "function") {
       status.textContent = "Terminal unavailable";
@@ -61,6 +67,7 @@
     let retryDelay = 500;
     let retryTimer;
     let ending = false;
+    let cancellingApproval = false;
     let checkingTermination = false;
     let finished = false;
     let nativeInput = null;
@@ -90,8 +97,13 @@
       const writable = Boolean(attachment && !ending && !finished);
       terminal.options.disableStdin = !writable;
       interrupt.disabled = !writable;
-      end.disabled = !attached || ending || finished;
+      end.disabled = !(attached || waitingForApproval()) || ending || finished;
+      end.textContent = signedIn && (!attached || cancellingApproval) ? "Cancel request" : "End session";
       panel.dataset.terminalState = writable ? "attached" : "read_only";
+    }
+
+    function waitingForApproval() {
+      return signedIn && !attached && socket?.readyState === WebSocket.OPEN;
     }
 
     function finish(label, tone, message = "") {
@@ -119,7 +131,9 @@
         return;
       }
       const number = sequence++;
-      socket.send(JSON.stringify({ type: "input", sequence: number, data }));
+      const input = { type: "input", sequence: number, data };
+      if (signedIn) input.attachment = attachment;
+      socket.send(JSON.stringify(input));
       pending.add(number);
       transientWarning = "";
       showWarning();
@@ -151,6 +165,12 @@
       sendInput("\u0003");
       terminal.focus();
     });
+
+    function endedLabel(reason, fallback) {
+      if (cancellingApproval && reason === "closed") return "Approval request canceled";
+      return Object.hasOwn(endLabels, reason) ? endLabels[reason] : fallback;
+    }
+
     async function checkTermination(deadline) {
       if (finished) return;
       try {
@@ -158,8 +178,7 @@
         if (reply.ok) {
           const report = await reply.json();
           if (report.state === "ended") {
-            const label = Object.hasOwn(endLabels, report.reason) ? endLabels[report.reason] : "Session ended";
-            finish(label, "neutral");
+            finish(endedLabel(report.reason, "Session ended"), "neutral");
             return;
           }
           if (report.state === "termination_unconfirmed" || report.state === "rejected") {
@@ -203,11 +222,13 @@
     }
 
     end.addEventListener("click", (event) => {
-      if (!event.isTrusted || !attached || ending || finished) return;
+      if (!event.isTrusted || !(attached || waitingForApproval()) || ending || finished) return;
+      cancellingApproval = waitingForApproval();
       ending = true;
       updateControls();
-      show("Ending session", "busy", "Waiting for the agent to confirm termination.");
-      if (attachment && socket?.readyState === WebSocket.OPEN) {
+      if (cancellingApproval) show("Canceling request", "busy", "Waiting for the agent to confirm cancellation.");
+      else show("Ending session", "busy", "Waiting for the agent to confirm termination.");
+      if ((attachment || cancellingApproval) && socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "close" }));
       } else {
         void endWhileDetached();
@@ -241,20 +262,23 @@
         sequence = 1;
         retryAt = 0;
         retryDelay = 500;
-        show("Connected", "good");
         showWarning();
         updateControls();
-        terminal.focus();
+        if (!ending) {
+          show("Connected", "good");
+          terminal.focus();
+        }
         return true;
       }
       if (message.type === "termination_pending" && ending) {
-        show("Termination pending", "unknown", "Waiting for the agent to confirm termination.");
+        if (cancellingApproval) show("Cancellation pending", "unknown", "Waiting for the agent to confirm cancellation.");
+        else show("Termination pending", "unknown", "Waiting for the agent to confirm termination.");
         return true;
       }
       if (attachment && message.attachment !== attachment) return false;
       if (message.type === "ended" || message.type === "rejected") {
-        const normal = message.type === "ended" && ["closed", "process_exited"].includes(message.reason);
-        const label = Object.hasOwn(endLabels, message.reason) ? endLabels[message.reason] : "Session unavailable";
+        const normal = message.type === "ended" && ["closed", "process_exited", "participant_ended", "user_session_ended"].includes(message.reason);
+        const label = endedLabel(message.reason, "Session unavailable");
         finish(label, normal ? "neutral" : "bad");
         return true;
       }
@@ -300,12 +324,19 @@
       socket = connection;
       attachment = null;
       let opened = false;
-      const timeout = window.setTimeout(() => {
+      const closeUnattached = () => {
         if (!attachment) connection.close();
-      }, 8000);
+      };
+      let timeout = window.setTimeout(closeUnattached, 8000);
       connection.addEventListener("open", () => {
         opened = true;
         connection.send(JSON.stringify({ type: "attach", csrf: panel.dataset.terminalCsrf, offset: displayedOffset }));
+        if (waitingForApproval()) {
+          window.clearTimeout(timeout);
+          timeout = window.setTimeout(closeUnattached, consentWaitMs);
+          show("Awaiting local approval", "unknown", "The person at the device must approve before you can type.");
+          updateControls();
+        }
       });
       connection.addEventListener("message", (frame) => {
         if (socket !== connection || finished) return;
@@ -317,7 +348,12 @@
         if (socket !== connection || finished) return;
         if (ending) {
           if (checkingTermination) return;
-          finish("Termination unconfirmed", "unknown", "The connection closed before the agent confirmed termination.");
+          if (cancellingApproval) finish("Cancellation unconfirmed", "unknown", "The connection closed before the agent confirmed cancellation.");
+          else finish("Termination unconfirmed", "unknown", "The connection closed before the agent confirmed termination.");
+          return;
+        }
+        if (signedIn && !attached && opened) {
+          finish("Approval unconfirmed", "unknown", "Return to the device page to request local approval again.");
           return;
         }
         attachment = null;

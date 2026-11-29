@@ -136,9 +136,19 @@ pub(crate) use policy::read as read_background_policy;
 pub use policy::status as background_policy_enabled;
 
 #[cfg(windows)]
+mod attended;
+#[cfg(windows)]
 mod live;
 #[cfg(windows)]
+mod participant_window;
+#[cfg(windows)]
 mod windows_console;
+#[cfg(windows)]
+mod windows_identity;
+#[cfg(windows)]
+pub use attended::run_participant;
+#[cfg(windows)]
+pub(crate) use attended::signed_in_available;
 #[cfg(windows)]
 pub(crate) use live::Runtime;
 #[cfg(windows)]

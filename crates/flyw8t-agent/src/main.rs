@@ -173,6 +173,27 @@ fn main() -> Result<()> {
     #[cfg(all(windows, target_arch = "x86_64"))]
     flyw8t_agent::retain_windows_release_version();
     #[cfg(windows)]
+    {
+        let mut participant = std::env::args_os().skip(1);
+        if participant.next().as_deref() == Some(std::ffi::OsStr::new("--terminal-participant")) {
+            let arg = |value: Option<std::ffi::OsString>| {
+                value
+                    .and_then(|value| value.into_string().ok())
+                    .context("invalid participant link argument")
+            };
+            let channel = arg(participant.next())?.parse::<uuid::Uuid>()?;
+            let service_pid = arg(participant.next())?.parse::<u32>()?;
+            anyhow::ensure!(
+                participant.next().is_none(),
+                "invalid participant arguments"
+            );
+            std::process::exit(flyw8t_agent::terminal::run_participant(
+                channel,
+                service_pid,
+            ));
+        }
+    }
+    #[cfg(windows)]
     if let Some(mode) = windows_setup_mode::SetupMode::parse(std::env::args_os().skip(1)) {
         use windows_setup_mode::SetupMode;
         match mode {

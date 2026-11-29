@@ -188,15 +188,15 @@ impl Registry {
     /// Like [`send`](Self::send), but only on the given connection. If the device has since
     /// reconnected, nothing is sent and the caller must treat the message as not sent.
     pub fn send_on(&self, device_id: Uuid, conn_id: Uuid, msg: ServerMsg) -> bool {
-        let tx = self
-            .live
+        // try_send is nonblocking. Keep the comparison and queue write
+        // together so a replaced connection cannot accept a checked send.
+        self.live
             .lock()
             .unwrap()
             .conns
             .get(&device_id)
             .filter(|c| c.conn_id == conn_id)
-            .map(|c| c.tx.clone());
-        tx.is_some_and(|tx| tx.try_send(msg).is_ok())
+            .is_some_and(|c| c.tx.try_send(msg).is_ok())
     }
 
     /// Whether the device's connection `conn_id` said it supports `cap`.
@@ -440,6 +440,25 @@ mod tests {
         let id = conn.conn_id;
         assert!(registry.register(device, conn));
         (id, rx)
+    }
+
+    #[test]
+    fn terminal_send_on_refuses_the_replaced_sender() {
+        let r = Registry::default();
+        let device = Uuid::new_v4();
+        let (old, mut old_rx) = connect(&r, device, true);
+        let old_sender = r.live.lock().unwrap().conns[&device].tx.clone();
+        let (current, mut current_rx) = connect(&r, device, true);
+        let frame = ServerMsg::CheckPhysicalConsole {
+            request_id: Uuid::new_v4(),
+        };
+
+        assert!(!r.send_on(device, old, frame.clone()));
+        assert_eq!(old_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert_eq!(current_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        assert!(r.send_on(device, current, frame.clone()));
+        assert_eq!(current_rx.try_recv(), Ok(frame));
+        drop(old_sender);
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ The 0.3.0 candidate opens interactive **Background terminal** from an opted-in W
 ## Account choices
 
 - **Background terminal** runs in Windows Session 0 as LocalSystem. The browser shows that account before connecting and the agent verifies the child process token. Enrollment, device policy, and technician permissions govern access. Opening the background terminal requires no prompt on the employee's desktop.
-- **Signed-in desktop user** is an attended path. The person approves access to their session and can end it. Their profile and active desktop session are distinct from an SSH login.
+- **Signed-in user terminal** is available on capable, opted-in agents. Select **Request signed-in user terminal** and have the person at the unlocked Windows console approve the PowerShell request within 45 seconds. The terminal uses that Windows logon at its ordinary access level. The employee can select **End session** in the local Flyw8t window. To change accounts, end the current terminal and make a fresh request from the device page.
 - **Service-level work** uses **Run approved script**. The Windows service normally runs these jobs as LocalSystem. Script signing and run checks also apply to schedules. The job outcome shows the account class observed on PowerShell.
 
 ## Authorization and audit
@@ -17,6 +17,10 @@ Check the technician's authenticated console session, device scope, account poli
 An audit event records the initiator, device, execution account class, session lifecycle and end reason. A transport attachment and an authenticated terminal session are recorded as separate events. Audit records omit terminal contents.
 
 The admission has a 30-second lifetime and works once in the same browser sign-in. It rechecks the original device connection, current local opt-in, and technician access. The terminal socket verifies the same console origin and browser sign-in and uses a CSRF value carried in its first frame. The agent checks the opt-in before allowing writes and while the process is running. Audit links the confirmation to the policy check and records attachment, start, detach, resume, and termination evidence.
+
+For a signed-in-user request, the agent checks the current physical console and binds approval to its exact Windows logon. The server verifies the original browser and agent connection again after local approval, then confirms the agent's one-use challenge. The agent verifies the logon again before launching PowerShell. Input is enabled only after the agent reports that the requested account is ready. A canceled or disconnected approval request requires a fresh request.
+
+Windows displays the prompt on the user's ordinary desktop. Its consent guarantee assumes the integrity of that desktop and the software already running in the user's session.
 
 When available, the policy and confirmation results show the account class of the
 current Windows agent process. The agent reports a coarse class such as LocalSystem
@@ -40,6 +44,8 @@ An unexpected browser or network disconnect detaches the view. The console check
 
 Ctrl+C interrupts the foreground command and leaves the prompt open. The **End session** action closes the process and its job when the agent receives it. When the agent is unreachable, show termination as pending. Once the grace period expires, disable resume and report cleanup as unconfirmed until the agent supplies evidence. Permission revocation rejects reattachment and requests immediate termination when the agent is reachable. Local policy disable ends the process on the endpoint. Record detach, reattach, and confirmed termination in Device Activity with the technician, device, account class, and reason. Keep command text and terminal output out of Activity and Audit.
 
+An approved signed-in-user terminal can reattach within the same grace period while the same unlocked Windows logon and local approval remain active. Local End, Windows lock, sign-out, or a console user change ends the session.
+
 ## Acceptance on Windows
 
 On Windows, `flyw8t-agent terminal-check --powershell` checks the local PowerShell host through a Windows pseudoconsole (ConPTY). It uses fixed commands to check variable persistence, interrupt a long-running command, answer a `Read-Host` prompt, and confirm a clean exit. A second probe closes the Windows Job Object while PowerShell is waiting for input and checks that the process stops with the input pipe and pseudoconsole still open. The quiet-install test runs the installed executable as LocalSystem with `--require-session-zero`. This mode requires the diagnostic and both PowerShell processes to run in Windows session 0. [Microsoft's pseudoconsole documentation](https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session), [Windows process session API](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-processidtosessionid)
@@ -47,6 +53,8 @@ On Windows, `flyw8t-agent terminal-check --powershell` checks the local PowerShe
 Use an enrolled PC with an employee signed in and a meeting in progress. An authorized technician opens **Background terminal** through the agent and gets a PowerShell prompt. The employee keeps their desktop, keyboard, and mouse. Flyw8t presents prompts and output in the technician's terminal, with no employee approval prompt for the background session.
 
 Install a test package that supports background installation without restarting Windows or closing the meeting app. Answer any console confirmations in the terminal, verify the installed version, and record the result in the ticket. Confirm that the meeting continues, the device history identifies the technician and session, and Ctrl+C and disconnect work. Repeat access checks with the device offline, terminal access disabled by policy, the technician's access revoked, and the agent reconnected.
+
+For signed-in-user acceptance, have the Windows participant decline the first request, then approve a new one. Confirm the shell uses that user's Windows logon and ordinary access level. Verify local End, sign-out, and switching the active desktop user each close the shell and prevent resume. Check Device Activity for the account and outcome.
 
 ## Direct SSH
 

@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use flyw8t_domain::Permission;
 use flyw8t_protocol::messages::BackgroundTerminalPolicy;
 use flyw8t_protocol::script::WindowsExecutionAccount;
-use flyw8t_protocol::terminal::CAP_BACKGROUND_TERMINAL;
+use flyw8t_protocol::terminal::{TerminalAccount, CAP_BACKGROUND_TERMINAL, CAP_SIGNED_IN_TERMINAL};
 use flyw8t_web::{BackgroundTerminalPolicyCheck as Check, BackgroundTerminalStep};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -35,9 +35,23 @@ struct Admission {
     device: Uuid,
     organization: Uuid,
     connection: Uuid,
-    live_terminal: bool,
+    offered: Option<OfferedAccounts>,
     policy_check: Uuid,
     expires: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct OfferedAccounts {
+    signed_in_available: bool,
+}
+
+impl OfferedAccounts {
+    fn allows(self, account: TerminalAccount) -> bool {
+        match account {
+            TerminalAccount::LocalSystem => true,
+            TerminalAccount::SignedInUser => self.signed_in_available,
+        }
+    }
 }
 
 impl Admissions {
@@ -92,7 +106,7 @@ pub(crate) async fn check(
 ) -> Response {
     page(&p, async {
         authorize(&p, &Form::parse(&body))?;
-        observe(&state, &p, device, None, false).await
+        observe(&state, &p, device, None, None).await
     })
     .await
 }
@@ -106,20 +120,37 @@ pub(crate) async fn confirm(
     page(&p, async {
         let form = Form::parse(&body);
         authorize(&p, &form)?;
+        let start = requested_account(&form)?;
         let admission = form
             .get("admission")
             .and_then(|secret| state.terminal_admissions.claim(&p, device, secret))
             .ok_or(AppError::NotFound)?;
-        observe(
-            &state,
-            &p,
-            device,
-            Some(admission),
-            form.get("start_terminal") == Some("1"),
-        )
-        .await
+        if start
+            .is_some_and(|account| !admission.offered.is_some_and(|offer| offer.allows(account)))
+        {
+            return Err(account_unavailable());
+        }
+        observe(&state, &p, device, Some(admission), start).await
     })
     .await
+}
+
+fn requested_account(form: &Form) -> AppResult<Option<TerminalAccount>> {
+    if form.get("start_terminal") != Some("1") {
+        return Ok(None);
+    }
+    let account = match form.get("account") {
+        None | Some("local_system") => TerminalAccount::LocalSystem,
+        Some("signed_in_user") => TerminalAccount::SignedInUser,
+        _ => return Err(AppError::BadRequest("Unknown terminal account.".into())),
+    };
+    Ok(Some(account))
+}
+
+fn account_unavailable() -> AppError {
+    AppError::Conflict(
+        "The requested terminal account is unavailable. Check device policy again.".into(),
+    )
 }
 
 fn authorize(p: &Principal, form: &Form) -> AppResult<()> {
@@ -149,7 +180,7 @@ async fn observe(
     p: &Principal,
     device: Uuid,
     admission: Option<Admission>,
-    start_terminal: bool,
+    start: Option<TerminalAccount>,
 ) -> AppResult<Response> {
     let request_id = Uuid::new_v4();
     let (requested, result) = if admission.is_some() {
@@ -167,6 +198,9 @@ async fn observe(
         fields["request_id"] = json!(request_id);
         if let Some(grant) = &admission {
             fields["policy_check_id"] = json!(grant.policy_check);
+        }
+        if let Some(account) = start {
+            fields["requested_account"] = json!(account);
         }
         fields
     };
@@ -243,10 +277,32 @@ async fn observe(
         Some(Err(ConsoleCheckError::Busy)) => (Check::Busy, "busy", None, None),
         Some(Err(ConsoleCheckError::Timeout)) => (Check::TimedOut, "timeout", None, None),
     };
+    let offered = connection.and_then(|connection| {
+        let live = matches!(finding, Check::Enabled)
+            && agent_account == Some(WindowsExecutionAccount::LocalSystem)
+            && state
+                .registry
+                .has_capability(device, connection, CAP_BACKGROUND_TERMINAL);
+        live.then(|| OfferedAccounts {
+            signed_in_available: state.registry.has_capability(
+                device,
+                connection,
+                CAP_SIGNED_IN_TERMINAL,
+            ),
+        })
+    });
+    let unavailable =
+        start.is_some_and(|account| !offered.is_some_and(|offer| offer.allows(account)));
     let audit = match (finding, admission.is_some()) {
+        (Check::Enabled, true) if unavailable => audit.denied(),
         (Check::Enabled, _) | (Check::Disabled, false) => audit,
         (Check::Disabled | Check::Expired, true) => audit.denied(),
         _ => audit.failed(),
+    };
+    let status = if unavailable && matches!(finding, Check::Enabled) {
+        "account_unavailable"
+    } else {
+        status
     };
     let mut fields = json!({"status": status, "connection": connection});
     if let Some(account) = agent_account {
@@ -255,25 +311,13 @@ async fn observe(
     audit.detail(detail(fields)).record(&mut *tx).await?;
     tx.commit().await?;
 
-    let live_connection = connection.filter(|connection| {
-        matches!(finding, Check::Enabled)
-            && agent_account == Some(WindowsExecutionAccount::LocalSystem)
-            && state
-                .registry
-                .has_capability(device, *connection, CAP_BACKGROUND_TERMINAL)
-    });
-    if start_terminal {
-        let connection = live_connection.filter(|_| {
-            admission.as_ref().is_some_and(|grant| grant.live_terminal)
-        }).ok_or_else(|| {
-            AppError::Conflict(
-                "The agent could not verify LocalSystem background terminal access. Check policy again."
-                    .into(),
-            )
-        })?;
+    if let Some(account) = start {
+        let connection = connection
+            .filter(|_| !unavailable)
+            .ok_or_else(account_unavailable)?;
         let id = state
             .terminal_sessions
-            .reserve(state, p, device, org, connection)?;
+            .reserve(state, p, device, org, connection, account)?;
         return Ok(Redirect::to(&crate::terminal_session::url(device, id)).into_response());
     }
 
@@ -289,7 +333,7 @@ async fn observe(
                     device,
                     organization: org,
                     connection,
-                    live_terminal: live_connection.is_some(),
+                    offered,
                     policy_check: request_id,
                     expires: Instant::now() + TTL,
                 };
@@ -297,8 +341,11 @@ async fn observe(
             }
             _ => None,
         };
-        match (live_connection, secret) {
-            (Some(_), Some(admission)) => BackgroundTerminalStep::LivePolicy { admission },
+        match (offered, secret) {
+            (Some(offer), Some(admission)) => BackgroundTerminalStep::LivePolicy {
+                admission,
+                signed_in_available: offer.signed_in_available,
+            },
             (_, secret) => BackgroundTerminalStep::Policy(secret),
         }
     };
@@ -353,7 +400,7 @@ mod tests {
             device,
             organization: Uuid::new_v4(),
             connection,
-            live_terminal: false,
+            offered: None,
             policy_check: Uuid::new_v4(),
             expires: Instant::now() - Duration::from_secs(1),
         };

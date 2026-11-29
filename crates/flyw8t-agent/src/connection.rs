@@ -218,6 +218,15 @@ impl Agent {
         let mut ws = connect(&url, self.tls.clone()).await?;
 
         let nonce = expect_challenge(&mut ws).await?;
+        let capabilities: Vec<_> = crate::CAPABILITIES.iter().map(|c| c.to_string()).collect();
+        #[cfg(windows)]
+        let capabilities = {
+            let mut capabilities = capabilities;
+            if crate::terminal::signed_in_available() {
+                capabilities.push(flyw8t_protocol::terminal::CAP_SIGNED_IN_TERMINAL.to_string());
+            }
+            capabilities
+        };
         send(
             &mut ws,
             &AgentMsg::Authenticate {
@@ -228,7 +237,7 @@ impl Agent {
                     .sign_b64(&auth::auth_message(&nonce, self.device_id)),
                 agent_version: crate::AGENT_VERSION.to_string(),
                 physical_console_check: cfg!(windows),
-                capabilities: crate::CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+                capabilities,
             },
         )
         .await?;

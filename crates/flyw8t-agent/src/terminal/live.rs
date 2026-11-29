@@ -1,11 +1,11 @@
 //! One background terminal per running Windows agent. The worker owns the process across sockets.
 
+use super::attended::{AttendedConsole, Phase};
 use super::windows_console::{Input, InteractiveConsole, INPUT_WINDOW};
 use flyw8t_protocol::messages::BackgroundTerminalPolicy;
-use flyw8t_protocol::script::WindowsExecutionAccount;
 use flyw8t_protocol::terminal::{
-    TerminalCommand, TerminalEndReason as End, TerminalEvent, TERMINAL_FRAME_BYTES, TERMINAL_GRACE,
-    TERMINAL_LEASE,
+    TerminalAccount, TerminalCommand, TerminalEndReason as End, TerminalEvent,
+    TERMINAL_CONSENT_TIMEOUT, TERMINAL_FRAME_BYTES, TERMINAL_GRACE, TERMINAL_LEASE,
 };
 use flyw8t_protocol::AgentMsg;
 use std::collections::VecDeque;
@@ -24,7 +24,7 @@ const TICK: Duration = Duration::from_millis(50);
 const POLICY_TICK: Duration = Duration::from_millis(500);
 // Leave headroom for job reports and heartbeats in the gateway's 100 frames/sec budget.
 const STREAM_FRAMES_PER_TICK: usize = 2;
-const ACCOUNT: WindowsExecutionAccount = WindowsExecutionAccount::LocalSystem;
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Runtime {
     sender: Option<SyncSender<Request>>,
@@ -44,6 +44,7 @@ impl Runtime {
                     state_dir,
                     device,
                     live: None,
+                    waiting: None,
                     finished: VecDeque::new(),
                 }
                 .run(commands, &stop_requested);
@@ -99,6 +100,10 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    fn matches(&self, other: &Self) -> bool {
+        self.id == other.id && self.replies.same_channel(&other.replies)
+    }
+
     fn send(&self, id: Uuid, event: TerminalEvent) -> bool {
         self.replies
             .try_send(AgentMsg::BackgroundTerminal {
@@ -146,30 +151,28 @@ enum View {
 
 struct Live {
     id: Uuid,
-    console: InteractiveConsole,
+    console: Console,
     view: View,
     policy_checked: Instant,
 }
 
 impl Live {
-    fn detach(&mut self, now: Instant) {
+    fn detach(&mut self, now: Instant) -> Result<(), End> {
         if let View::Attached(attached) = &self.view {
-            self.console.set_writer(None);
+            if !self.console.set_writer(None) {
+                return Err(End::Unavailable);
+            }
             self.view = View::Detached {
                 previous: attached.endpoint.id,
                 until: now + TERMINAL_GRACE,
             };
         }
+        Ok(())
     }
 
     fn attached_to(&mut self, endpoint: &Endpoint) -> Option<&mut Attachment> {
         match &mut self.view {
-            View::Attached(attached)
-                if attached.endpoint.id == endpoint.id
-                    && attached.endpoint.replies.same_channel(&endpoint.replies) =>
-            {
-                Some(attached)
-            }
+            View::Attached(attached) if attached.endpoint.matches(endpoint) => Some(attached),
             _ => None,
         }
     }
@@ -181,13 +184,17 @@ impl Live {
         };
         let ready = TerminalEvent::Ready {
             attachment: endpoint.id,
-            account: ACCOUNT,
+            account: self.console.account(),
             offset,
         };
-        if !endpoint.send(self.id, ready) {
+        if !self.console.set_writer(Some(endpoint.id)) {
+            endpoint.reject(self.id, End::Unavailable);
             return false;
         }
-        self.console.set_writer(Some(endpoint.id));
+        if !endpoint.send(self.id, ready) {
+            self.console.set_writer(None);
+            return false;
+        }
         self.view = View::Attached(Attachment {
             endpoint,
             lease: now + TERMINAL_LEASE,
@@ -202,8 +209,8 @@ impl Live {
 
     fn flush(&mut self) -> Result<(), End> {
         // Retain only acknowledgements for the current attachment. Input is never replayed.
-        while let Ok(written) = self.console.written.try_recv() {
-            let (id, sequence) = written.map_err(|_| End::Unavailable)?;
+        while let Some(written) = self.console.take_written() {
+            let (id, sequence) = written?;
             if let View::Attached(attached) = &mut self.view {
                 if attached.endpoint.id == id {
                     attached.written.push_back(sequence);
@@ -254,6 +261,94 @@ impl Live {
     }
 }
 
+enum Console {
+    LocalSystem(InteractiveConsole),
+    SignedInUser(AttendedConsole),
+}
+
+impl Console {
+    fn account(&self) -> TerminalAccount {
+        match self {
+            Self::LocalSystem(_) => TerminalAccount::LocalSystem,
+            Self::SignedInUser(_) => TerminalAccount::SignedInUser,
+        }
+    }
+
+    fn set_writer(&self, attachment: Option<Uuid>) -> bool {
+        match self {
+            Self::LocalSystem(console) => {
+                console.set_writer(attachment);
+                true
+            }
+            Self::SignedInUser(console) => console.set_writer(attachment),
+        }
+    }
+
+    fn write(&self, input: Input) -> bool {
+        match self {
+            Self::LocalSystem(console) => console.write(input),
+            Self::SignedInUser(console) => console.write(input),
+        }
+    }
+
+    fn replay_start(&self, offset: u64) -> Option<u64> {
+        match self {
+            Self::LocalSystem(console) => console.replay_start(offset),
+            Self::SignedInUser(console) => console.replay_start(offset),
+        }
+    }
+
+    fn read_at(&self, offset: u64) -> Option<(u64, Vec<u8>)> {
+        match self {
+            Self::LocalSystem(console) => console.read_at(offset),
+            Self::SignedInUser(console) => console.read_at(offset),
+        }
+    }
+
+    fn take_written(&mut self) -> Option<Result<(Uuid, u64), End>> {
+        match self {
+            Self::LocalSystem(console) => console
+                .written
+                .try_recv()
+                .ok()
+                .map(|written| written.map_err(|_| End::Unavailable)),
+            Self::SignedInUser(console) => console.take_written().map(Ok),
+        }
+    }
+
+    fn poll(&mut self) -> Option<End> {
+        match self {
+            Self::LocalSystem(console) => console.exited().then_some(End::ProcessExited),
+            Self::SignedInUser(console) => console.poll().map(|(reason, _)| reason),
+        }
+    }
+
+    fn shutdown(&mut self) -> bool {
+        match self {
+            Self::LocalSystem(console) => console.shutdown(),
+            Self::SignedInUser(console) => console.shutdown(),
+        }
+    }
+}
+
+struct Waiting {
+    id: Uuid,
+    endpoint: Endpoint,
+    console: AttendedConsole,
+    deadline: Instant,
+    challenge: Option<Uuid>,
+    closure: Option<End>,
+}
+
+impl Waiting {
+    fn close(&mut self, reason: End) {
+        if self.closure.is_none() {
+            self.closure = Some(reason);
+            self.console.cancel();
+        }
+    }
+}
+
 struct Finished {
     id: Uuid,
     reason: End,
@@ -264,6 +359,7 @@ struct Worker {
     state_dir: PathBuf,
     device: Uuid,
     live: Option<Live>,
+    waiting: Option<Waiting>,
     finished: VecDeque<Finished>,
 }
 
@@ -272,26 +368,28 @@ impl Worker {
         loop {
             let stop = stopped.load(Ordering::Acquire);
             if stop > 0 {
-                self.finish(
-                    if stop == 2 {
-                        End::AccessRevoked
-                    } else {
-                        End::AgentStopped
-                    },
-                    None,
-                );
+                let reason = if stop == 2 {
+                    End::AccessRevoked
+                } else {
+                    End::AgentStopped
+                };
+                self.finish_waiting_on_exit(reason);
+                self.finish(reason, None);
                 return;
             }
             let now = Instant::now();
+            self.poll_waiting(now);
             if let Some(reason) = self.poll(now) {
                 self.finish(reason, None);
             }
-            let delay =
-                if self.live.is_some() || self.finished.iter().any(|end| end.pending.is_some()) {
-                    TICK
-                } else {
-                    Duration::from_secs(1)
-                };
+            let delay = if self.live.is_some()
+                || self.waiting.is_some()
+                || self.finished.iter().any(|end| end.pending.is_some())
+            {
+                TICK
+            } else {
+                Duration::from_secs(1)
+            };
             match requests.recv_timeout(delay) {
                 Ok(request) => {
                     if stopped.load(Ordering::Acquire) == 0 {
@@ -300,6 +398,7 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
+                    self.finish_waiting_on_exit(End::AgentStopped);
                     self.finish(End::AgentStopped, None);
                     return;
                 }
@@ -316,8 +415,8 @@ impl Worker {
             }
         }
         let live = self.live.as_mut()?;
-        if live.console.exited() {
-            return Some(End::ProcessExited);
+        if let Some(reason) = live.console.poll() {
+            return Some(reason);
         }
         if now.duration_since(live.policy_checked) >= POLICY_TICK {
             live.policy_checked = now;
@@ -326,15 +425,69 @@ impl Worker {
             }
         }
         match &live.view {
-            View::Attached(attached) if attached.endpoint.replies.is_closed() => live.detach(now),
+            View::Attached(attached) if attached.endpoint.replies.is_closed() => {
+                if let Err(reason) = live.detach(now) {
+                    return Some(reason);
+                }
+            }
             View::Attached(attached) if attached.lease <= now => {
                 // Timer delays must not extend the grace window for a lost lease.
-                live.detach(attached.lease);
+                if let Err(reason) = live.detach(attached.lease) {
+                    return Some(reason);
+                }
             }
             View::Detached { until, .. } if *until <= now => return Some(End::Expired),
             _ => {}
         }
         live.flush().err()
+    }
+
+    fn poll_waiting(&mut self, now: Instant) {
+        let Some(waiting) = self.waiting.as_mut() else {
+            return;
+        };
+        if let Some((reason, confirmed)) = waiting.console.poll() {
+            let waiting = self.waiting.take().unwrap();
+            if confirmed {
+                self.remember(
+                    waiting.id,
+                    waiting.closure.unwrap_or(reason),
+                    Some(waiting.endpoint),
+                );
+            } else {
+                tracing::warn!(terminal_id = %waiting.id, "attended terminal startup cleanup unconfirmed");
+            }
+            return;
+        }
+        if waiting.closure.is_some() {
+            return;
+        }
+        if waiting.endpoint.replies.is_closed() {
+            waiting.close(End::Closed);
+        } else if now >= waiting.deadline {
+            waiting.close(End::ConsentTimedOut);
+        } else if !Self::enabled(&self.state_dir, self.device) {
+            waiting.close(End::PolicyDisabled);
+        } else if waiting.console.phase == Phase::Ready {
+            let waiting = self.waiting.take().unwrap();
+            self.attach_new(
+                waiting.id,
+                waiting.endpoint,
+                Console::SignedInUser(waiting.console),
+                now,
+            );
+        } else if waiting.console.phase == Phase::Approved && waiting.challenge.is_none() {
+            let challenge = Uuid::new_v4();
+            if waiting.endpoint.send(
+                waiting.id,
+                TerminalEvent::ConsentGranted {
+                    attachment: waiting.endpoint.id,
+                    challenge,
+                },
+            ) {
+                waiting.challenge = Some(challenge);
+            }
+        }
     }
 
     fn enabled(state_dir: &std::path::Path, device: Uuid) -> bool {
@@ -343,6 +496,7 @@ impl Worker {
 
     fn handle(&mut self, request: Request) {
         let now = Instant::now();
+        self.poll_waiting(now);
         if let Some(reason) = self.poll(now) {
             self.finish(reason, None);
         }
@@ -357,6 +511,7 @@ impl Worker {
         let attachment = match &command {
             TerminalCommand::Open { attachment, .. }
             | TerminalCommand::Resume { attachment, .. }
+            | TerminalCommand::ConfirmConsent { attachment, .. }
             | TerminalCommand::Input { attachment, .. }
             | TerminalCommand::Renew { attachment, .. }
             | TerminalCommand::Detach { attachment }
@@ -381,8 +536,51 @@ impl Worker {
             }
             return;
         }
-        if let TerminalCommand::Open { account, .. } = command {
-            self.open(id, endpoint, account, now);
+        if let TerminalCommand::Open {
+            account,
+            requested_by,
+            ..
+        } = command
+        {
+            self.open(id, endpoint, account, requested_by, now);
+            return;
+        }
+        if let Some(waiting) = self.waiting.as_mut().filter(|waiting| waiting.id == id) {
+            if !waiting.endpoint.matches(&endpoint) || waiting.closure.is_some() {
+                return;
+            }
+            match command {
+                TerminalCommand::ConfirmConsent { challenge, .. }
+                    if waiting
+                        .challenge
+                        .is_some_and(|expected| expected == challenge)
+                        && waiting.console.phase == Phase::Approved
+                        && now < waiting.deadline =>
+                {
+                    waiting.challenge = None;
+                    if !Self::enabled(&self.state_dir, self.device) {
+                        waiting.close(End::PolicyDisabled);
+                    } else if waiting.console.start() {
+                        waiting.deadline = now + READY_TIMEOUT;
+                    } else {
+                        waiting.close(End::Unavailable);
+                    }
+                }
+                TerminalCommand::Detach { .. } => waiting.close(End::Closed),
+                TerminalCommand::Close {
+                    reason:
+                        reason @ (End::Closed
+                        | End::AccessRevoked
+                        | End::Expired
+                        | End::ConsentTimedOut
+                        | End::Unavailable
+                        | End::InvalidInput),
+                    ..
+                } => {
+                    waiting.close(reason);
+                }
+                _ => {}
+            }
             return;
         }
         let Some(live) = self.live.as_mut().filter(|live| live.id == id) else {
@@ -398,7 +596,7 @@ impl Worker {
             TerminalCommand::Resume {
                 account, offset, ..
             } => {
-                if account != ACCOUNT {
+                if account != live.console.account() {
                     endpoint.reject(id, End::Unavailable);
                     return;
                 }
@@ -454,7 +652,9 @@ impl Worker {
             }
             TerminalCommand::Detach { .. } => {
                 if live.attached_to(&endpoint).is_some() {
-                    live.detach(now);
+                    if let Err(reason) = live.detach(now) {
+                        self.finish(reason, None);
+                    }
                 }
             }
             TerminalCommand::Close {
@@ -482,19 +682,41 @@ impl Worker {
         &mut self,
         id: Uuid,
         endpoint: Endpoint,
-        account: WindowsExecutionAccount,
+        account: TerminalAccount,
+        requested_by: Option<String>,
         now: Instant,
     ) {
-        if self.live.is_some() {
+        if self.live.is_some() || self.waiting.is_some() {
             endpoint.reject(id, End::Busy);
-            return;
-        }
-        if account != ACCOUNT {
-            endpoint.reject(id, End::Unavailable);
             return;
         }
         if !Self::enabled(&self.state_dir, self.device) {
             endpoint.reject(id, End::PolicyDisabled);
+            return;
+        }
+        if account == TerminalAccount::SignedInUser {
+            let Some(requested_by) =
+                requested_by.filter(|name| !name.trim().is_empty() && name.len() <= 512)
+            else {
+                endpoint.reject(id, End::InvalidInput);
+                return;
+            };
+            match AttendedConsole::launch(requested_by) {
+                Ok(console) => {
+                    self.waiting = Some(Waiting {
+                        id,
+                        endpoint,
+                        console,
+                        deadline: now + TERMINAL_CONSENT_TIMEOUT,
+                        challenge: None,
+                        closure: None,
+                    })
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not start the attended PowerShell request");
+                    endpoint.reject(id, End::Unavailable);
+                }
+            }
             return;
         }
         let console = match InteractiveConsole::start() {
@@ -505,6 +727,10 @@ impl Worker {
                 return;
             }
         };
+        self.attach_new(id, endpoint, Console::LocalSystem(console), now);
+    }
+
+    fn attach_new(&mut self, id: Uuid, endpoint: Endpoint, console: Console, now: Instant) {
         let mut live = Live {
             id,
             console,
@@ -541,10 +767,29 @@ impl Worker {
             tracing::warn!(terminal_id = %live.id, "background PowerShell cleanup unconfirmed");
             return;
         }
-        let pending = endpoint
-            .filter(|endpoint| !endpoint.replies.is_closed() && !endpoint.end(live.id, reason));
+        self.remember(live.id, reason, endpoint);
+    }
+
+    fn finish_waiting_on_exit(&mut self, reason: End) {
+        let Some(mut waiting) = self.waiting.take() else {
+            return;
+        };
+        // The prompt is normally canceled asynchronously so commands remain responsive.
+        // On shutdown, wait for a bounded endpoint result before the worker exits.
+        if waiting.console.shutdown() {
+            waiting
+                .endpoint
+                .end(waiting.id, waiting.closure.unwrap_or(reason));
+        } else {
+            tracing::warn!(terminal_id = %waiting.id, "attended terminal startup cleanup unconfirmed");
+        }
+    }
+
+    fn remember(&mut self, id: Uuid, reason: End, endpoint: Option<Endpoint>) {
+        let pending =
+            endpoint.filter(|endpoint| !endpoint.replies.is_closed() && !endpoint.end(id, reason));
         self.finished.push_back(Finished {
-            id: live.id,
+            id,
             reason,
             pending,
         });
