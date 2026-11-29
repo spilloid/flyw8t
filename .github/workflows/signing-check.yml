@@ -1,14 +1,14 @@
 name: Signing check
 
-# Proves code signing works end to end without publishing anything: builds the Windows release
+# Rehearses code signing before publication. It builds the Windows release
 # binaries, signs them through the same composite action the release uses, and verifies the
 # result. Run it after configuring signing and before tagging a release. The signed binaries
-# are kept as a private artifact for one day.
+# are available as Actions artifacts to repository readers for one day.
 on:
   workflow_dispatch:
     inputs:
       upgrade_rehearsal:
-        description: Sign a private next-patch Windows agent for an upgrade and rollback rehearsal
+        description: Sign a next-patch Windows agent for an upgrade and rollback rehearsal
         type: boolean
         default: false
 
@@ -52,7 +52,7 @@ jobs:
           name: signed-binaries
           path: dist/*.exe
           retention-days: 1
-      - name: Build a private next-patch agent from this main commit
+      - name: Build the next-patch rehearsal agent from this main commit
         id: upgrade
         if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
         shell: bash
@@ -64,7 +64,7 @@ jobs:
           mv dist baseline-signed
           mkdir dist
           cp target/x86_64-pc-windows-msvc/release/flyw8t-agent.exe dist/
-      - name: Sign and verify the private upgrade rehearsal agent
+      - name: Sign and verify the upgrade rehearsal agent
         if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
         uses: ./.github/actions/sign-release
         with:

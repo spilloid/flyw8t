@@ -101,6 +101,6 @@ Hand off the site-specific Win32 bundle and the included settings to Partner Cen
 
 ## Signed agent replacement rehearsal
 
-Run **Signing check** on reviewed `main` with `upgrade_rehearsal` enabled. The protected workflow signs the baseline at the checked-in version and a second agent built from the same commit with the next patch version embedded. For example, the 0.3.0 baseline produces a 0.3.1 rehearsal image. GitHub stores the images as separate private workflow artifacts for one day.
+Run **Signing check** on reviewed `main` with `upgrade_rehearsal` enabled. The protected workflow signs the baseline at the checked-in version and a second agent built from the same commit with the next patch version embedded. The 0.3.0 baseline produces a 0.3.1 rehearsal image. GitHub makes both Actions artifacts available to signed-in repository readers for one day. Keep enrollment bundles and release signing keys outside Actions artifacts. [GitHub Actions artifact access](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)
 
 Use the second artifact only on the isolated Windows acceptance endpoint. Record both artifact digests and versions, and prepare separate update manifests with the offline rehearsal key pinned on that endpoint. Keep `v*` tags for the release workflow.
