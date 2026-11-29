@@ -15,7 +15,11 @@ use std::{
     process::Output,
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    process::Command,
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 struct Installation {
@@ -268,13 +272,12 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
         program: installed.parent().unwrap().to_owned(),
     };
 
-    // The package stores the configured public URL, so give the test server a real loopback port.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
+    // The package points to a separate loopback listener so enrollment connectivity can
+    // change while the console and database stay up.
+    let agent_endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = test_config(&fresh_database().await);
-    config.bind = addr;
-    config.public_url = format!("http://localhost:{}", addr.port());
-    drop(listener);
+    let agent_port = agent_endpoint.local_addr().unwrap().port();
+    config.public_url = format!("http://localhost:{agent_port}");
     let server = start(config).await;
     server
         .state
@@ -344,8 +347,59 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     std::fs::write(&detector, files.detector).unwrap();
     std::fs::write(temp.path().join("Uninstall-Flyw8t.cmd"), files.uninstall).unwrap();
 
-    let first = run_as_system(&package, "--quiet", "LocalSystem quiet installation").await;
-    assert_success(&first, "LocalSystem quiet installation");
+    let (offline, refused) = tokio::join!(
+        capture_as_system(
+            package.to_str().unwrap(),
+            "--quiet",
+            temp.path(),
+            "LocalSystem setup with an unavailable enrollment endpoint",
+        ),
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (connection, _) = agent_endpoint.accept().await.unwrap();
+            drop(connection);
+        }),
+    );
+    refused.expect("the first setup never reached its packaged enrollment endpoint");
+    assert_eq!(offline.code, 1);
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("Enrollment failed"));
+    assert!(service::status().unwrap().is_none());
+    assert!(!state_dir.join("agent.json").try_exists().unwrap());
+    assert!(!state_dir.join("device.key").try_exists().unwrap());
+    let (devices, token_uses): (i64, i32) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM devices WHERE organization_id = $1), uses
+           FROM enrollment_tokens WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!((devices, token_uses), (0, 0));
+    assert_intune_detection(&detector, false).await;
+
+    // Restore connectivity at the same address and rerun the very same package.
+    let console = server.addr;
+    let relay = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let (mut client, _) = agent_endpoint.accept().await.unwrap();
+            connections.spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(console).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+            while connections.try_join_next().is_some() {}
+        }
+    });
+    let first = run_as_system(
+        &package,
+        "--quiet",
+        "LocalSystem quiet setup after reconnecting the enrollment endpoint",
+    )
+    .await;
+    assert_success(
+        &first,
+        "LocalSystem quiet installation after restored connectivity",
+    );
     assert!(
         std::fs::read(&installed).unwrap() == baseline,
         "the service image contains only the original agent bytes"
@@ -481,5 +535,7 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
             .await
             .unwrap();
     assert_eq!(uses, 1);
+    relay.abort();
+    let _ = relay.await;
     server.stop().await;
 }
