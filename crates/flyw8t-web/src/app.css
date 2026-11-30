@@ -56,6 +56,7 @@ h3 { font-size: 0.95rem; margin: 1rem 0 0.4rem; }
 .muted { color: var(--muted); }
 .small { font-size: 0.8rem; }
 .mono { font-family: var(--mono); font-size: 0.88em; }
+.device-signing-key { overflow-wrap: anywhere; }
 .lead { font-size: 1.05rem; }
 .empty { color: var(--muted); padding: 1rem; border: 1px dashed var(--line); border-radius: 8px; }
 .empty a { font-weight: 600; }

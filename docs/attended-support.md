@@ -87,7 +87,7 @@ Rules:
 - Only the server changes state, and only along the table (a domain function with exhaustive tests, like jobs).
 - **No SDP or ICE message is relayed before the participant's explicit consent.** The relay opens only after the consent commits, so a technician cannot start media before consent. It is sealed *before* an ending commits and never reopens; signaling still queued when a session ends is discarded, and each socket gets only a final "ended" notice that a full queue cannot displace.
 - **Only the technician who created the session receives its signaling**, because that is the person the participant is shown and consents to. An administrator can see any session and end it, but cannot attach to it.
-- `connected` needs **both** browsers to report media flowing; one side alone cannot claim it.
+- `connected` needs the current technician and its media peer to report media flowing. Those same sockets can report WebRTC failure. In a helper-backed session the invitation browser can still request **End**.
 - Capabilities are fixed when the session is created and shown on the consent screen. Asking for more (for example control) means **a new consent**; it can never activate from an existing grant.
 - Every terminal transition closes both sockets and invalidates the invitation and participant credentials in the same transaction.
 - A technician's signaling socket lives only as long as the browser session that opened it: it re-checks that session right after any sign-out, revocation or rotation (setting up or turning off MFA, an administrator's reset) and every 15 seconds, and ends the session when it is gone.

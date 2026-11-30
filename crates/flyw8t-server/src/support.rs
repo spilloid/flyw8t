@@ -235,6 +235,23 @@ impl Peers {
         }
     }
 
+    fn media_slot(&mut self, side: Side, conn_id: Uuid) -> Option<usize> {
+        if self.sealed
+            || !self.relay_open
+            || !self
+                .side(side)
+                .as_ref()
+                .is_some_and(|peer| peer.conn_id == conn_id)
+        {
+            return None;
+        }
+        match side {
+            Side::Technician => Some(0),
+            s if s == self.media_peer() => Some(1),
+            _ => None,
+        }
+    }
+
     fn all(self) -> impl Iterator<Item = Peer> {
         [self.technician, self.participant, self.helper]
             .into_iter()
@@ -380,22 +397,19 @@ impl SupportHub {
         let Some(p) = s.get_mut(&session) else {
             return false;
         };
-        if p.sealed
-            || !p.relay_open
-            || !p
-                .side(side)
-                .as_ref()
-                .is_some_and(|peer| peer.conn_id == conn_id)
-        {
+        let Some(slot) = p.media_slot(side, conn_id) else {
             return false;
-        }
-        let slot = match side {
-            Side::Technician => 0,
-            s if s == p.media_peer() => 1,
-            _ => return false,
         };
         p.media[slot] = true;
         p.media == [true, true]
+    }
+
+    fn media_socket_current(&self, session: Uuid, side: Side, conn_id: Uuid) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get_mut(&session)
+            .is_some_and(|peers| peers.media_slot(side, conn_id).is_some())
     }
 
     /// Tell every side the current state; on a terminal state, close every socket with a
@@ -1805,25 +1819,31 @@ async fn on_message(
             }
         }
         (_, In::Media { state: media }) => match media.as_str() {
-            // Connected only when the technician and its media peer both say media flows.
+            // Only the current media peers can describe the transport. The participant
+            // browser can still end the session when the native helper is the media peer.
             "connected" if state.support.media_connected(id, side, conn_id) => {
-                change(
+                change_with(
                     state,
                     id,
-                    &[Connecting],
-                    Connected,
+                    |current| {
+                        (current == Connecting && state.support.media_connected(id, side, conn_id))
+                            .then_some(Connected)
+                    },
                     who,
                     "media_connected",
                     "",
                 )
                 .await?;
             }
-            "failed" => {
-                change(
+            "failed" if state.support.media_socket_current(id, side, conn_id) => {
+                change_with(
                     state,
                     id,
-                    &[Connecting, Connected],
-                    ConnectionFailed,
+                    |current| {
+                        (matches!(current, Connecting | Connected)
+                            && state.support.media_socket_current(id, side, conn_id))
+                        .then_some(ConnectionFailed)
+                    },
                     who,
                     "media_failed",
                     "WebRTC connection failed",
@@ -2311,6 +2331,8 @@ mod tests {
         let (t, _a, _) = peer();
         let replacement = t.conn_id;
         assert!(hub.attach(id, Side::Technician, false, t));
+        assert!(!hub.media_socket_current(id, Side::Technician, technician));
+        assert!(hub.media_socket_current(id, Side::Technician, replacement));
         assert!(!hub.media_connected(id, Side::Technician, technician));
         assert!(!hub.media_connected(id, Side::Technician, replacement));
         assert!(hub.media_connected(id, Side::Participant, participant));

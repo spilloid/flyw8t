@@ -1320,10 +1320,22 @@ async fn helper_consent_round_trip(window_view: bool) {
     send(&mut helper, json!({"type": "media", "state": "connected"})).await;
     until_state(&mut tech, "connected").await;
 
-    // Ending in the helper ends it everywhere.
-    send(&mut helper, json!({"type": "end"})).await;
-    assert_eq!(recv_kind(&mut tech, "ended").await["state"], "closed");
-    assert_eq!(recv_kind(&mut part, "ended").await["state"], "closed");
+    // The invitation browser is allowed to stop a helper-backed session, but its
+    // transport report must not become a device-facing WebRTC failure.
+    send(&mut part, json!({"type": "media", "state": "failed"})).await;
+    send(&mut part, json!({"type": "fixture_barrier"})).await;
+    recv_kind(&mut part, "error").await;
+    assert_eq!(db_state(&server, inv.session).await, "connected");
+
+    let end_state = if window_view {
+        send(&mut helper, json!({"type": "media", "state": "failed"})).await;
+        "connection_failed"
+    } else {
+        send(&mut part, json!({"type": "end"})).await;
+        "closed"
+    };
+    assert_eq!(recv_kind(&mut tech, "ended").await["state"], end_state);
+    assert_eq!(recv_kind(&mut part, "ended").await["state"], end_state);
     let kinds: Vec<(String,)> =
         sqlx::query_as("SELECT kind FROM support_events WHERE session_id = $1 ORDER BY id")
             .bind(inv.session)
@@ -1331,6 +1343,13 @@ async fn helper_consent_round_trip(window_view: bool) {
             .await
             .unwrap();
     let kinds: Vec<String> = kinds.into_iter().map(|k| k.0).collect();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.as_str() == "media_failed")
+            .count(),
+        usize::from(window_view)
+    );
     for k in ["consented", "helper_attached", event, "media_connected"] {
         assert!(kinds.contains(&k.to_string()), "{k} missing from {kinds:?}");
     }

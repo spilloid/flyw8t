@@ -72,7 +72,7 @@ For a non-secret input bound to a custom field, Flyw8t starts at the level speci
 The installed Windows service normally runs approved scripts as LocalSystem (`NT AUTHORITY\SYSTEM`). A foreground agent uses its own Windows account. The job outcome shows the account class the agent observed on PowerShell's primary token. Older results and unavailable observations carry no account evidence. The result contains only the account class.
 
 - **C0 and C1:** the job is eligible for dispatch immediately. Select a delivery window to allow dispatch when an offline device reconnects. The window governs delivery and the execution timeout governs the run after it starts.
-- **C2 and C3:** the job waits for a run signature. Open **sign and upload it**, download `run-request.json`, then:
+- **C2 and C3:** the job waits for a run signature. For C2, the run signer must be a different person from every approver of the revision. Open **sign and upload it**, download `run-request.json`, then:
 
 ```text
 flyw8t-sign authorize --key root.key --request run-request.json --out run-signature.json

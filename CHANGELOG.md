@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- Explain the separate-person requirement before a C2 script run is signed.
 - Explain how to interpret a script's exit code and output on its job page instead of displaying an unknown action contract.
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
 - Build an opt-in Windows helper preview that sends the selected window to the authenticated browser viewer after the participant compares security codes. The helper records view consent and supports local Stop.
@@ -27,6 +28,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Require an exact publisher match when verifying signed Windows release executables.
 - Return a device-scoped browser link to the connection options with the `device_terminal_handoff` MCP tool.
 - Clarify device connection actions and distinguish recorded screen-share media connections from Windows desktop launches in Device Activity.
+- Attribute WebRTC failure in attended support to the current media peer. The invitation browser can still stop a helper-backed session.
 - Record browser screen-share connections after the transport and security-code checks finish and the technician receives a frame.
 - Check that the Windows support helper is available before creating a control invitation. Keep screen-share invitations available.
 

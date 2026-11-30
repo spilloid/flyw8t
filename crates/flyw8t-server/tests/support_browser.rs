@@ -475,22 +475,26 @@ async fn two_browsers_pair_consent_and_share_a_tab() {
     cdp.screenshot(&part, out_dir.join("support-participant-connected.png"))
         .await;
 
-    if let Some(binary) = std::env::var_os("FLYW8T_TEST_MCP_BINARY") {
+    let mcp = if let Some(binary) = std::env::var_os("FLYW8T_TEST_MCP_BINARY") {
         assert_eq!(
             std::env::var("FLYW8T_TEST_SYNTHETIC_CAPTURE").as_deref(),
             Ok("1")
         );
-        screenshot::exercise(
-            &server,
-            &mut cdp,
-            &tech,
-            &part,
-            &session_id,
-            &out_dir,
-            binary,
+        Some(
+            screenshot::exercise(
+                &server,
+                &mut cdp,
+                &tech,
+                &part,
+                &session_id,
+                &out_dir,
+                binary,
+            )
+            .await,
         )
-        .await;
-    }
+    } else {
+        None
+    };
 
     // The participant ends it; the technician's view goes dark and says so.
     cdp.click(&part, "#end").await;
@@ -509,6 +513,16 @@ async fn two_browsers_pair_consent_and_share_a_tab() {
         json!(r#"["Ended","",true,true]"#),
         "nothing on an ended session may still read as live"
     );
+    cdp.wait_for(
+        &tech,
+        "ended viewer released its media source and retained frame",
+        "document.getElementById('remote').srcObject === null && document.getElementById('remote').readyState === 0 && document.getElementById('remote').videoWidth === 0",
+        Duration::from_secs(5),
+    )
+    .await;
+    if let Some(mcp) = mcp {
+        screenshot::after_end(mcp, &session_id).await;
+    }
     let (state,): (String,) =
         sqlx::query_as("SELECT state FROM support_sessions WHERE id = $1::uuid")
             .bind(&session_id)
