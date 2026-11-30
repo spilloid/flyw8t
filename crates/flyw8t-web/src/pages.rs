@@ -4050,7 +4050,7 @@ pub fn run_script_page(
         {(!device_key.is_empty()).then(|| view! {
             <details class="card">
                 <summary>"Device key for signing"</summary>
-                <p class="mono">{device_key.to_string()}</p>
+                <p class="mono device-signing-key">{device_key.to_string()}</p>
                 <p class="muted">"Compare the key id with "<code>"flyw8t-agent status"</code>" on the device before adding it to "<code>"flyw8t-sign device add"</code>"."</p>
             </details>
         })}
@@ -4079,7 +4079,7 @@ pub fn authorize_run_page(
             <ol>
                 <li>"Download the "<a href=request>"run request"</a>"."</li>
                 <li><code>"flyw8t-sign authorize --key root.key --request run-request.json --out run-signature.json"</code>
-                    " on your own machine. It checks the revision, its approvals and the device ("<span class="mono">{device_key.to_string()}</span>") against what it holds itself, and shows what it signs."</li>
+                    " on your own machine. It checks the revision, its approvals and the device ("<span class="mono device-signing-key">{device_key.to_string()}</span>") against what it holds itself, and shows what it signs."</li>
                 <li>"Paste run-signature.json here. "{format!("A {risk} signature is valid for a short time only.")}</li>
             </ol>
             <form method="post" action=action>
@@ -4228,6 +4228,10 @@ mod tests {
         assert!(authorize_run_page(&ctx(), job, "C2", "key", true, None).contains(hint));
         assert!(!authorize_run_page(&ctx(), job, "C3", "key", true, None).contains(hint));
         assert!(!authorize_run_page(&ctx(), job, "C2", "key", false, None).contains(hint));
+        assert!(authorize_run_page(&ctx(), job, "C2", "key", true, None)
+            .contains("class=\"mono device-signing-key\""));
+        assert!(run_script_page(&ctx(), job, "device", "key", vec![])
+            .contains("class=\"mono device-signing-key\""));
     }
 
     fn first_page() -> JobsView {

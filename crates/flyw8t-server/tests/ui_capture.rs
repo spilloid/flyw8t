@@ -621,6 +621,30 @@ async fn console_renders_cleanly_everywhere() {
                         failures.push(format!("{name}: missing visible script link to {href}"));
                     }
                 }
+                if *name == "run-script" && size == "phone" {
+                    let bounds = cdp
+                        .eval(
+                            r#"(() => {
+                                const key = document.querySelector('.device-signing-key');
+                                const card = key?.closest('details.card');
+                                if (!key || !card) return false;
+                                card.open = true;
+                                const outer = card.getBoundingClientRect();
+                                const range = document.createRange();
+                                range.selectNodeContents(key);
+                                const fragments = [...range.getClientRects()];
+                                if (!fragments.length || fragments.some(r => r.left < outer.left - 1 || r.right > outer.right + 1))
+                                    return false;
+                                return [innerWidth, document.documentElement.clientWidth, visualViewport.width,
+                                    document.documentElement.scrollWidth];
+                            })()"#,
+                        )
+                        .await;
+                    if bounds != json!([w, w, w, w]) {
+                        failures
+                            .push("run-script: device key exceeds its card at phone width".into());
+                    }
+                }
                 if *name == "job-script-result" {
                     let visible = cdp.eval(r#"(() => {
                         const body = document.body.innerText;
