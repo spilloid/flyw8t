@@ -4073,6 +4073,9 @@ pub fn authorize_run_page(
     let error = error.map(|e| view! { <p class="flash bad">{format!("Refused: {e}")}</p> });
     let form = if waiting {
         view! {
+            {(risk == "C2").then(|| view! {
+                <p>"A C2 run must be signed by a different person from every approver of this revision."</p>
+            })}
             <ol>
                 <li>"Download the "<a href=request>"run request"</a>"."</li>
                 <li><code>"flyw8t-sign authorize --key root.key --request run-request.json --out run-signature.json"</code>
@@ -4215,6 +4218,16 @@ mod tests {
             version: "9.9.9",
             family: Vec::new(),
         }
+    }
+
+    #[test]
+    fn c2_signing_page_explains_independent_signer_requirement() {
+        let hint =
+            "A C2 run must be signed by a different person from every approver of this revision.";
+        let job = Uuid::nil();
+        assert!(authorize_run_page(&ctx(), job, "C2", "key", true, None).contains(hint));
+        assert!(!authorize_run_page(&ctx(), job, "C3", "key", true, None).contains(hint));
+        assert!(!authorize_run_page(&ctx(), job, "C2", "key", false, None).contains(hint));
     }
 
     fn first_page() -> JobsView {
