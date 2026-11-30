@@ -47,7 +47,9 @@ and ProgramData, both named `flyw8t-winlogon-lab`. The private grant
 is stored in the dedicated ProgramData folder. The grant is bound to the enrolled
 device and worker digest, expires after five minutes and is spent before
 process creation. The supervisor holds the binary open from hash verification
-until the test ends. It starts the fixed worker in a one-process Windows job
+until the test ends. It checks that its own LocalSystem token is effective
+and restores its temporary SeTcbPrivilege change before launching the worker.
+Windows must already have granted the privilege to the supervisor. It starts the fixed worker in a one-process Windows job
 that ends the worker if the supervisor exits. Record the single request ID
 alongside the supervisor's process-exit line, decoded dimensions and the
 independent physical sign-in observation. Record a failure or unknown outcome

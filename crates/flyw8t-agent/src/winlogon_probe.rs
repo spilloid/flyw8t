@@ -16,10 +16,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use windows_service::service::ServiceState;
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        GetLastError, ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Security::{
-        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+        AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
+        SetTokenInformation, TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
     Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ},
     System::{
@@ -31,10 +35,11 @@ use windows_sys::Win32::{
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         Threading::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
-            GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
-            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
-            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW, STARTUPINFOW,
+            GetCurrentThread, GetExitCodeProcess, InitializeProcThreadAttributeList,
+            OpenProcessToken, OpenThreadToken, UpdateProcThreadAttribute, WaitForSingleObject,
+            CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            STARTUPINFOEXW, STARTUPINFOW,
         },
     },
 };
@@ -220,10 +225,105 @@ fn winerror(label: &'static str) -> anyhow::Error {
     anyhow::Error::new(std::io::Error::last_os_error()).context(label)
 }
 
+fn require_process_token_is_effective() -> Result<()> {
+    let mut thread = null_mut();
+    // SAFETY: the pseudo-handle and the output slot belong to the current thread.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread) } != 0 {
+        // SAFETY: the successful query transferred ownership.
+        drop(unsafe { OwnedHandle::from_raw_handle(thread) });
+        bail!("the supervisor thread is impersonating another token");
+    }
+    // SAFETY: check the Win32 error before making any other Windows calls.
+    let status = unsafe { GetLastError() };
+    if status != ERROR_NO_TOKEN {
+        return Err(std::io::Error::from_raw_os_error(status as i32))
+            .context("checking the supervisor's effective token");
+    }
+    Ok(())
+}
+
+fn adjust_tcb(
+    token: &OwnedHandle,
+    desired: &TOKEN_PRIVILEGES,
+    previous: Option<&mut TOKEN_PRIVILEGES>,
+) -> std::io::Result<()> {
+    let mut bytes = 0u32;
+    let (length, state, returned) = match previous {
+        Some(state) => (
+            size_of::<TOKEN_PRIVILEGES>() as u32,
+            state as *mut _,
+            &mut bytes as *mut _,
+        ),
+        None => (0, null_mut(), null_mut()),
+    };
+    // SAFETY: buffers match the declared size and all pointers stay live for the call.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(token.as_raw_handle(), 0, desired, length, state, returned)
+    };
+    // A successful Boolean can still mean Windows refuses an absent privilege.
+    let status = unsafe { GetLastError() };
+    if adjusted == 0 || status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+fn bind_console_session(current: &OwnedHandle, child: &OwnedHandle, session: u32) -> Result<()> {
+    let mut luid = LUID::default();
+    let name = wide(OsStr::new("SeTcbPrivilege"));
+    // SAFETY: the name is a live NUL-terminated string and Windows writes one LUID.
+    if unsafe { LookupPrivilegeValueW(null(), name.as_ptr(), &mut luid) } == 0 {
+        return Err(winerror("looking up SeTcbPrivilege"));
+    }
+    let enabled = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    let mut previous = TOKEN_PRIVILEGES::default();
+    adjust_tcb(current, &enabled, Some(&mut previous))
+        .context("enabling the supervisor's already-held SeTcbPrivilege")?;
+
+    // SAFETY: the token is our private copy and the session ID is a live u32 for the call.
+    let assigned = unsafe {
+        SetTokenInformation(
+            child.as_raw_handle(),
+            TokenSessionId,
+            (&session as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    let result = if assigned == 0 {
+        Err(winerror(
+            "binding the private token to the physical console",
+        ))
+    } else {
+        Ok(())
+    };
+    if previous.PrivilegeCount != 0 {
+        adjust_tcb(current, &previous, None)
+            .context("restoring the supervisor's SeTcbPrivilege")?;
+        println!("Restored the supervisor's temporary SeTcbPrivilege change.");
+    } else {
+        println!("The supervisor already had SeTcbPrivilege enabled.");
+    }
+    result
+}
+
 fn console_token(session: u32) -> Result<OwnedHandle> {
+    require_process_token_is_effective()?;
     let mut current = null_mut();
     // SAFETY: the pseudo-handle is valid and Windows initializes only our handle slot.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut current) } == 0 {
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+            &mut current,
+        )
+    } == 0
+    {
         return Err(winerror("opening the supervisor's LocalSystem token"));
     }
     // SAFETY: the successful call transferred ownership.
@@ -245,20 +345,8 @@ fn console_token(session: u32) -> Result<OwnedHandle> {
     }
     // SAFETY: the successful call transferred ownership.
     let child = unsafe { OwnedHandle::from_raw_handle(child) };
-    // SAFETY: the token is our private copy and the session ID is a live u32 for the call.
-    if unsafe {
-        SetTokenInformation(
-            child.as_raw_handle(),
-            TokenSessionId,
-            (&session as *const u32).cast(),
-            size_of::<u32>() as u32,
-        )
-    } == 0
-    {
-        return Err(winerror(
-            "binding the private token to the physical console",
-        ));
-    }
+    // Take the copy before temporarily enabling the privilege on the supervisor.
+    bind_console_session(&current, &child, session)?;
     Ok(child)
 }
 

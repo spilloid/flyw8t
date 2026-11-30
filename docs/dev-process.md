@@ -601,3 +601,10 @@ program and data folders.
 On 10t7, both Windows x64 GNU executables linked, workspace and probe formatting
 passed, and the portable frame result test passed. Windows signed-out execution
 and the hosted browser, input, authorization and session audit work remain open.
+
+VM 104 rejected the probe at a signed-in console and preserved the grant.
+At the independently observed sign-in screen, Windows returned access denied
+while assigning the probe token to the console session. The follow-up checks
+the supervisor's effective token and restores its temporary SeTcbPrivilege
+change before launch. The exact follow-up linked on 10t7. Signed-out runtime
+verification remains open.
