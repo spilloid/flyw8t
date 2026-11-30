@@ -596,3 +596,11 @@ Chromium on 10t7 followed the Scripts library and device links with an authentic
 The PostgreSQL and WebSocket tests verify device observations against the reporting agent connection. One regression held the final authorization query while the reporting agent disconnected. Omitting the connection check recorded a successful signed-in observation and failed the test. The expected result was an unconfirmed status. This check covers the device diagnostic. The native session still needs its own endpoint receipts.
 
 The existing signing check can stage a separate signed helper for a viewing rehearsal. A local layout test exercised both values of the new switch. It verified checksums on simulated post-signing bytes and detected a changed byte. The protected workflow provides the real signature. A local independent Astra release-gate review identified the post-reply disconnect test gap and reviewed the resulting regression. The cross-family review was unavailable, so this was a same-family substitute.
+
+## Attended media attribution and release publication, 2026-11-30
+
+Six support unit tests and 20 PostgreSQL integration tests passed on Linux. Removing the checks on which media peer reported failure broke the helper-backed session regression. An independent Astra same-family review of the server changes, screenshot cancellation test, C2 signing hint and release workflow found no blocking issues. The screenshot test uses the existing Chromium and stdio MCP CI job.
+
+The C2 signing-page render test covered a pending C2 job, a C3 job and a C2 job that had already received its signature. Removing the hint failed the test. An authenticated Chromium test on an isolated server exercised rejection of changed values and a signature from the revision approver. A separate authorized signer queued the same offline job.
+
+Seven Linux packaging fixtures exercised the release workflow's preparation and verification steps. Only a complete inventory with dated notes for the requested version passed preparation. A binary changed after preparation failed checksum verification.
