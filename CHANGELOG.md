@@ -27,6 +27,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Require an exact publisher match when verifying signed Windows release executables.
 - Return a device-scoped browser link to the connection options with the `device_terminal_handoff` MCP tool.
 - Clarify device connection actions and distinguish recorded screen-share media connections from Windows desktop launches in Device Activity.
+- Attribute WebRTC failure in attended support to the current media peer. The invitation browser can still stop a helper-backed session.
 - Record browser screen-share connections after the transport and security-code checks finish and the technician receives a frame.
 - Check that the Windows support helper is available before creating a control invitation. Keep screen-share invitations available.
 
