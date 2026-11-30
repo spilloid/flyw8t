@@ -54,6 +54,9 @@ jobs:
           account: ${{ vars.SIGNING_ACCOUNT }}
           profile: ${{ vars.SIGNING_PROFILE }}
           expected-subject: ${{ vars.SIGNING_EXPECTED_SUBJECT }}
+      - name: Check the signed helper's standalone Windows runtime
+        if: inputs.attended_helper_rehearsal
+        run: ./scripts/check-helper-runtime.ps1 -Binary ./dist/flyw8t-helper.exe
       - name: Verify the signed agent with Windows update preflight
         env:
           FLYW8T_TEST_SIGNED_AGENT: ${{ github.workspace }}/dist/flyw8t-agent.exe

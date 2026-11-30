@@ -604,3 +604,13 @@ Six support unit tests and 20 PostgreSQL integration tests passed on Linux. Remo
 The C2 signing-page render test covered a pending C2 job, a C3 job and a C2 job that had already received its signature. Removing the hint failed the test. An authenticated Chromium test on an isolated server exercised rejection of changed values and a signature from the revision approver. A separate authorized signer queued the same offline job.
 
 Seven Linux packaging fixtures exercised the release workflow's preparation and verification steps. Only a complete inventory with dated notes for the requested version passed preparation. A binary changed after preparation failed checksum verification.
+
+## Standalone Windows helper startup, 2026-11-30
+
+The signed viewing helper from `8b4c415` exited with loader status `0xC0000135` before its first connection on a Windows installation without `VCRUNTIME140.dll`. Its signature and timestamp verified. The import table included that DLL and the load configuration reported dependent load flags of zero. The helper now uses the agent's MSVC runtime linkage. An independent Astra same-family review checked the package scope and the Windows CI and protected signing checks. The clean-machine startup test uses a limited account, an owned marker window and a loopback receiver to verify the native Decline path.
+
+## Windows helper runtime packaging, 2026-11-30
+
+The signed helper from `8b4c415` failed before showing consent on the clean Windows lab because `VCRUNTIME140.dll` was missing. Its imports and zero dependent-load flags were independently confirmed with LLVM. The helper now applies the agent's existing MSVC linker settings in its own build script. Ordinary Windows CI checks the feature-enabled executable's imports and System32-only dependent-load flags; the optional signing rehearsal repeats that check after signing.
+
+Locally compiled helper and agent build scripts emitted exactly the same three MSVC linker arguments. The helper emitted no arguments for GNU or a non-MSVC target. Workspace formatting, workflow YAML parsing and diff checks passed. Independent same-family review found no definite blocker. The new dumpbin check, full MSVC build and corrected signed helper's clean-machine launch still require Windows execution.

@@ -9,6 +9,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
 - Build an opt-in Windows helper preview that sends the selected window to the authenticated browser viewer after the participant compares security codes. The helper records view consent and supports local Stop.
 - Allow the signing rehearsal to produce a Windows viewing helper and its post-signing checksum for attended acceptance.
+- Link the Windows helper's VC runtime into the executable so it can start without installing the Visual C++ redistributable. Resolve its other imported DLLs from System32 and check both properties in CI and the signing rehearsal.
 - Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
 - Deliver a configured signed Windows agent release over an authenticated, fleet-policy-checked fetch and record delivery eligibility in Device Activity. The Windows service stages publisher-verified update and fallback files when its release key and exact installed baseline are configured.
 - Import an offline-signed manifest for the exact installed Windows agent with `flyw8t-agent update-trust baseline`. After a verified rollback, the service skips the same release version and digest on later automatic checks.
