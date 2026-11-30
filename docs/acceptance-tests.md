@@ -86,6 +86,8 @@ Beyond the milestone:
 | AT-62 | Enroll a Windows PC from Devices. The setup commands verify the release, prompt separately for the token and start the service. The console shows its live connection. | Fleet view tests, `a_new_enrollment_token_comes_with_the_commands_to_run`, signed Windows trial rehearsal |
 | AT-64 | A technician can open a separate interactive SSH terminal for a host. The browser link prefills the target and waits for the operator. | Fleet rendering, native chooser and argument tests, signed browser handoff |
 | AT-65 | Open a previous script revision as a draft while a newer revision exists. The draft contains the chosen source, offers the next revision number, and leaves history intact until saved. | `every_save_is_a_permanent_revision_with_its_hash_diff_and_file` |
+| AT-66 | A technician reaches an eligible Windows device from the Scripts library. The completed job page shows the script result contract and renders script output as text. The Windows execution test verifies the approved revision, bound input, exit and execution account. | `tests/ui_capture.rs`, `tests/script_runs.rs` |
+| AT-67 | A physical-console check accepts one matching reply from the current enrolled Windows connection. Device Activity shows the observation or records an unconfirmed outcome when that connection disappears during the request. | Physical-console request and reauthorization tests in `tests/protocol.rs` |
 
 ## Manual checks still owed
 

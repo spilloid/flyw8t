@@ -10,12 +10,16 @@ On 2026-11-26 the operator scoped the **0.2.0 pre-release** to Windows agent set
 - [x] Approved scripts with one-time and recurring schedules, delivery windows, and run-on-reconnect.
 - [x] Device Activity with operator and job evidence, including linked browser screen-share activity.
 - [x] Background PowerShell on an enrolled Windows PC, including interactive prompts and Ctrl+C while the employee continues working.
-- [ ] Export a site-specific Intune Win32 kit with the signed Windows agent. On Windows, validate quiet install, packaged detection, setup retry after restored connectivity, and identity preservation on later retries.
+- [x] Export a site-specific Intune Win32 kit with the signed Windows agent. On Windows, validate quiet install, packaged detection, setup retry after restored connectivity, and identity preservation on later retries.
 - [ ] Browser remote control, consented MCP screenshot and input tools, and Network access through a selected opted-in device.
-- [ ] Default-on signed agent updates, including device and organization opt-outs, reconnect evidence, and rollback.
+- [x] Default-on signed agent updates, including device and organization opt-outs, reconnect evidence, and rollback.
 - [ ] Live Windows acceptance, a verified GitHub release, and the HomeLab rollout.
 
 The checked items have candidate evidence. Repeat their checks against the release commit. For background PowerShell, the enrolled Windows lab completed an actual second-account sign-in and an operator-authorized two-host meeting test with an automated participant. The Device Activity scope above covers browser screen sharing. Native desktop session evidence remains part of the browser and Windows acceptance work.
+
+Gate 5 passed on reviewed commit `e85f314`. The protected Windows run exported the signed site-specific kit and verified quiet installation, detection and identity preservation through retry. Tenant assignment belongs to the downstream deployment process. [Signed Intune validation](https://github.com/spilloid/flyw8t/actions/runs/46334924863/job/141577897582)
+
+Gate 7 passed on the same commit. The enrolled Windows lab installed the signed 0.3.1 rehearsal agent after reconnect, held the upgrade under both policy opt-outs, and recovered its signed 0.3.0 fallback after a forced reconnect failure. Both replacements preserved device identity. [Signing run for the two agent versions](https://github.com/spilloid/flyw8t/actions/runs/46334924863)
 
 ## MCP-assisted support workflows
 

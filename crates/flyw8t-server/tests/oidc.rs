@@ -660,7 +660,6 @@ async fn mapping_loss_and_manual_disable_are_authoritative_at_later_sign_in() {
 use futures_util::{SinkExt, StreamExt};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 struct Cdp {
@@ -714,22 +713,6 @@ impl Cdp {
     }
 }
 
-async fn http_json(port: u16, path: &str) -> Value {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    s.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
-    )
-    .await
-    .unwrap();
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut buf)).await;
-    let text = String::from_utf8_lossy(&buf).to_string();
-    text.split_once("\r\n\r\n")
-        .and_then(|(_, b)| serde_json::from_str(b).ok())
-        .unwrap_or(Value::Null)
-}
-
 fn find_chrome() -> PathBuf {
     let candidates = [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -767,15 +750,27 @@ async fn a_cross_site_browser_sign_in_commits_strict_cookie_and_directory_pages_
         .unwrap();
     let port = chrome_debug_port(&mut chrome, profile.path()).await;
     // Chrome may open its debugging port before registering the first page target.
+    // Read the HTTP response by its framing because DevTools can keep the socket open.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let devtools = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let tabs_url = format!("http://127.0.0.1:{port}/json/list");
     let url = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let tabs = http_json(port, "/json/list").await;
-            if let Some(url) = tabs.as_array().and_then(|tabs| {
-                tabs.iter()
+            if let Ok(response) = devtools.get(&tabs_url).send().await {
+                let body = response.bytes().await.unwrap_or_default();
+                let tabs: Vec<Value> = serde_json::from_slice(&body).unwrap_or_default();
+                if let Some(url) = tabs
+                    .iter()
                     .find(|tab| tab["type"] == "page")
                     .and_then(|tab| tab["webSocketDebuggerUrl"].as_str())
-            }) {
-                break url.to_owned();
+                {
+                    break url.to_owned();
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

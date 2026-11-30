@@ -565,6 +565,18 @@ pub async fn check_physical_console(
 
         // Never queue or repeat a desktop request across an agent reconnect.
         let reply = state.registry.check_physical_console(device, request).await;
+        let mut tx = state.db.begin().await?;
+        let (current_org, name) = windows_observation_target(&mut tx, &p, device).await?;
+        if current_org != org {
+            return Err(AppError::NotFound);
+        }
+        let reply = reply.and_then(|(connection, observed)| {
+            if state.registry.current_conn(device) == Some(connection) {
+                Ok(observed)
+            } else {
+                Err(ConsoleCheckError::NotConnected)
+            }
+        });
         let (view, outcome) = match reply {
             Ok(PhysicalConsoleState::ActiveConsole) => {
                 (PhysicalConsoleCheck::Active, "active_console")
@@ -583,11 +595,6 @@ pub async fn check_physical_console(
             Err(ConsoleCheckError::Busy) => (PhysicalConsoleCheck::Busy, "busy"),
             Err(ConsoleCheckError::Timeout) => (PhysicalConsoleCheck::TimedOut, "timeout"),
         };
-        let mut tx = state.db.begin().await?;
-        let (current_org, name) = windows_observation_target(&mut tx, &p, device).await?;
-        if current_org != org {
-            return Err(AppError::NotFound);
-        }
         let audit = Audit::user(&p, "device.physical_console.result")
             .org(current_org)
             .target("device", device)

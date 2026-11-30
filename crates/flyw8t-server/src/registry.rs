@@ -224,7 +224,7 @@ impl Registry {
         &self,
         device_id: Uuid,
         request_id: Uuid,
-    ) -> Result<PhysicalConsoleState, ConsoleCheckError> {
+    ) -> Result<(Uuid, PhysicalConsoleState), ConsoleCheckError> {
         self.check_until(device_id, request_id, Instant::now() + DEVICE_CHECK_TIMEOUT)
             .await
     }
@@ -234,7 +234,7 @@ impl Registry {
         device_id: Uuid,
         request_id: Uuid,
         deadline: Instant,
-    ) -> Result<PhysicalConsoleState, ConsoleCheckError> {
+    ) -> Result<(Uuid, PhysicalConsoleState), ConsoleCheckError> {
         match self
             .observe(
                 device_id,
@@ -245,7 +245,7 @@ impl Registry {
             )
             .await?
         {
-            (_, CheckReply::PhysicalConsole(state)) => Ok(state),
+            (connection, CheckReply::PhysicalConsole(state)) => Ok((connection, state)),
             _ => Err(ConsoleCheckError::Unsupported),
         }
     }
@@ -500,7 +500,7 @@ mod tests {
         assert!(!r.physical_console_status(device, id, Uuid::new_v4(), state));
         assert!(r.physical_console_status(device, id, request, state));
         assert!(!r.physical_console_status(device, id, request, state));
-        assert_eq!(check.await, Ok(state));
+        assert_eq!(check.await, Ok((id, state)));
         assert!(!r.physical_console_status(device, id, request, state));
     }
 
@@ -565,7 +565,7 @@ mod tests {
         assert!(futures_util::poll!(&mut check).is_pending());
         assert!(!r.physical_console_status(device, id, cancelled, state));
         assert!(r.physical_console_status(device, id, fresh, state));
-        assert_eq!(check.await, Ok(state));
+        assert_eq!(check.await, Ok((id, state)));
         drop(rx);
         assert_eq!(
             r.check_physical_console(device, Uuid::new_v4()).await,

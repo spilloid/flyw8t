@@ -7,6 +7,10 @@ name: Signing check
 on:
   workflow_dispatch:
     inputs:
+      attended_helper_rehearsal:
+        description: Include the signed Windows window-viewing helper for attended lab validation
+        type: boolean
+        default: false
       upgrade_rehearsal:
         description: Sign a next-patch Windows agent for an upgrade and rollback rehearsal
         type: boolean
@@ -26,6 +30,9 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup show
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-server -p flyw8t-agent -p flyw8t-mcp -p flyw8t-sign -p flyw8t-technician
+      - name: Build the attended window-viewing helper
+        if: inputs.attended_helper_rehearsal
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-helper --features native-window-media
       - name: Collect binaries
         shell: bash
         run: |
@@ -33,6 +40,10 @@ jobs:
           for binary in flyw8t-server flyw8t-agent flyw8t-mcp flyw8t-sign flyw8t-technician; do
             cp "target/x86_64-pc-windows-msvc/release/$binary.exe" dist/
           done
+      - name: Include the helper in signature verification
+        if: inputs.attended_helper_rehearsal
+        shell: bash
+        run: cp target/x86_64-pc-windows-msvc/release/flyw8t-helper.exe dist/
       - name: Sign and verify binaries
         uses: ./.github/actions/sign-release
         with:
@@ -47,6 +58,22 @@ jobs:
         env:
           FLYW8T_TEST_SIGNED_AGENT: ${{ github.workspace }}/dist/flyw8t-agent.exe
         run: cargo test --locked --release --target x86_64-pc-windows-msvc -p flyw8t-agent --lib update_verify::windows::tests::authenticode_is_required_for_a_manifest_valid_candidate -- --exact --ignored
+      - name: Record the post-signing helper digest
+        if: inputs.attended_helper_rehearsal
+        shell: bash
+        run: |
+          mkdir helper-preview
+          mv dist/flyw8t-helper.exe helper-preview/
+          cd helper-preview
+          sha256sum flyw8t-helper.exe > SHA256SUMS
+      - name: Upload the signed helper for attended acceptance
+        if: inputs.attended_helper_rehearsal
+        uses: actions/upload-artifact@v5
+        with:
+          name: signed-helper-preview-${{ github.sha }}
+          path: helper-preview/
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@v5
         with:
           name: signed-binaries

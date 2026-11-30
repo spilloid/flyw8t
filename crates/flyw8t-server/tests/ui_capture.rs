@@ -319,6 +319,17 @@ async fn console_renders_cleanly_everywhere() {
     .execute(&server.state.db)
     .await
     .unwrap();
+    // Synthetic completed script result: no PowerShell runs on this test agent.
+    let (script_job,): (uuid::Uuid,) = sqlx::query_as(
+        "INSERT INTO jobs (organization_id, device_id, action, request, timeout_secs, requested_by, request_channel, state, verification, deliver_by, started_at, finished_at, terminal_at, exit_code, stdout, result)
+         VALUES ($1, $2, 'script.run', '{\"script\":\"Echo\",\"revision\":1}', 300, $3, 'web', 'completed', 'not_applicable', now(), now(), now(), now(), 0, 'hello <script>alert(1)</script> & goodbye', '{\"windows_account\":\"local_system\"}') RETURNING id",
+    )
+    .bind(org)
+    .bind(windows_device)
+    .bind(myself)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
     for (index, (memory, disk)) in [
         (45, 70),
         (57, 71),
@@ -363,6 +374,7 @@ async fn console_renders_cleanly_everywhere() {
         ),
         ("/jobs".into(), "jobs"),
         (format!("/jobs/{ok}"), "job-succeeded"),
+        (format!("/jobs/{script_job}"), "job-script-result"),
         (format!("/jobs/{info}"), "job-structured"),
         (format!("/jobs/{queued}"), "job-queued"),
         (format!("/jobs/{cancelled}"), "job-cancelled"),
@@ -516,6 +528,30 @@ async fn console_renders_cleanly_everywhere() {
 
     cdp.call("Network.setCookie", json!({"name": "flyw8t_session", "value": session_value, "url": base, "httpOnly": true, "sameSite": "Strict"})).await;
 
+    // Follow the normal library entry point in the authenticated browser.
+    cdp.call("Page.navigate", json!({"url": format!("{base}/scripts")}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    for (selector, expected) in [
+        (
+            "a[href='/scripts/devices']".to_string(),
+            "/scripts/devices".to_string(),
+        ),
+        (
+            format!("a[href='/devices/{windows_device}/scripts']"),
+            format!("/devices/{windows_device}/scripts"),
+        ),
+    ] {
+        let clicked = cdp.eval(&format!("(() => {{ const a = document.querySelector({}); if (!a) return false; a.click(); return true; }})()", json!(selector))).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let path = cdp.eval("location.pathname").await;
+        if clicked != Value::Bool(true) || path != Value::String(expected.clone()) {
+            failures.push(format!(
+                "script entry navigation to {expected} failed: {path}"
+            ));
+        }
+    }
+
     // Chrome itself judges the console installable (ADR-0011): it parsed the manifest and
     // found usable icons. Errors here mean "Add to Home Screen" would not offer an app.
     cdp.call("Page.navigate", json!({"url": format!("{base}/")}))
@@ -583,6 +619,21 @@ async fn console_renders_cleanly_everywhere() {
                     )).await;
                     if visible != Value::Bool(true) {
                         failures.push(format!("{name}: missing visible script link to {href}"));
+                    }
+                }
+                if *name == "job-script-result" {
+                    let visible = cdp.eval(r#"(() => {
+                        const body = document.body.innerText;
+                        const output = [...document.querySelectorAll('pre')].find(p => p.textContent.includes('hello <script>alert(1)</script> & goodbye'));
+                        return body.includes('completed') && body.includes('not_applicable') &&
+                            body.includes("A script's result is its exit code and output; read them.") &&
+                            !!output && !output.querySelector('script');
+                    })()"#).await;
+                    if visible != Value::Bool(true) {
+                        failures.push(
+                            "script job: missing status, contract, or safely rendered output"
+                                .into(),
+                        );
                     }
                 }
                 if *name == "organization" {

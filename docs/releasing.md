@@ -15,6 +15,8 @@
 
 Every release is a pre-release while `docs/threat-model.md` lists blocking open items. Do not describe a release as production-ready.
 
+For the attended Windows viewing rehearsal, run the signing check on the reviewed main commit with `-f attended_helper_rehearsal=true`. Download the `signed-helper-preview-<commit SHA>` artifact from that run. In the extracted directory run `sha256sum -c SHA256SUMS` and verify `flyw8t-helper.exe` with `scripts/verify-signature.ps1` and the expected publisher. Configure the disposable server's `FLYW8T_HELPER_PATH` with that executable and start an invitation through Support. Compare the participant's downloaded executable digest to the same manifest before exercising the named-window viewing workflow. This build enables `native-window-media` for viewing. Keyboard and mouse acceptance needs a separate input-capable build.
+
 ## Compose upgrade rehearsal
 
 The container CI job tests fresh deployment, MFA sign-in and database recovery. It also upgrades the published 0.2.0 container to the candidate on the same disposable PostgreSQL database. The upgrade checks the migration history, signs in through MFA and opens an organization created before the upgrade. It then restores the original snapshot and boots the published 0.2.0 image. Recovery checks the original account and organization and confirms that a record created after the snapshot is absent.
@@ -93,11 +95,11 @@ The executable also accepts `--register-protocol` and `--unregister-protocol` fo
 
 ## Signed Intune bundle rehearsal
 
-The signing check downloads the signed agent onto a clean Windows runner and verifies its publisher. A loopback console generates a site-specific Intune bundle using that exact executable. The test runs quiet installation, detection, uninstall, and retries of the spent one-use package as LocalSystem. It checks detector exit and output, installed bytes, site, device ID, key, and token use count.
+The signing check downloads the signed agent onto a clean Windows runner and verifies its publisher. A loopback console generates a site-specific Intune bundle using that exact executable. The test checks quiet setup after restoring enrollment connectivity, detection, uninstall, and retries of the spent one-use package as LocalSystem. It verifies detector exit and output, installed bytes, site, device ID, key, and token use count.
 
 For a pre-publication pilot, mount the Windows agent from the protected signing run read-only in the isolated candidate console. Set `FLYW8T_PILOT_WINDOWS_AGENT_FILE` to that file and `FLYW8T_PILOT_WINDOWS_AGENT_SHA256` to the independently verified digest. The console checks the file size, digest, embedded version, and enrollment template before it offers a bundle. Keep the enrollment bundle private.
 
-Hand off the site-specific Win32 bundle and the included settings to Partner Center Bridge for the authorized Intune tenant and pilot assignment. Record the app upload and assignment from PCB or Intune. Verify the actual managed installation and detection, delayed enrollment, and the same device ID and site on retry from Flyw8t. Keep the bundle out of evidence archives because it contains a credential.
+For 0.3.0, record the source commit, signed agent digest, bundle generation, and the local Windows results above. Intune tenant import and assignment are downstream deployment steps. Keep the bundle out of evidence archives because it contains a credential.
 
 ## Signed agent replacement rehearsal
 
