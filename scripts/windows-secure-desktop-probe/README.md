@@ -1,0 +1,63 @@
+# Windows sign-in frame probe
+
+This development probe checks whether the Windows sign-in desktop provides a DXGI frame to a process already running on that desktop. Build it from the repository root with `cargo build --locked --manifest-path scripts/windows-secure-desktop-probe/Cargo.toml --target x86_64-pc-windows-msvc`.
+
+From an ordinary Windows terminal, run `cargo test --locked --manifest-path scripts/windows-secure-desktop-probe/Cargo.toml --target x86_64-pc-windows-msvc` to check desktop refusal.
+
+Use a disposable Windows pilot and the authorized agent-supervised test process for the physical trial. Run once at the actual Windows sign-in screen, with no user signed in. Expect one line with the dimensions of an acquired frame. An ordinary desktop, Session 0, and a desktop that no longer receives input are refusal cases. The program checks the active desktop before and after frame acquisition and releases the frame without reading its pixels. Make a separate observation at sign-in to establish that the Winlogon desktop was showing the sign-in screen.
+
+The probe only reports dimensions and errors. It has no network or input path. The Windows beta also requires a browser stream, scoped input, revocation and a safe transition to the signed-in desktop. [Microsoft DXGI desktop duplication documentation](https://learn.microsoft.com/en-us/windows/desktop/api/DXGI1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput) · [Windows stable beta gate](../../docs/roadmap.md#windows-stable-beta-gate)
+
+## One-shot enrolled Windows lab check
+
+Use a disposable enrolled Windows x64 endpoint and the operator's existing
+LocalSystem Session 0 lab runner. The supervisor is compiled into the agent's
+unit-test executable. Its ignored tests leave the running agent and its
+enrollment intact. The tests need both the independently verified device UUID
+and the SHA-256 of this exact dimensions-reporting probe build.
+
+```powershell
+cargo build --locked --release --manifest-path scripts/windows-secure-desktop-probe/Cargo.toml --target x86_64-pc-windows-msvc
+cargo test --locked -p flyw8t-agent --lib --no-run --target x86_64-pc-windows-msvc
+```
+
+Use the test executable Cargo prints and the freshly built probe executable.
+Verify the device UUID and authenticated check-in in the isolated console.
+Use the physical lab console to establish that Windows is at the sign-in
+screen with everyone signed out. The test queries the existing agent's WTS
+presence check, and the worker independently checks its active Winlogon
+desktop before and after acquisition.
+
+From the authorized LocalSystem Session 0 runner, set
+`FLYW8T_LAB_WINLOGON_DEVICE_ID` to the verified enrolled UUID and
+`FLYW8T_LAB_WINLOGON_WORKER_SHA256` to the independently verified SHA-256.
+Execute the following with the verified binary paths.
+
+```powershell
+& $AgentTest --ignored --exact winlogon_probe::arm_winlogon_frame_probe --nocapture
+if ($LASTEXITCODE -ne 0) { throw 'Could not arm the Winlogon probe.' }
+$LabProgram = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'flyw8t-winlogon-lab'
+Copy-Item -LiteralPath $ProbeExecutable -Destination (Join-Path $LabProgram 'flyw8t-windows-secure-desktop-probe.exe')
+& $AgentTest --ignored --exact winlogon_probe::observe_winlogon_frame --nocapture
+if ($LASTEXITCODE -ne 0) { throw 'The Winlogon probe did not verify frame dimensions.' }
+```
+
+The arm step creates protected sibling folders under Windows Program Files
+and ProgramData, both named `flyw8t-winlogon-lab`. The private grant
+is stored in the dedicated ProgramData folder. The grant is bound to the enrolled
+device and worker digest, expires after five minutes and is spent before
+process creation. The supervisor holds the binary open from hash verification
+until the test ends. It starts the fixed worker in a one-process Windows job
+that ends the worker if the supervisor exits. Record the single request ID
+alongside the supervisor's process-exit line, decoded dimensions and the
+independent physical sign-in observation. Record a failure or unknown outcome
+if the evidence is incomplete.
+
+After confirming the worker stopped, remove the dedicated lab program and
+data folders. Remove the temporary test executable and the two variables from
+the lab runner. A new attempt needs a fresh arm action. The hosted viewer,
+input, audited remote session and protected signatures have their own release
+checks.
+
+The operator-approved [trusted-console beta amendment](https://github.com/spilloid/flyw8t/blob/9b15639/docs/decisions/ADR-0013-unattended-access.md#trusted-console-for-the-windows-stable-beta)
+governs the future hosted path.

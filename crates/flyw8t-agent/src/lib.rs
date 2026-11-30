@@ -35,6 +35,8 @@ mod update_install_queue_tests;
 mod update_install_receipt_tests;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 pub mod update_verify;
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod winlogon_probe;
 #[cfg(windows)]
 pub mod winsec;
 

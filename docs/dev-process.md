@@ -588,3 +588,16 @@ Independent review found that a crash before the candidate move could be misclas
 The `native-window-media` helper build uses one window selected in the first local prompt. Capture and encoding start after the participant compares the actual DTLS connection's security code and returns to that same window. The helper stops sending on local Stop or when the window, interactive logon or session changes. The server records native view consent separately from control consent. The preview keeps the existing browser transport and limits the approved stream to video without input.
 
 On 10t7, Windows x64 GNU all-target Clippy passed for the preview feature, both unit-test executables linked and the preview helper built. All 15 Linux helper tests and both PostgreSQL helper consent tests passed. The crop test failed with a left-aligned frame and passed after restoring the centered crop. The native capture and encoder fixture, live Windows-to-browser viewing, and endpoint revocation require the Windows lab. The preview is a separate unsigned lab build pending native acceptance and signing. Gate 6 still requires keyboard and mouse, consented MCP access, and a verified Network workflow.
+
+## Physical Windows sign-in diagnostic, 2026-11-29
+
+The lab supervisor is available only in the Windows agent unit-test executable.
+It uses a protected, one-shot local opt-in bound to the existing enrolled device
+and exact probe digest. The supervisor records actual child completion. The
+worker independently fences the physical Winlogon desktop around its DXGI frame
+acquisition and returns dimensions without reading pixels. The lab uses separate
+program and data folders.
+
+On 10t7, both Windows x64 GNU executables linked, workspace and probe formatting
+passed, and the portable frame result test passed. Windows signed-out execution
+and the hosted browser, input, authorization and session audit work remain open.

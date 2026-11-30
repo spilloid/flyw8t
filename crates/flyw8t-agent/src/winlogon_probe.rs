@@ -1,0 +1,444 @@
+//! Explicit, one-shot lab check for a future physical-console worker.
+//! This module is compiled only into the Windows agent test binary.
+
+use anyhow::{bail, ensure, Context, Result};
+use flyw8t_protocol::{script::WindowsExecutionAccount, PhysicalConsoleState};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::io::Read;
+use std::mem::{size_of, size_of_val};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use windows_service::service::ServiceState;
+use windows_sys::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Security::{
+        DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
+        TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    },
+    Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ},
+    System::{
+        JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        },
+        RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+        Threading::{
+            CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
+            GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken,
+            UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
+            PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTUPINFOEXW, STARTUPINFOW,
+        },
+    },
+};
+
+#[path = "../../../scripts/windows-secure-desktop-probe/src/frame_result.rs"]
+mod frame_result;
+
+const LAB_FOLDER: &str = "flyw8t-winlogon-lab";
+const WORKER_NAME: &str = "flyw8t-windows-secure-desktop-probe.exe";
+const GRANT_NAME: &str = "winlogon-frame-probe.json";
+const LOCK_NAME: &str = "winlogon-frame-probe.lock";
+const GRANT_SECONDS: u64 = 300;
+const MAX_GRANT_BYTES: u64 = 1024;
+const MAX_WORKER_BYTES: u64 = 16 * 1024 * 1024;
+const WORKER_WAIT_MS: u32 = 8000;
+const CLEANUP_WAIT_MS: u32 = 2000;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    request: Uuid,
+    device: Uuid,
+    expires_at: u64,
+    worker_sha256: [u8; 32],
+}
+
+fn installed_lab() -> Result<Uuid> {
+    let mut session = u32::MAX;
+    // SAFETY: Windows writes one session ID to our owned slot.
+    let known = unsafe { ProcessIdToSessionId(std::process::id(), &mut session) } != 0;
+    ensure!(
+        known
+            && session == 0
+            && crate::runner::current_windows_execution_account()
+                == Some(WindowsExecutionAccount::LocalSystem),
+        "the Winlogon lab harness requires LocalSystem in Session 0"
+    );
+    ensure!(
+        crate::service::status()? == Some(ServiceState::Running),
+        "the enrolled Flyw8t service must be running"
+    );
+    let state = crate::config::default_state_dir()?;
+    crate::winsec::check_private_dir(state.parent().context("missing Flyw8t state root")?)?;
+    crate::winsec::check_private_dir(&state)?;
+    crate::winsec::check_private_file(&state.join("agent.json"))?;
+    crate::winsec::check_private_file(&state.join("device.key"))?;
+    crate::AgentConfig::load(&state)?
+        .device_id
+        .context("the local Windows service is not enrolled")
+}
+
+fn unix_now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn lab_state_dir() -> Result<PathBuf> {
+    Ok(crate::winsec::program_data()?.join(LAB_FOLDER))
+}
+
+fn lab_program_dir() -> Result<PathBuf> {
+    Ok(crate::winsec::program_files()?.join(LAB_FOLDER))
+}
+
+fn lock_lab(state: &Path) -> Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(state.join(LOCK_NAME))
+        .context("locking the protected Winlogon lab state")
+}
+
+#[test]
+#[ignore = "arms a single first-party probe on an explicitly designated enrolled Windows lab"]
+fn arm_winlogon_frame_probe() -> Result<()> {
+    let device = installed_lab()?;
+    let intended = Uuid::parse_str(&std::env::var("FLYW8T_LAB_WINLOGON_DEVICE_ID")?)?;
+    ensure!(
+        device == intended,
+        "the enrolled device does not match the named lab"
+    );
+    let mut worker_sha256 = [0u8; 32];
+    hex::decode_to_slice(
+        std::env::var("FLYW8T_LAB_WINLOGON_WORKER_SHA256")?,
+        &mut worker_sha256,
+    )?;
+    let program = lab_program_dir()?;
+    ensure!(
+        crate::winsec::ensure_dir(&program, crate::winsec::PRIVATE)?,
+        "could not create or verify the protected lab program folder"
+    );
+    crate::winsec::check_private_dir(&program)?;
+    let state = lab_state_dir()?;
+    ensure!(
+        crate::winsec::ensure_dir(&state, crate::winsec::PRIVATE)?,
+        "could not create or verify the protected lab state folder"
+    );
+    crate::winsec::check_private_dir(&state)?;
+    let _lock = lock_lab(&state)?;
+    let grant = Grant {
+        request: Uuid::new_v4(),
+        device,
+        expires_at: unix_now()? + GRANT_SECONDS,
+        worker_sha256,
+    };
+    ensure!(
+        crate::winsec::publish_private_file_once(
+            &state.join(GRANT_NAME),
+            &serde_json::to_vec(&grant)?
+        )?,
+        "there is already a pending grant in the protected lab state"
+    );
+    println!(
+        "Armed request {} for enrolled device {} until Unix time {}.",
+        grant.request, grant.device, grant.expires_at
+    );
+    Ok(())
+}
+
+fn grant_from(path: &Path, device: Uuid) -> Result<Grant> {
+    crate::winsec::check_private_file(path)?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_GRANT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_GRANT_BYTES as usize,
+        "invalid grant size"
+    );
+    let grant: Grant = serde_json::from_slice(&bytes)?;
+    ensure!(
+        grant.device == device,
+        "the grant belongs to a different enrolled device"
+    );
+    let remaining = grant.expires_at.saturating_sub(unix_now()?);
+    ensure!(
+        (1..=GRANT_SECONDS).contains(&remaining),
+        "the local Winlogon lab grant expired or the system clock changed"
+    );
+    Ok(grant)
+}
+
+fn pinned_worker(path: &Path, expected: &[u8; 32]) -> Result<std::fs::File> {
+    crate::winsec::check_private_file(path)?;
+    // Deny replacement, writes and deletion from hash verification through child exit.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut contents = Vec::new();
+    (&file)
+        .take(MAX_WORKER_BYTES + 1)
+        .read_to_end(&mut contents)?;
+    ensure!(
+        (1..=MAX_WORKER_BYTES as usize).contains(&contents.len()),
+        "invalid lab worker size"
+    );
+    let actual = ring::digest::digest(&ring::digest::SHA256, &contents);
+    ensure!(
+        actual.as_ref() == expected,
+        "the Winlogon worker does not match the local grant's SHA-256"
+    );
+    Ok(file)
+}
+
+async fn signed_out_console() -> Result<u32> {
+    // SAFETY: WTSGetActiveConsoleSessionId takes no arguments.
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    ensure!(
+        console != 0 && console != u32::MAX,
+        "no active physical console"
+    );
+    ensure!(
+        crate::physical_console::check().await == PhysicalConsoleState::NoInteractiveUser
+            && unsafe { WTSGetActiveConsoleSessionId() } == console,
+        "Windows did not verify this physical console was signed out"
+    );
+    Ok(console)
+}
+
+fn winerror(label: &'static str) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::last_os_error()).context(label)
+}
+
+fn console_token(session: u32) -> Result<OwnedHandle> {
+    let mut current = null_mut();
+    // SAFETY: the pseudo-handle is valid and Windows initializes only our handle slot.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut current) } == 0 {
+        return Err(winerror("opening the supervisor's LocalSystem token"));
+    }
+    // SAFETY: the successful call transferred ownership.
+    let current = unsafe { OwnedHandle::from_raw_handle(current) };
+    let mut child = null_mut();
+    // SAFETY: duplicate our own token. No user or Winlogon process token is opened.
+    if unsafe {
+        DuplicateTokenEx(
+            current.as_raw_handle(),
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_SESSIONID,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut child,
+        )
+    } == 0
+    {
+        return Err(winerror("duplicating the supervisor's LocalSystem token"));
+    }
+    // SAFETY: the successful call transferred ownership.
+    let child = unsafe { OwnedHandle::from_raw_handle(child) };
+    // SAFETY: the token is our private copy and the session ID is a live u32 for the call.
+    if unsafe {
+        SetTokenInformation(
+            child.as_raw_handle(),
+            TokenSessionId,
+            (&session as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        return Err(winerror(
+            "binding the private token to the physical console",
+        ));
+    }
+    Ok(child)
+}
+
+fn one_worker_job() -> Result<OwnedHandle> {
+    // SAFETY: null arguments create an unnamed, non-inheritable job.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(winerror("creating the Winlogon lab job"));
+    }
+    // SAFETY: the successful call transferred ownership.
+    let job = unsafe { OwnedHandle::from_raw_handle(job) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    // SAFETY: both the job handle and the information structure are valid for the call.
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of_val(&limits) as u32,
+        )
+    } == 0
+    {
+        return Err(winerror("limiting the Winlogon lab job"));
+    }
+    Ok(job)
+}
+
+struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the attribute list is initialized and its backing buffer still lives.
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+fn wide(text: &OsStr) -> Vec<u16> {
+    text.encode_wide().chain([0]).collect()
+}
+
+fn spawn_worker(image: &Path, job: HANDLE, token: &OwnedHandle) -> Result<(OwnedHandle, u32)> {
+    let mut size = 0;
+    // SAFETY: null asks Windows to report the required size.
+    unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+    ensure!(size != 0, "Windows did not size the job attribute");
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let list = storage.as_mut_ptr().cast();
+    // SAFETY: storage is aligned and covers the reported size.
+    if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        return Err(winerror("initializing the Winlogon worker attributes"));
+    }
+    let jobs = [job];
+    let attrs = Attributes(list);
+    // SAFETY: the job list and handle outlive the process creation call.
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attrs.0,
+            0,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+            jobs.as_ptr().cast(),
+            size_of_val(&jobs),
+            null_mut(),
+            null(),
+        )
+    } == 0
+    {
+        return Err(winerror(
+            "binding the worker to its job at process creation",
+        ));
+    }
+
+    let mut desktop = wide(OsStr::new(r"WinSta0\Winlogon"));
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32,
+            lpDesktop: desktop.as_mut_ptr(),
+            ..Default::default()
+        },
+        lpAttributeList: attrs.0,
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let app = wide(image.as_os_str());
+    let mut command = wide(OsStr::new(&format!(
+        "\"{}\" --report-dimensions",
+        image.display()
+    )));
+    let cwd = wide(
+        image
+            .parent()
+            .context("missing lab program folder")?
+            .as_os_str(),
+    );
+    // An empty Unicode environment avoids passing the supervisor's environment across sessions.
+    let mut environment = [0u16; 2];
+    // SAFETY: every pointer stays live through the call; no handles are inherited across sessions.
+    if unsafe {
+        CreateProcessAsUserW(
+            token.as_raw_handle(),
+            app.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_mut_ptr().cast(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(winerror("starting the pinned probe on physical Winlogon"));
+    }
+    // SAFETY: Windows transferred both new handles. The primary thread handle is not needed.
+    drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    Ok((process, info.dwProcessId))
+}
+
+#[tokio::test]
+#[ignore = "needs the signed-out physical console of the designated enrolled Windows lab"]
+async fn observe_winlogon_frame() -> Result<()> {
+    let device = installed_lab()?;
+    let state = lab_state_dir()?;
+    crate::winsec::check_private_dir(&state)?;
+    let _lock = lock_lab(&state)?;
+    let grant_path = state.join(GRANT_NAME);
+    let grant = grant_from(&grant_path, device)?;
+    let program = lab_program_dir()?;
+    crate::winsec::check_private_dir(&program)?;
+    let image = program.join(WORKER_NAME);
+    let _pin = pinned_worker(&image, &grant.worker_sha256)?;
+    let session = signed_out_console().await?;
+    let token = console_token(session)?;
+    let job = one_worker_job()?;
+    ensure!(
+        unix_now()? < grant.expires_at,
+        "the local grant expired before launch"
+    );
+    // The first successful deletion spends this one-shot grant before process creation.
+    std::fs::remove_file(&grant_path).context("spending the local Winlogon lab grant")?;
+    let (worker, pid) = spawn_worker(&image, job.as_raw_handle(), &token)?;
+    println!("Winlogon request {} started worker {pid}.", grant.request);
+    // SAFETY: the process handle is owned and stays live while waiting.
+    match unsafe { WaitForSingleObject(worker.as_raw_handle(), WORKER_WAIT_MS) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            drop(job);
+            // SAFETY: the process handle remains live after closing the job.
+            if unsafe { WaitForSingleObject(worker.as_raw_handle(), CLEANUP_WAIT_MS) }
+                == WAIT_OBJECT_0
+            {
+                bail!("worker exceeded its deadline; Windows confirmed its termination");
+            }
+            bail!("worker exceeded its deadline; termination outcome is unknown");
+        }
+        _ => return Err(winerror("observing the Winlogon worker's exit")),
+    }
+    let mut code = 0;
+    // SAFETY: the same process handle is live after observing its exit.
+    if unsafe { GetExitCodeProcess(worker.as_raw_handle(), &mut code) } == 0 {
+        return Err(winerror("reading the confirmed worker exit"));
+    }
+    println!(
+        "Winlogon request {} observed worker {pid} exit with {code:#010x}.",
+        grant.request
+    );
+    let (width, height) =
+        frame_result::decode(code).context("worker exited without frame evidence")?;
+    ensure!(
+        signed_out_console().await? == session,
+        "the signed-out physical console changed during the probe"
+    );
+    println!(
+        "Winlogon request {} observed {width}x{height} frame dimensions from the same signed-out physical console.",
+        grant.request
+    );
+    Ok(())
+}
