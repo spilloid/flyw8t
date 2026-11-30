@@ -604,3 +604,9 @@ Six support unit tests and 20 PostgreSQL integration tests passed on Linux. Remo
 The C2 signing-page render test covered a pending C2 job, a C3 job and a C2 job that had already received its signature. Removing the hint failed the test. An authenticated Chromium test on an isolated server exercised rejection of changed values and a signature from the revision approver. A separate authorized signer queued the same offline job.
 
 Seven Linux packaging fixtures exercised the release workflow's preparation and verification steps. Only a complete inventory with dated notes for the requested version passed preparation. A binary changed after preparation failed checksum verification.
+
+## Standalone Windows helper startup, 2026-11-30
+
+The signed viewing helper from `8b4c415` exited with loader status `0xC0000135` before its first connection on a Windows installation without `VCRUNTIME140.dll`. Its signature and timestamp verified. The import table included that DLL and the load configuration reported dependent load flags of zero. The helper now uses the agent's MSVC runtime linkage. An independent Astra same-family review checked the package scope and the Windows CI and protected signing checks. The clean-machine startup test uses a limited account, an owned marker window and a loopback receiver to verify the native Decline path.
+
+The first Windows build linked successfully and passed the VC import check. Its text-based load-configuration check failed without reporting a value. The replacement checker reads LLVM's COFF import and load-configuration fields. It rejected the original signed helper for both its runtime import and its zero load flags. It accepted the signed Windows agent with load flags of 0x800. The helper and agent build scripts emitted the same MSVC linker arguments, and the helper emitted none for non-MSVC targets.
