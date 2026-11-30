@@ -12,6 +12,12 @@ rust-version.workspace = true
 name = "flyw8t-helper"
 path = "src/main.rs"
 
+[features]
+native-capture-test = ["dep:windows"]
+native-encoder-test = ["dep:hex", "dep:windows", "windows/Win32_Media_MediaFoundation", "windows/Win32_System_Com"]
+native-media-test = ["dep:hex", "dep:rcgen", "dep:ring", "dep:uuid", "dep:webrtc"]
+native-window-media = ["native-capture-test", "native-encoder-test", "native-media-test"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -24,6 +30,32 @@ base64.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 tokio-tungstenite.workspace = true
+hex = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+webrtc = { version = "=0.17.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Threading"] }
+windows = { version = "0.61", optional = true, features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

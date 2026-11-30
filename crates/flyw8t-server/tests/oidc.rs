@@ -766,15 +766,22 @@ async fn a_cross_site_browser_sign_in_commits_strict_cookie_and_directory_pages_
         .spawn()
         .unwrap();
     let port = chrome_debug_port(&mut chrome, profile.path()).await;
-    let tabs = http_json(port, "/json/list").await;
-    let url = tabs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["type"] == "page")
-        .unwrap()["webSocketDebuggerUrl"]
-        .as_str()
-        .unwrap();
+    // Chrome may open its debugging port before registering the first page target.
+    let url = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let tabs = http_json(port, "/json/list").await;
+            if let Some(url) = tabs.as_array().and_then(|tabs| {
+                tabs.iter()
+                    .find(|tab| tab["type"] == "page")
+                    .and_then(|tab| tab["webSocketDebuggerUrl"].as_str())
+            }) {
+                break url.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Chrome did not register a debugging target for the OIDC test page");
     let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
     let mut cdp = Cdp {
         ws,

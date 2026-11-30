@@ -1,11 +1,16 @@
 name: Signing check
 
-# Proves code signing works end to end without publishing anything: builds the Windows release
+# Rehearses code signing before publication. It builds the Windows release
 # binaries, signs them through the same composite action the release uses, and verifies the
 # result. Run it after configuring signing and before tagging a release. The signed binaries
-# are kept as a private artifact for one day.
+# are available as Actions artifacts to repository readers for one day.
 on:
   workflow_dispatch:
+    inputs:
+      upgrade_rehearsal:
+        description: Sign a next-patch Windows agent for an upgrade and rollback rehearsal
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,12 +25,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: rustup show
-      - run: cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-server -p flyw8t-agent -p flyw8t-mcp -p flyw8t-technician
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-server -p flyw8t-agent -p flyw8t-mcp -p flyw8t-sign -p flyw8t-technician
       - name: Collect binaries
         shell: bash
         run: |
           mkdir dist
-          for binary in flyw8t-server flyw8t-agent flyw8t-mcp flyw8t-technician; do
+          for binary in flyw8t-server flyw8t-agent flyw8t-mcp flyw8t-sign flyw8t-technician; do
             cp "target/x86_64-pc-windows-msvc/release/$binary.exe" dist/
           done
       - name: Sign and verify binaries
@@ -38,11 +43,81 @@ jobs:
           account: ${{ vars.SIGNING_ACCOUNT }}
           profile: ${{ vars.SIGNING_PROFILE }}
           expected-subject: ${{ vars.SIGNING_EXPECTED_SUBJECT }}
+      - name: Verify the signed agent with Windows update preflight
+        env:
+          FLYW8T_TEST_SIGNED_AGENT: ${{ github.workspace }}/dist/flyw8t-agent.exe
+        run: cargo test --locked --release --target x86_64-pc-windows-msvc -p flyw8t-agent --lib update_verify::windows::tests::authenticode_is_required_for_a_manifest_valid_candidate -- --exact --ignored
       - uses: actions/upload-artifact@v5
         with:
           name: signed-binaries
           path: dist/*.exe
           retention-days: 1
+      - name: Build the next-patch rehearsal agent from this main commit
+        id: upgrade
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(python scripts/prepare-upgrade-rehearsal.py)
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+          cargo build --release --locked --target x86_64-pc-windows-msvc -p flyw8t-agent
+          mv dist baseline-signed
+          mkdir dist
+          cp target/x86_64-pc-windows-msvc/release/flyw8t-agent.exe dist/
+      - name: Sign and verify the upgrade rehearsal agent
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        uses: ./.github/actions/sign-release
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          account: ${{ vars.SIGNING_ACCOUNT }}
+          profile: ${{ vars.SIGNING_PROFILE }}
+          expected-subject: ${{ vars.SIGNING_EXPECTED_SUBJECT }}
+      - name: Verify signed rehearsal agent version
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          FLYW8T_EXPECTED_REHEARSAL_VERSION: ${{ steps.upgrade.outputs.version }}
+        run: |
+          $version = & ./dist/flyw8t-agent.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne "flyw8t-agent $env:FLYW8T_EXPECTED_REHEARSAL_VERSION") {
+            throw 'Unexpected signed rehearsal agent version.'
+          }
+      - uses: actions/upload-artifact@v5
+        if: inputs.upgrade_rehearsal && github.ref == 'refs/heads/main'
+        with:
+          name: signed-upgrade-rehearsal-${{ steps.upgrade.outputs.version }}
+          path: dist/flyw8t-agent.exe
+          retention-days: 1
+
+  intune-install:
+    name: Signed Intune bundle on a clean Windows runner
+    needs: sign
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: signed-binaries
+          path: dist
+      - name: Verify signed installation, detection, uninstall and retry
+        shell: pwsh
+        env:
+          FLYW8T_TEST_DATABASE_URL: postgres://postgres:root@127.0.0.1:5432/postgres
+          FLYW8T_TEST_EXPECT_SIGNED_INSTALL: '1'
+        run: |
+          $env:FLYW8T_TEST_AGENT_BINARY = (Resolve-Path './dist/flyw8t-agent.exe').Path
+          ./scripts/verify-signature.ps1 -Files $env:FLYW8T_TEST_AGENT_BINARY -ExpectedSubject 'CN=Joseph Spillers'
+          $service = @(Get-Service -Name 'postgresql-x64-*')
+          if ($service.Count -ne 1) { throw 'Expected one hosted PostgreSQL instance.' }
+          Set-Service $service[0].Name -StartupType Manual
+          Start-Service $service[0].Name
+          cargo test --locked --target x86_64-pc-windows-msvc -p flyw8t-server --test windows_installer -- --ignored
 
   browser-launch:
     name: Signed Windows browser handoff on a clean user
@@ -57,10 +132,10 @@ jobs:
         with:
           name: signed-binaries
           path: dist
-      - name: Verify the four downloaded signed executables
+      - name: Verify the downloaded signed executables
         shell: pwsh
         run: |
-          $expected = 'flyw8t-agent.exe', 'flyw8t-mcp.exe', 'flyw8t-server.exe', 'flyw8t-technician.exe'
+          $expected = 'flyw8t-agent.exe', 'flyw8t-mcp.exe', 'flyw8t-server.exe', 'flyw8t-sign.exe', 'flyw8t-technician.exe'
           $files = Get-ChildItem dist -File
           if (Compare-Object $expected $files.Name) { throw 'Unexpected signed artifact contents.' }
           ./scripts/verify-signature.ps1 -Files $files.FullName -ExpectedSubject 'CN=Joseph Spillers'

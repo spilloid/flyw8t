@@ -1,22 +1,28 @@
 //! The agent WebSocket endpoint: challenge, enrollment or authentication, then the live
 //! connection that carries offers, cancels, heartbeats, inventory and job reports.
 
+use crate::agent_update_policy::CandidateSource;
 use crate::audit::Audit;
 use crate::auth::{digest, ENROLL_PREFIX};
 use crate::jobs::{self, ReportResult};
 use crate::registry::Conn;
 use crate::Shared;
+use anyhow::Context;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use base64::Engine;
-use flyw8t_protocol::messages::{AgentMsg, DeviceFacts, RefusalCode};
+use flyw8t_protocol::agent_update::{release_version, UPDATE_CHUNK_BYTES};
+use flyw8t_protocol::messages::{
+    AgentMsg, AgentUpdatePolicy, DeviceFacts, EnrollmentScope, RefusalCode,
+};
 use flyw8t_protocol::{auth, InventoryReport, ServerMsg, MAX_MESSAGE_BYTES, PROTOCOL_VERSION};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use ring::rand::SecureRandom;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde_json::json;
+use std::sync::Mutex;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -29,6 +35,28 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTBOUND_BUFFER: usize = 64;
 /// Inbound messages per second on one authenticated connection before it is closed.
 const MAX_MESSAGES_PER_SECOND: u32 = 100;
+const UPDATE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_UPDATE_TRANSFERS: usize = 4;
+static UPDATE_TRANSFERS: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
+
+struct UpdateTransfer(Uuid);
+
+impl UpdateTransfer {
+    fn reserve(device: Uuid) -> Option<Self> {
+        let mut active = UPDATE_TRANSFERS.lock().unwrap();
+        if active.len() == MAX_UPDATE_TRANSFERS || active.contains(&device) {
+            return None;
+        }
+        active.push(device);
+        Some(Self(device))
+    }
+}
+
+impl Drop for UpdateTransfer {
+    fn drop(&mut self) {
+        UPDATE_TRANSFERS.lock().unwrap().retain(|id| *id != self.0);
+    }
+}
 
 pub async fn agent_ws(
     ws: WebSocketUpgrade,
@@ -42,7 +70,7 @@ pub async fn agent_ws(
             if let Err(e) = handle(&state, &mut sink, &mut stream, ip.clone()).await {
                 tracing::info!(peer = %ip, error = %format!("{e:#}"), "agent connection ended");
             }
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, sink.close()).await;
         })
 }
 
@@ -115,7 +143,7 @@ async fn handle(
     )
     .await?;
 
-    let first = match recv(stream, HANDSHAKE_TIMEOUT).await {
+    let mut first = match recv(stream, HANDSHAKE_TIMEOUT).await {
         Ok(m) => m,
         Err(e) => {
             let _ = refuse(
@@ -127,6 +155,24 @@ async fn handle(
             return Err(e);
         }
     };
+    // Before enrolling or pinning, an agent may ask once for the whole trust chain (ADR-0015 section 3). It is
+    // public: the agent verifies it against the fingerprint it was given, so nothing here needs to be trusted.
+    if let AgentMsg::TrustRequest { after: None } = first {
+        let versions = crate::trust::chain_after(&state.db, None).await?;
+        send(sink, &ServerMsg::TrustUpdate { versions }).await?;
+        first = match recv(stream, HANDSHAKE_TIMEOUT).await {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = refuse(
+                    sink,
+                    RefusalCode::BadMessage,
+                    "expected enroll or authenticate",
+                )
+                .await;
+                return Err(e);
+            }
+        };
+    }
     match first {
         AgentMsg::Enroll {
             protocol_version,
@@ -155,12 +201,14 @@ async fn handle(
                 .await;
             }
             match enroll(state, &nonce, &token, &public_key, &signature, &facts, &ip).await {
-                Ok((device_id, organization)) => {
+                Ok((device_id, organization, scope)) => {
                     send(
                         sink,
                         &ServerMsg::Enrolled {
                             device_id,
                             organization,
+                            organization_id: Some(scope.organization_id),
+                            enrollment_scope: Some(scope),
                         },
                     )
                     .await
@@ -193,6 +241,7 @@ async fn handle(
             signature,
             agent_version,
             physical_console_check,
+            capabilities,
         } => {
             if protocol_version != PROTOCOL_VERSION {
                 return refuse(
@@ -202,17 +251,26 @@ async fn handle(
                 )
                 .await;
             }
-            match authenticate(state, &nonce, device_id, &signature).await? {
-                AuthResult::Ok { hostname, key } => {
+            let message = auth::auth_message(&nonce, device_id);
+            match authenticate(state, device_id, &message, &signature).await? {
+                AuthResult::Ok {
+                    hostname,
+                    key,
+                    organization_id,
+                    enrollment_scope,
+                } => {
                     connected(
                         state,
                         sink,
                         stream,
                         device_id,
+                        organization_id,
+                        enrollment_scope,
                         hostname,
                         key,
                         agent_version,
                         physical_console_check,
+                        capabilities,
                         ip,
                     )
                     .await
@@ -249,15 +307,222 @@ async fn handle(
                 }
             }
         }
+        AgentMsg::AgentUpdatePolicyRequest {
+            protocol_version,
+            device_id,
+            signature,
+            candidate,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                return refuse(
+                    sink,
+                    RefusalCode::ProtocolVersion,
+                    "unsupported protocol version",
+                )
+                .await;
+            }
+            if candidate.validate_metadata().is_err() {
+                return refuse(
+                    sink,
+                    RefusalCode::BadMessage,
+                    "invalid update candidate metadata",
+                )
+                .await;
+            }
+            let message = auth::agent_update_policy_message(&nonce, device_id, &candidate);
+            let Some((key, organization_id)) =
+                authenticate_update(state, sink, device_id, &message, &signature).await?
+            else {
+                return Ok(());
+            };
+            let policy = crate::agent_update_policy::observe(
+                &state.db,
+                device_id,
+                organization_id,
+                &key,
+                &candidate,
+                &ip,
+                CandidateSource::DeviceReported,
+            )
+            .await?;
+            match policy {
+                Some(policy) => send(sink, &ServerMsg::AgentUpdatePolicyResult { policy }).await,
+                None => {
+                    refuse(
+                        sink,
+                        RefusalCode::Revoked,
+                        "device enrollment is no longer active",
+                    )
+                    .await
+                }
+            }
+        }
+        AgentMsg::AgentUpdateBundleRequest {
+            protocol_version,
+            device_id,
+            installed_version,
+            signature,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                return refuse(
+                    sink,
+                    RefusalCode::ProtocolVersion,
+                    "unsupported protocol version",
+                )
+                .await;
+            }
+            let Ok(installed) = release_version(&installed_version) else {
+                return refuse(
+                    sink,
+                    RefusalCode::BadMessage,
+                    "invalid installed release version",
+                )
+                .await;
+            };
+            let message = auth::agent_update_bundle_message(&nonce, device_id, &installed_version);
+            let Some((key, organization_id)) =
+                authenticate_update(state, sink, device_id, &message, &signature).await?
+            else {
+                return Ok(());
+            };
+            let Some(bundle) = &state.config.approved_agent_release else {
+                return send(sink, &ServerMsg::AgentUpdateBundle { manifest: None }).await;
+            };
+            let candidate = &bundle.manifest.release;
+            if installed >= candidate.validate_metadata()? {
+                return send(sink, &ServerMsg::AgentUpdateBundle { manifest: None }).await;
+            }
+            let Some(_reservation) = UpdateTransfer::reserve(device_id) else {
+                return refuse(
+                    sink,
+                    RefusalCode::RateLimited,
+                    "agent update transfer is busy",
+                )
+                .await;
+            };
+            let observe = |source| {
+                crate::agent_update_policy::observe(
+                    &state.db,
+                    device_id,
+                    organization_id,
+                    &key,
+                    candidate,
+                    &ip,
+                    source,
+                )
+            };
+            match observe(CandidateSource::ApprovedReleaseOffer).await? {
+                Some(AgentUpdatePolicy::Enabled) => {}
+                Some(_) => {
+                    return send(sink, &ServerMsg::AgentUpdateBundle { manifest: None }).await
+                }
+                None => {
+                    return refuse(
+                        sink,
+                        RefusalCode::Revoked,
+                        "device enrollment is no longer active",
+                    )
+                    .await
+                }
+            }
+            if !accept_release_bundle(sink, stream, bundle).await? {
+                return Ok(());
+            }
+            // Waiting for acceptance gives an administrator time to pause updates or revoke the
+            // credential. Recheck both after the exact acceptance and before any binary frames.
+            match observe(CandidateSource::ApprovedRelease).await? {
+                Some(AgentUpdatePolicy::Enabled) => send_release_bundle(sink, bundle).await,
+                Some(_) => send(sink, &ServerMsg::AgentUpdateBundle { manifest: None }).await,
+                None => {
+                    refuse(
+                        sink,
+                        RefusalCode::Revoked,
+                        "device enrollment is no longer active",
+                    )
+                    .await
+                }
+            }
+        }
         _ => {
             refuse(
                 sink,
                 RefusalCode::BadMessage,
-                "expected enroll or authenticate",
+                "expected a handshake message",
             )
             .await
         }
     }
+}
+
+async fn authenticate_update(
+    state: &Shared,
+    sink: &mut Sink,
+    device: Uuid,
+    message: &[u8],
+    signature: &str,
+) -> anyhow::Result<Option<(Vec<u8>, Uuid)>> {
+    match authenticate(state, device, message, signature).await? {
+        AuthResult::Ok {
+            key,
+            organization_id,
+            ..
+        } => Ok(Some((key, organization_id))),
+        AuthResult::Revoked => {
+            refuse(
+                sink,
+                RefusalCode::Revoked,
+                "this device's credential has been revoked",
+            )
+            .await?;
+            Ok(None)
+        }
+        AuthResult::Failed => {
+            refuse(sink, RefusalCode::AuthFailed, "authentication failed").await?;
+            Ok(None)
+        }
+    }
+}
+
+async fn accept_release_bundle(
+    sink: &mut Sink,
+    stream: &mut Stream,
+    bundle: &crate::agent_update_release::ApprovedRelease,
+) -> anyhow::Result<bool> {
+    send(
+        sink,
+        &ServerMsg::AgentUpdateBundle {
+            manifest: Some(bundle.manifest.clone()),
+        },
+    )
+    .await?;
+    if matches!(recv(stream, HANDSHAKE_TIMEOUT).await?,
+        AgentMsg::AgentUpdateBundleAccept { candidate } if candidate == bundle.manifest.release)
+    {
+        return Ok(true);
+    }
+    refuse(
+        sink,
+        RefusalCode::BadMessage,
+        "expected the offered release identity",
+    )
+    .await?;
+    Ok(false)
+}
+
+async fn send_release_bundle(
+    sink: &mut Sink,
+    bundle: &crate::agent_update_release::ApprovedRelease,
+) -> anyhow::Result<()> {
+    tokio::time::timeout(UPDATE_TRANSFER_TIMEOUT, async {
+        for start in (0..bundle.artifact.len()).step_by(UPDATE_CHUNK_BYTES) {
+            let end = (start + UPDATE_CHUNK_BYTES).min(bundle.artifact.len());
+            sink.send(Message::Binary(bundle.artifact.slice(start..end)))
+                .await?;
+        }
+        send(sink, &ServerMsg::AgentUpdateBundleComplete).await
+    })
+    .await
+    .context("approved agent release transfer timed out")?
 }
 
 /// Validate and consume an enrollment token, register the device and its key.
@@ -270,7 +535,7 @@ async fn enroll(
     signature_b64: &str,
     facts: &DeviceFacts,
     ip: &str,
-) -> Result<(Uuid, String), String> {
+) -> Result<(Uuid, String, EnrollmentScope), String> {
     let b64 = base64::engine::general_purpose::STANDARD;
     let public_key = b64
         .decode(public_key_b64)
@@ -300,7 +565,7 @@ async fn enroll(
     };
     let os_family: String = facts.os_family.chars().take(32).collect();
 
-    let result: anyhow::Result<Result<(Uuid, String), String>> = async {
+    let result = async {
         let mut tx = state.db.begin().await?;
         let row: Option<(Uuid, Uuid, Option<Uuid>, String, bool)> = sqlx::query_as(
             "SELECT t.id, t.organization_id, t.site_id, o.name,
@@ -353,7 +618,10 @@ async fn enroll(
             .record(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Ok((device_id, org_name)))
+        Ok::<_, anyhow::Error>(Ok((device_id, org_name, EnrollmentScope {
+            organization_id: org_id,
+            site_id,
+        })))
     }
     .await;
     result.map_err(|e| format!("internal error: {e:#}"))?
@@ -365,38 +633,63 @@ pub fn fingerprint(public_key: &[u8]) -> String {
 }
 
 enum AuthResult {
-    Ok { hostname: String, key: Vec<u8> },
+    Ok {
+        hostname: String,
+        key: Vec<u8>,
+        organization_id: Uuid,
+        enrollment_scope: Option<EnrollmentScope>,
+    },
     Revoked,
     Failed,
 }
 
+#[derive(sqlx::FromRow)]
+struct DeviceCredential {
+    public_key: Vec<u8>,
+    active: bool,
+    hostname: String,
+    organization_id: Uuid,
+    enrollment_org: Option<Uuid>,
+    enrollment_site: Option<Uuid>,
+}
+
 async fn authenticate(
     state: &Shared,
-    nonce: &[u8],
     device_id: Uuid,
+    message: &[u8],
     signature_b64: &str,
 ) -> anyhow::Result<AuthResult> {
     let Ok(signature) = base64::engine::general_purpose::STANDARD.decode(signature_b64) else {
         return Ok(AuthResult::Failed);
     };
-    let creds: Vec<(Vec<u8>, bool, String)> = sqlx::query_as(
-        "SELECT c.public_key, c.revoked_at IS NULL AND d.retired_at IS NULL, d.hostname
+    // A device can move sites. Only the original enrollment token identifies its enrollment scope.
+    let creds = sqlx::query_as::<_, DeviceCredential>(
+        "SELECT c.public_key, (c.revoked_at IS NULL AND d.retired_at IS NULL) AS active, d.hostname,
+                d.organization_id, t.organization_id AS enrollment_org, t.site_id AS enrollment_site
            FROM device_credentials c JOIN devices d ON d.id = c.device_id
+           LEFT JOIN enrollment_tokens t ON t.id = d.enrolled_via AND t.organization_id = d.organization_id
           WHERE c.device_id = $1",
     )
     .bind(device_id)
     .fetch_all(&state.db)
     .await?;
-    let message = auth::auth_message(nonce, device_id);
     // Only a key that actually signed this nonce decides the answer, so "revoked" is never
     // disclosed to someone who cannot prove possession of that key.
-    for (key, active, hostname) in creds {
-        if UnparsedPublicKey::new(&ED25519, &key)
-            .verify(&message, &signature)
+    for cred in creds {
+        if UnparsedPublicKey::new(&ED25519, &cred.public_key)
+            .verify(message, &signature)
             .is_ok()
         {
-            return Ok(if active {
-                AuthResult::Ok { hostname, key }
+            return Ok(if cred.active {
+                AuthResult::Ok {
+                    hostname: cred.hostname,
+                    key: cred.public_key,
+                    organization_id: cred.organization_id,
+                    enrollment_scope: cred.enrollment_org.map(|organization_id| EnrollmentScope {
+                        organization_id,
+                        site_id: cred.enrollment_site,
+                    }),
+                }
             } else {
                 AuthResult::Revoked
             });
@@ -411,10 +704,13 @@ async fn connected(
     sink: &mut Sink,
     stream: &mut Stream,
     device_id: Uuid,
+    organization_id: Uuid,
+    enrollment_scope: Option<EnrollmentScope>,
     hostname: String,
     key: Vec<u8>,
     agent_version: String,
     physical_console_check: bool,
+    capabilities: Vec<String>,
     ip: String,
 ) -> anyhow::Result<()> {
     // Ordered before any await: if this device connects again while this connection is
@@ -431,6 +727,8 @@ async fn connected(
         &ServerMsg::Welcome {
             device_id,
             heartbeat_secs: state.config.heartbeat_secs,
+            organization_id: Some(organization_id),
+            enrollment_scope,
         },
     )
     .await?;
@@ -454,6 +752,11 @@ async fn connected(
             tx,
             close: close.clone(),
             physical_console_check,
+            capabilities: capabilities
+                .into_iter()
+                .take(32)
+                .map(|c| c.chars().take(64).collect())
+                .collect(),
         },
     );
     if !registered {
@@ -556,7 +859,9 @@ async fn connected_loop(
                     Ok(m) => m,
                     Err(e) => {
                         let _ = refuse(sink, RefusalCode::BadMessage, "malformed message").await;
-                        anyhow::bail!("malformed agent message: {e}");
+                        // serde error text can contain part of the original frame.
+                        // Terminal contents must not enter disconnect audit or logs.
+                        anyhow::bail!("malformed agent message at line {}, column {}", e.line(), e.column());
                     }
                 };
                 on_message(state, sink, device_id, conn_id, hostname, msg).await?;
@@ -593,6 +898,26 @@ async fn on_message(
                 .registry
                 .physical_console_status(device_id, conn_id, request_id, observed);
         }
+        AgentMsg::BackgroundTerminalPolicyStatus {
+            request_id,
+            policy,
+            agent_account,
+        } => {
+            state.registry.background_terminal_policy_status(
+                device_id,
+                conn_id,
+                request_id,
+                policy,
+                agent_account,
+            );
+        }
+        AgentMsg::BackgroundTerminal { session_id, event } => {
+            if state.registry.current_conn(device_id) == Some(conn_id) {
+                state
+                    .terminal_sessions
+                    .agent_event(device_id, conn_id, session_id, event);
+            }
+        }
         AgentMsg::Job(report) => {
             let job_id = report.job_id;
             // Any storage failure propagates and drops the connection without an ack; the
@@ -606,7 +931,17 @@ async fn on_message(
                 .execute(&state.db)
                 .await?;
         }
-        AgentMsg::Enroll { .. } | AgentMsg::Authenticate { .. } => {
+        AgentMsg::TrustRequest { after } => {
+            let versions = crate::trust::chain_after(&state.db, after).await?;
+            if !versions.is_empty() || after.is_none() {
+                send(sink, &ServerMsg::TrustUpdate { versions }).await?;
+            }
+        }
+        AgentMsg::Enroll { .. }
+        | AgentMsg::Authenticate { .. }
+        | AgentMsg::AgentUpdatePolicyRequest { .. }
+        | AgentMsg::AgentUpdateBundleRequest { .. }
+        | AgentMsg::AgentUpdateBundleAccept { .. } => {
             let _ = refuse(sink, RefusalCode::BadMessage, "already authenticated").await;
             anyhow::bail!("handshake message on an authenticated connection");
         }

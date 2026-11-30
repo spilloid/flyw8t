@@ -16,6 +16,7 @@ pub struct PageCtx {
     pub now: OffsetDateTime,
     pub can_run: bool,
     pub is_admin: bool,
+    pub can_view_device_activity: bool,
     pub can_enroll: bool,
     pub can_support: bool,
     /// May start sessions that include remote control (ADR-0012).
@@ -26,6 +27,8 @@ pub struct PageCtx {
     pub can_retire: bool,
     /// May read the script library.
     pub can_view_scripts: bool,
+    /// May run approved scripts on scoped devices.
+    pub can_run_scripts: bool,
     pub flash: Option<Flash>,
     /// The server's own version, shown in the frame.
     pub version: &'static str,
@@ -82,6 +85,7 @@ pub struct NetworkCollector {
     pub revoked_at: Option<OffsetDateTime>,
     pub version: Option<String>,
     pub portglass_fingerprint: Option<String>,
+    pub access_device_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,6 +325,26 @@ pub struct DeviceDetail {
     pub sites: Vec<OrgRef>,
     /// Custom fields as they resolve for this device (secrets masked).
     pub fields: Vec<ResolvedField>,
+    #[serde(skip)]
+    pub agent_update_policy: AgentUpdatePolicy,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgentUpdatePolicy {
+    pub organization_enabled: bool,
+    pub device_opted_out: bool,
+}
+
+impl AgentUpdatePolicy {
+    pub fn allows_automatic_updates(self) -> bool {
+        self.organization_enabled && !self.device_opted_out
+    }
+}
+
+pub struct InventorySample {
+    pub received_at: OffsetDateTime,
+    pub memory_used: Option<u8>,
+    pub disk_used: Vec<(String, u8)>,
 }
 
 pub struct DeviceActivityEvent {
@@ -329,6 +353,8 @@ pub struct DeviceActivityEvent {
     pub actor: String,
     pub job: Option<Uuid>,
     pub job_action: Option<String>,
+    pub support_session: Option<Uuid>,
+    pub version_report: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -406,6 +432,8 @@ pub struct OrgSummary {
     pub name: String,
     pub device_count: i64,
     pub sites: Vec<SiteView>,
+    #[serde(skip)]
+    pub automatic_agent_updates: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -692,12 +720,30 @@ pub struct BulkConfirm {
     pub devices: Vec<DeviceRow>,
 }
 
+/// One enrolled Windows device in the script device chooser.
+pub struct ScriptTarget {
+    pub id: Uuid,
+    pub name: String,
+    pub organization: String,
+    pub site: Option<String>,
+    pub connected: bool,
+}
+
+/// Device chosen by the technician for a linked invitation.
+pub struct SupportDevice {
+    pub id: Uuid,
+    pub name: String,
+    pub organization: OrgRef,
+}
+
 /// One attended support session, for the technician.
 #[derive(Debug, Clone, Serialize)]
 pub struct SupportSessionView {
     pub id: Uuid,
     pub created_by: String,
     pub organization: String,
+    #[serde(skip)]
+    pub linked_device: Option<(Uuid, String)>,
     /// The viewer did not create this session (an administrator): they may see its state and
     /// end it, but never attach to its signaling.
     #[serde(skip)]
@@ -921,4 +967,58 @@ pub struct RevisionChanges {
     pub parameters: Option<Vec<DiffRow>>,
     /// The earlier risk class, when it changed.
     pub risk_from: Option<String>,
+}
+
+/// The trust page (ADR-0015): the chain the server holds. Shown for convenience only: under a compromised server
+/// none of it can be relied on, which the page says.
+#[derive(Debug, Clone)]
+pub struct TrustView {
+    pub fingerprint: String,
+    pub deployment: String,
+    pub version: u64,
+    pub head: String,
+    pub rp_id: String,
+    pub origins: Vec<String>,
+    pub threshold: u64,
+    pub signers: Vec<SignerRow>,
+    pub removed: Vec<String>,
+    pub revoked: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignerRow {
+    pub person: String,
+    pub key_id: String,
+    pub kind: String,
+    pub role: String,
+    pub may_approve: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovalRow {
+    pub person: String,
+    pub key_id: String,
+    /// Still verifies under the current trust list.
+    pub valid: bool,
+    pub approved_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApprovalsView {
+    /// Whether a trust list exists yet.
+    pub trusted: bool,
+    pub rows: Vec<ApprovalRow>,
+}
+
+/// An approved revision that could run on a device.
+#[derive(Debug, Clone)]
+pub struct RunOption {
+    pub script_id: uuid::Uuid,
+    pub number: i32,
+    pub name: String,
+    pub risk: String,
+    /// Parameters asked at run time: name and prompt.
+    pub asks: Vec<(String, Option<String>)>,
+    /// Why it cannot run here, if it cannot.
+    pub blocked: Option<String>,
 }

@@ -1,8 +1,41 @@
 //! `flyw8t-helper.exe`: run by the person being helped, from the support page's download.
 //! Installs nothing and stores nothing; it exits when the session ends (ADR-0012).
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use flyw8t_helper::{launch_from_file_name, Consent, ConsentRequest, Outcome};
 use std::sync::Arc;
+
+#[cfg(any(
+    all(test, feature = "native-capture-test"),
+    all(windows, feature = "native-window-media")
+))]
+mod capture_layout;
+#[cfg(any(
+    all(test, feature = "native-encoder-test"),
+    all(windows, feature = "native-window-media")
+))]
+mod encoder_formats;
+#[cfg(all(
+    windows,
+    any(
+        feature = "native-window-media",
+        all(test, feature = "native-capture-test")
+    )
+))]
+mod windows_capture;
+#[cfg(all(
+    windows,
+    any(
+        feature = "native-window-media",
+        all(test, feature = "native-encoder-test")
+    )
+))]
+mod windows_encoder;
+#[cfg(windows)]
+mod windows_surface;
+#[cfg(all(windows, feature = "native-window-media"))]
+mod windows_video;
 
 fn main() {
     let name = std::env::current_exe()
@@ -22,12 +55,22 @@ fn main() {
         Ok(rt) => rt,
         Err(e) => return notify(&format!("The flyw8t helper could not start: {e}")),
     };
-    let message = match rt.block_on(flyw8t_helper::run(&launch, Arc::new(Dialog::default()))) {
-        Ok(Outcome::Declined) => "You declined. Nothing was shared.".to_string(),
+    let consent = Arc::new(Dialog::default());
+    #[cfg(not(all(windows, feature = "native-window-media")))]
+    let outcome = rt.block_on(flyw8t_helper::run(&launch, consent));
+    #[cfg(all(windows, feature = "native-window-media"))]
+    let outcome = rt.block_on(flyw8t_helper::run_window_video(&launch, consent));
+    let message = match outcome {
+        Ok(Outcome::Declined) => "Support ended before sharing began.".to_string(),
         Ok(Outcome::Ended { label, .. }) => format!("The support session has ended: {label}."),
         Ok(Outcome::Lost) => {
             "The connection to the support server was lost, so the helper stopped.".to_string()
         }
+        Ok(Outcome::ControlContextEnded) => {
+            "The helper ended support because the selected window or desktop changed.".to_string()
+        }
+        #[cfg(all(windows, feature = "native-window-media"))]
+        Ok(Outcome::StoppedLocally) => "You stopped window sharing from the helper.".to_string(),
         Err(e) => format!("The flyw8t helper could not connect: {e:#}."),
     };
     notify(&message);
@@ -38,20 +81,64 @@ fn main() {
 struct Dialog {
     #[cfg(windows)]
     open: windows::Open,
+    #[cfg(windows)]
+    surface: std::sync::Mutex<Option<Arc<windows_surface::Surface>>>,
 }
 
 impl Consent for Dialog {
     fn ask(&self, r: &ConsentRequest) -> bool {
+        #[cfg(windows)]
+        if r.control {
+            let Some(surface) = windows_surface::Surface::foreground() else {
+                return false;
+            };
+            let (window, executable) = surface.label();
+            #[cfg(all(windows, feature = "native-window-media"))]
+            let mut r = r.clone();
+            #[cfg(all(windows, feature = "native-window-media"))]
+            {
+                r.control = false;
+            }
+            let (title, text) = r.dialog_for_window(window, executable);
+            #[cfg(all(windows, feature = "native-window-media"))]
+            let text = format!(
+                "To stop window sharing, press Ctrl+Alt+Shift+S. Large windows share a centered area up to 1280 × 720.\n\n{text}"
+            );
+            return self.open.ask_yes_no(&title, &text)
+                && surface.wait_for_focus()
+                && self.surface.lock().is_ok_and(|mut selection| {
+                    *selection = Some(Arc::new(surface));
+                    true
+                });
+        }
+
         let (title, text) = r.dialog();
         #[cfg(windows)]
         return self.open.ask_yes_no(&title, &text);
         #[cfg(not(windows))]
-        return ask_yes_no(&title, &text);
+        return !r.control && ask_yes_no(&title, &text);
     }
 
     fn cancel(&self) {
         #[cfg(windows)]
-        self.open.cancel();
+        {
+            self.open.cancel();
+            if let Ok(mut surface) = self.surface.lock() {
+                surface.take();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn control_context_current(&self) -> bool {
+        self.surface.lock().is_ok_and(|mut selection| {
+            if selection.as_ref().is_some_and(|surface| surface.current()) {
+                true
+            } else {
+                selection.take();
+                false
+            }
+        })
     }
 }
 
@@ -120,6 +207,13 @@ mod windows {
                 unsafe { EnumThreadWindows(id, Some(answer_no), 0) };
                 std::thread::sleep(Duration::from_millis(50));
             });
+        }
+    }
+
+    impl Open {
+        #[cfg(feature = "native-window-media")]
+        pub(crate) fn cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
         }
     }
 

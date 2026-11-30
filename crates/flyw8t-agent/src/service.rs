@@ -4,15 +4,17 @@ use anyhow::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use windows_service::service::{
     Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
-    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType, SessionChangeReason,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::{Foundation::LocalFree, UI::Shell::CommandLineToArgvW};
@@ -124,13 +126,23 @@ pub fn install(state_dir: &std::path::Path, source: impl std::io::Read) -> Resul
 pub fn resume_installation() -> Result<()> {
     let exe = install_path()?;
     let state_dir = crate::config::default_state_dir()?;
+    let service = open_standard_service(&exe, &state_dir, ServiceAccess::CHANGE_CONFIG)?;
+    match service.query_status()?.current_state {
+        ServiceState::Stopped => configure_and_start(&service),
+        ServiceState::StartPending | ServiceState::Running => Ok(()),
+        _ => anyhow::bail!("the {SERVICE_NAME} service is busy or paused; check Windows Services"),
+    }
+}
+
+pub(crate) fn open_standard_service(
+    exe: &std::path::Path,
+    state_dir: &std::path::Path,
+    extra: ServiceAccess,
+) -> Result<Service> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
         SERVICE_NAME,
-        ServiceAccess::QUERY_CONFIG
-            | ServiceAccess::QUERY_STATUS
-            | ServiceAccess::CHANGE_CONFIG
-            | ServiceAccess::START,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START | extra,
     )?;
     let config = service.query_config()?;
     let expected = [
@@ -152,11 +164,7 @@ pub fn resume_installation() -> Result<()> {
     );
     crate::winsec::check_tree(exe.parent().context("install path has no folder")?, true)?;
     anyhow::ensure!(exe.is_file(), "the installed agent executable is missing");
-    match service.query_status()?.current_state {
-        ServiceState::Stopped => configure_and_start(&service),
-        ServiceState::StartPending | ServiceState::Running => Ok(()),
-        _ => anyhow::bail!("the {SERVICE_NAME} service is busy or paused; check Windows Services"),
-    }
+    Ok(service)
 }
 
 fn matches_command_line(command: &OsStr, expected: &[&OsStr]) -> Result<bool> {
@@ -199,6 +207,10 @@ fn configure_and_start(service: &Service) -> Result<()> {
     })?;
     // Also when the service stops itself with an error (exit code 1), not only when it crashes.
     service.set_failure_actions_on_non_crash_failures(true)?;
+    start_registered_service(service)
+}
+
+pub(crate) fn start_registered_service(service: &Service) -> Result<()> {
     match service.start::<OsString>(&[]) {
         Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1056) => Ok(()),
         result => result.context("starting the service"),
@@ -246,6 +258,11 @@ pub fn run_dispatcher(state_dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn in_dispatcher() -> bool {
+    STATE_DIR.get().is_some()
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_args: Vec<OsString>) {
@@ -257,28 +274,36 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> Result<()> {
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
+    let status_handle = Arc::new(OnceLock::<ServiceStatusHandle>::new());
+    let stop_status = Arc::clone(&status_handle);
     let handle = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            if let Some(handle) = stop_status.get() {
+                if let Err(error) = handle.set_service_status(service_status(
+                    ServiceState::StopPending,
+                    ServiceControlAccept::empty(),
+                    0,
+                )) {
+                    tracing::warn!(%error, "could not report that the Windows agent is stopping");
+                }
+            }
             stop.cancel();
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::SessionChange(change) => {
+            if matches!(
+                change.reason,
+                SessionChangeReason::SessionLogoff | SessionChangeReason::SessionTerminate
+            ) {
+                crate::terminal::note_windows_logoff(change.notification.session_id);
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let status = |state, accept, code| ServiceStatus {
-        service_type: ServiceType::OWN_PROCESS,
-        current_state: state,
-        controls_accepted: accept,
-        exit_code: ServiceExitCode::Win32(code),
-        checkpoint: u32::from(state == ServiceState::StartPending),
-        wait_hint: if state == ServiceState::StartPending {
-            Duration::from_secs(30)
-        } else {
-            Duration::ZERO
-        },
-        process_id: None,
-    };
-    handle.set_service_status(status(
+    status_handle.set(handle).expect("new status handle slot");
+    handle.set_service_status(service_status(
         ServiceState::StartPending,
         ServiceControlAccept::empty(),
         0,
@@ -295,9 +320,11 @@ fn run_service() -> Result<()> {
                 };
                 let cfg = crate::AgentConfig::load(&state_dir)?;
                 let agent = crate::Agent::new(cfg)?;
-                handle.set_service_status(status(
+                handle.set_service_status(service_status(
                     ServiceState::Running,
-                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    ServiceControlAccept::STOP
+                        | ServiceControlAccept::SHUTDOWN
+                        | ServiceControlAccept::SESSION_CHANGE,
                     0,
                 ))?;
                 agent.run(shutdown).await.map_err(anyhow::Error::from)
@@ -307,10 +334,30 @@ fn run_service() -> Result<()> {
     // reported the same way and will fail again on restart, visibly, in the agent's log
     // (`logs\agent.log` in the state directory). A crash shows in the System event log (7031).
     let code = if result.is_ok() { 0 } else { 1 };
-    handle.set_service_status(status(
+    handle.set_service_status(service_status(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         code,
     ))?;
     result
+}
+
+fn service_status(state: ServiceState, accept: ServiceControlAccept, code: u32) -> ServiceStatus {
+    let pending = matches!(
+        state,
+        ServiceState::StartPending | ServiceState::StopPending
+    );
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: ServiceExitCode::Win32(code),
+        checkpoint: u32::from(pending),
+        wait_hint: if pending {
+            Duration::from_secs(30)
+        } else {
+            Duration::ZERO
+        },
+        process_id: None,
+    }
 }

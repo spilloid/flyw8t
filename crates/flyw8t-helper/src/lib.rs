@@ -16,6 +16,13 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(feature = "native-media-test")]
+mod media;
+#[cfg(feature = "native-media-test")]
+pub use media::SyntheticVideo;
+#[cfg(all(windows, feature = "native-window-media"))]
+pub use media::WindowVideo;
+
 /// What the helper's own file name says: `flyw8t-helper-<token>.<base64url(server URL)>.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -207,13 +214,36 @@ impl ConsentRequest {
         } else {
             "see your screen"
         };
+        self.dialog_text(what, "")
+    }
+
+    /// Names the local window before asking the participant to grant access.
+    #[cfg(windows)]
+    pub fn dialog_for_window(&self, title: &str, executable: &str) -> (String, String) {
+        let title = shown(title, 160);
+        let executable = shown(executable, 80);
+        let what = if self.control {
+            "view and control the selected window"
+        } else {
+            "view the selected window"
+        };
+        self.dialog_text(
+            what,
+            &format!(
+                "\n\nSelected window: {title}\nApplication: {executable}\n\n\
+                 Keep this window in front. Changing windows ends this session."
+            ),
+        )
+    }
+
+    fn dialog_text(&self, what: &str, scope: &str) -> (String, String) {
         let org = if self.organization.is_empty() {
             String::new()
         } else {
             format!("\nOrganization: {}", self.organization)
         };
         let text = format!(
-            "The server {host} asks to {what}.\n\n\
+            "The server {host} asks to {what}.{scope}\n\n\
              Only allow it if you were expecting help from {host}.\n\n\
              The server says the technician is:\n\
              {name} ({email}){org}\n\n\
@@ -234,6 +264,11 @@ pub trait Consent: Send + Sync + 'static {
     /// The session ended while the question was open: take it away. `ask` may then return
     /// anything; its answer is ignored.
     fn cancel(&self) {}
+    /// Checks whether the locally approved context still stands. The native UI
+    /// binds this to its selected window. This hook does not authorize input.
+    fn control_context_current(&self) -> bool {
+        true
+    }
 }
 
 /// How a helper session finished.
@@ -245,12 +280,20 @@ pub enum Outcome {
     Ended { state: String, label: String },
     /// The connection to the server was lost; the helper stopped everything.
     Lost,
+    /// The participant's approved window or interactive desktop changed.
+    ControlContextEnded,
+    /// The participant stopped the approved window preview using the local hotkey.
+    #[cfg(all(windows, feature = "native-window-media"))]
+    StoppedLocally,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ServerMsg {
     Hello {
+        #[cfg(feature = "native-media-test")]
+        #[serde(default)]
+        session_id: Option<uuid::Uuid>,
         technician_name: String,
         technician_email: String,
         organization: String,
@@ -261,6 +304,10 @@ enum ServerMsg {
     Ended {
         state: String,
         label: String,
+    },
+    #[cfg(feature = "native-media-test")]
+    Signal {
+        data: media::Signal,
     },
     #[serde(other)]
     Other,
@@ -281,6 +328,47 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>> {
 
 /// Pair with the server, ask the person, and follow the session until it ends.
 pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> {
+    pair(
+        launch,
+        consent,
+        #[cfg(feature = "native-media-test")]
+        None,
+    )
+    .await
+}
+
+/// Exercise native, read-only WebRTC with synthetic pixels against a loopback test server.
+#[cfg(feature = "native-media-test")]
+pub async fn run_synthetic_video(
+    launch: &Launch,
+    consent: Arc<dyn Consent>,
+    video: SyntheticVideo,
+) -> Result<Outcome> {
+    launch.check()?;
+    if !launch.server_url.starts_with("http://") {
+        bail!("synthetic native media requires a plaintext loopback fixture");
+    }
+    pair(launch, consent, Some(media::Video::synthetic(video))).await
+}
+
+/// Show the named-window preview in the technician's existing authenticated browser session.
+#[cfg(all(windows, feature = "native-window-media"))]
+pub async fn run_window_video(launch: &Launch, window: Arc<impl WindowVideo>) -> Result<Outcome> {
+    let result = pair(
+        launch,
+        window.clone(),
+        Some(media::Video::Window(window.clone())),
+    )
+    .await;
+    window.cancel();
+    result
+}
+
+async fn pair(
+    launch: &Launch,
+    consent: Arc<dyn Consent>,
+    #[cfg(feature = "native-media-test")] video: Option<media::Video>,
+) -> Result<Outcome> {
     launch.check()?;
     let mut request = launch
         .socket_url()
@@ -306,22 +394,30 @@ pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> 
     let mut incoming = messages(rx);
 
     // The server introduces the session first.
+    #[cfg(feature = "native-media-test")]
+    let media_session;
     let hello = loop {
         match incoming.next().await {
             Some(ServerMsg::Hello {
+                #[cfg(feature = "native-media-test")]
+                session_id,
                 technician_name,
                 technician_email,
                 organization,
                 capabilities,
                 ..
             }) => {
+                #[cfg(feature = "native-media-test")]
+                {
+                    media_session = session_id;
+                }
                 break ConsentRequest {
                     technician_name: shown(&technician_name, 80),
                     technician_email: shown(&technician_email, 120),
                     organization: shown(&organization, 80),
                     server_host: launch.server_host().to_string(),
                     control: capabilities.iter().any(|c| c == "control_input"),
-                }
+                };
             }
             Some(ServerMsg::Ended { state, label }) => return Ok(Outcome::Ended { state, label }),
             Some(_) => continue,
@@ -343,21 +439,66 @@ pub async fn run(launch: &Launch, consent: Arc<dyn Consent>) -> Result<Outcome> 
             return Ok(outcome);
         }
     };
-    let answer = if allowed { "approve" } else { "decline" };
+    let context_ended = allowed && hello.control && !consent.control_context_current();
+    #[cfg(all(windows, feature = "native-window-media"))]
+    let window_preview = matches!(&video, Some(media::Video::Window(_)));
+    #[cfg(not(all(windows, feature = "native-window-media")))]
+    let window_preview = false;
+    let answer = if allowed && !context_ended && window_preview && hello.control {
+        "approve_window_view"
+    } else if allowed && !context_ended && !window_preview {
+        "approve"
+    } else {
+        "decline"
+    };
     tx.send(Message::text(json!({ "type": answer }).to_string()))
         .await
         .context("sending the answer")?;
-    if !allowed {
+    if answer == "decline" {
         let _ = tx.close().await;
-        return Ok(Outcome::Declined);
+        return Ok(if context_ended {
+            Outcome::ControlContextEnded
+        } else {
+            Outcome::Declined
+        });
     }
 
-    // Allowed. Media and input arrive in later steps; until then, follow the session.
+    #[cfg(feature = "native-media-test")]
+    if let Some(video) = video {
+        anyhow::ensure!(
+            hello.control,
+            "native media requires attended helper consent"
+        );
+        let session = media_session.context("the server did not identify the media session")?;
+        return media::follow(&mut incoming, &mut tx, consent.as_ref(), session, video).await;
+    }
+
+    let outcome = follow_session(&mut incoming, hello.control, consent.as_ref()).await;
+    if outcome == Outcome::ControlContextEnded {
+        let _ = tokio::time::timeout(Duration::from_millis(250), tx.close()).await;
+    }
+    Ok(outcome)
+}
+
+async fn follow_session<S>(incoming: &mut S, control: bool, consent: &dyn Consent) -> Outcome
+where
+    S: futures_util::Stream<Item = ServerMsg> + Unpin,
+{
+    let mut window_check = tokio::time::interval(Duration::from_millis(125));
+    window_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        match incoming.next().await {
-            Some(ServerMsg::Ended { state, label }) => return Ok(Outcome::Ended { state, label }),
-            Some(_) => {}
-            None => return Ok(Outcome::Lost),
+        tokio::select! {
+            biased;
+            _ = window_check.tick(), if control => {
+                if !consent.control_context_current() {
+                    return Outcome::ControlContextEnded;
+                }
+            }
+            message = incoming.next() => match message {
+                Some(ServerMsg::Ended { state, label }) => return Outcome::Ended { state, label },
+                Some(_) => {}
+                None => return Outcome::Lost,
+            },
         }
     }
 }
@@ -427,6 +568,47 @@ pub fn file_name_for(token: &str, server_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LocalControl(AtomicBool);
+
+    impl Consent for LocalControl {
+        fn ask(&self, _: &ConsentRequest) -> bool {
+            true
+        }
+
+        fn control_context_current(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_helper_stops_after_the_native_window_is_revoked() {
+        let consent = LocalControl(AtomicBool::new(true));
+        let mut incoming = futures_util::stream::pending();
+        let running = follow_session(&mut incoming, true, &consent);
+        let (outcome, _) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), running),
+            async {
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                consent.0.store(false, Ordering::SeqCst);
+            }
+        );
+        assert_eq!(outcome.unwrap(), Outcome::ControlContextEnded);
+    }
+
+    #[tokio::test]
+    async fn unavailable_window_context_does_not_affect_view_only_sessions() {
+        let consent = LocalControl(AtomicBool::new(false));
+        let mut end = futures_util::stream::iter([ServerMsg::Ended {
+            state: "revoked".into(),
+            label: "ended".into(),
+        }]);
+        assert!(matches!(
+            follow_session(&mut end, false, &consent).await,
+            Outcome::Ended { .. }
+        ));
+    }
 
     #[test]
     fn reads_token_and_server_from_its_name() {
@@ -529,6 +711,23 @@ mod tests {
         );
         // The server's words come after the server line, on lines of their own.
         assert!(text.lines().any(|l| l.starts_with("Contoso IT Server:")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_consent_names_the_requested_access() {
+        let mut request = ConsentRequest {
+            technician_name: "Example Technician".into(),
+            technician_email: "tech@example.test".into(),
+            organization: String::new(),
+            server_host: "support.example.test".into(),
+            control: false,
+        };
+        let (_, view) = request.dialog_for_window("Inventory", "inventory.exe");
+        assert!(view.contains("asks to view the selected window."));
+        request.control = true;
+        let (_, control) = request.dialog_for_window("Inventory", "inventory.exe");
+        assert!(control.contains("asks to view and control the selected window."));
     }
 
     #[tokio::test]

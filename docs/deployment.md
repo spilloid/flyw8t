@@ -70,7 +70,8 @@ Everything else is the console and may sit behind the proxy. Keep `/metrics` off
 | `FLYW8T_TLS_CERT`, `FLYW8T_TLS_KEY` | together | — | PEM chain and key for native TLS |
 | `FLYW8T_BOOTSTRAP_ADMIN_EMAIL`, `…_PASSWORD` | together | — | first administrator, created only while no users exist; password ≥ 12 characters |
 | `FLYW8T_REQUIRE_MFA` | no | `true` | every console user sets up two-step verification (TOTP) before reaching the console; `false` makes it optional per user |
-| `FLYW8T_HELPER_PATH` | no | — | the signed `flyw8t-helper.exe` offered to participants of remote-control sessions (ADR-0012). Without it, control sessions say the helper is not available; screen viewing is unaffected |
+| `FLYW8T_HELPER_PATH` | no | — | path to the signed `flyw8t-helper.exe` for Windows helper pairing (ADR-0012). The server offers control invitations only while this path points to a regular, nonempty file. Screen-share invitations remain available |
+| `FLYW8T_PILOT_WINDOWS_AGENT_FILE`, `FLYW8T_PILOT_WINDOWS_AGENT_SHA256` | together | published release | Read-only Windows agent file and exact SHA-256 for an isolated pre-publication console. Use the publisher-verified artifact for the same server version. |
 | `FLYW8T_FIELD_KEY` | no | (none) | 32 random bytes, base64 (`openssl rand -base64 32`), encrypting secret custom-field values at rest (AES-256-GCM). Without it, secret fields can be defined but no secret value can be stored. **Back it up with the database**: a lost key makes stored secrets unreadable. There is no rotation yet |
 | `FLYW8T_SCRIPT_CHECKS` | no | `on` | check script syntax on save with the languages' own parsers, found on `PATH`: `pwsh` (PowerShell 7; on Windows also Windows PowerShell), `bash`, `python3`. Each that is missing is reported on the script page as "not checked". None of them runs the script. `off` turns all of them off. The checkers do not yet run without network access or as a separate identity. PowerShell's parser can look up modules, assemblies and types while parsing; scripts that look like they might make it do so are not given to it, but that screen is a heuristic. If the server runs under an identity with network credentials (a domain account on Windows), run it where it has no outbound access, or set this to `off` |
 | `FLYW8T_TRUSTED_PROXIES` | no | (none) | comma-separated addresses or `addr/prefix` ranges of reverse proxies whose forwarded client address is believed (the Compose tunnel is `172.29.0.10`). Empty: the socket address is used and forwarding headers are ignored, so a client cannot choose its own address |
@@ -102,6 +103,8 @@ Flyw8t-Setup-x64.exe --quiet
 
 `/quiet` is equivalent. Setup enrolls the device, copies the original agent executable to Program Files, and starts the `flyw8t-agent` service. Quiet setup runs without dialogs, an elevation prompt, or a restart. It writes status to stdout and errors to stderr and waits for Windows to report that the service is running. Confirm check-in in the console. Retrying with the same package preserves the existing device identity and site. Setup can resume a stopped or missing service without consuming another enrollment use.
 
+If quiet setup finds a running service already enrolled with the same console, it returns success with the installed executable still in place. Apply the signed agent upgrade to an existing installation before relying on the new bundle's minimum version. On the upgraded agent's first authenticated check-in with a 0.3.0 or newer console, the console can supply the scope of the original enrollment token. Verify the recovered scope with `flyw8t-agent status --json`, then confirm the result in Intune. If the console no longer has that token record, the scope stays unknown and Intune leaves the device undetected.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | Windows reports that the agent service is running, including an existing enrollment for the same console. |
@@ -109,10 +112,12 @@ Flyw8t-Setup-x64.exe --quiet
 | `87` | The executable is missing a usable enrollment package. |
 | `740` | Setup needs a process that already has administrator rights. |
 
-- For **Intune**, package the EXE as a Win32 app, use the quiet install command, and set install behavior to **System**. For detection, check that the `flyw8t-agent` service is registered and the installed EXE exists in `%ProgramFiles%\flyw8t`. The installed `flyw8t-agent.exe service uninstall` command removes the service and retains the endpoint identity for recovery. [Microsoft Intune Win32 apps](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
+- For **Intune**, select the site, validity, and device count, then choose **Download Intune bundle**. Extract the ZIP, upload **Flyw8t-Setup-x64.intunewin** as a Windows app (Win32), and use the commands and settings in **README.txt**. Use the included **Detect-Flyw8t.ps1** as the custom detection rule and run it in the 64-bit context. The script verifies the standard LocalSystem service registration, timestamped agent signature, minimum version, and the enrollment scope selected for the package. It can detect a stopped service with a valid local installation. Uninstall removes the service and retains the endpoint identity for recovery. Treat the bundle as an enrollment credential. Download a fresh bundle when enrolling new devices after the token expires or runs out of uses. [Microsoft Intune Win32 apps](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
 - For **Group Policy**, run the EXE and its quiet argument from a computer startup script with access to the package. Capture its exit code in the deployment log.
 
 The site-specific download is an unsigned package containing the original signed agent and the enrollment credential. Use the copy issued by your console. If endpoint policy requires a signed installer, use the signed agent with the separate enrollment commands below.
+
+`flyw8t-agent status --json` reports the binary version, device ID, console URL, and the organization and site IDs recorded at enrollment. It reads local state and can run while the service is active. A null `enrollment_scope` means the agent has no enrollment scope on record. A recorded scope with a null `site_id` means the console enrolled the PC without a site. For site assignments that change after enrollment, check the current assignment in the console.
 
 For a development build:
 
