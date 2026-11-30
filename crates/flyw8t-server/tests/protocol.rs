@@ -1242,6 +1242,12 @@ async fn physical_console_check_uses_the_enrolled_connection_and_audits_the_repl
     )
     .await;
     drop(legacy);
+    current
+        .send(&AgentMsg::PhysicalConsoleStatus {
+            request_id: Uuid::new_v4(),
+            state: PhysicalConsoleState::NoConsole,
+        })
+        .await;
     let (_, served) = tokio::join!(
         async {
             let ServerMsg::CheckPhysicalConsole { request_id } = next(&mut current.ws).await else {
@@ -1260,28 +1266,159 @@ async fn physical_console_check_uses_the_enrolled_connection_and_audits_the_repl
                     state: PhysicalConsoleState::ActiveConsole,
                 })
                 .await;
+            current
+                .send(&AgentMsg::PhysicalConsoleStatus {
+                    request_id,
+                    state: PhysicalConsoleState::NoConsole,
+                })
+                .await;
         },
         admin.post(&server, &path, &[])
     );
     assert_eq!(served.status, StatusCode::OK, "{}", served.body);
     assert!(served.body.contains("signed in"));
+    let (_, lost) = tokio::join!(
+        async {
+            assert!(matches!(
+                next(&mut current.ws).await,
+                ServerMsg::CheckPhysicalConsole { .. }
+            ));
+            current.ws.close(None).await.unwrap();
+        },
+        admin.post(&server, &path, &[])
+    );
+    assert_eq!(lost.status, StatusCode::OK, "{}", lost.body);
+
     let audited: Vec<(String, String)> = sqlx::query_as(
         "SELECT detail->>'request_id', COALESCE(detail->>'status','requested')
          FROM audit_events WHERE organization_id=$1 AND target_id=$2
            AND action IN ('device.physical_console.requested','device.physical_console.result') ORDER BY id",
     ).bind(org).bind(device).fetch_all(&server.state.db).await.unwrap();
-    assert_eq!(audited.len(), 4);
+    assert_eq!(audited.len(), 6);
     assert_eq!(audited[0].0, audited[1].0);
     assert_eq!(audited[2].0, audited[3].0);
+    assert_eq!(audited[4].0, audited[5].0);
     assert_ne!(audited[0].0, audited[2].0);
+    assert_ne!(audited[2].0, audited[4].0);
     assert_eq!(
         audited
             .iter()
             .map(|(_, outcome)| outcome.as_str())
             .collect::<Vec<_>>(),
-        ["requested", "unsupported", "requested", "active_console"]
+        [
+            "requested",
+            "unsupported",
+            "requested",
+            "active_console",
+            "requested",
+            "not_connected",
+        ]
     );
-    drop(current);
+    let activity = admin
+        .get(&server, &format!("/devices/{device}/activity"))
+        .await;
+    assert_eq!(activity.status, StatusCode::OK);
+    assert_eq!(
+        activity
+            .body
+            .matches("Agent reported a signed-in user at the physical console")
+            .count(),
+        1
+    );
+    assert!(activity
+        .body
+        .contains("Physical console status unconfirmed"));
+    assert!(!activity.body.contains("Agent reported no physical console"));
+    assert!(!activity.body.contains("Linked screen share connected"));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn physical_console_reply_is_unconfirmed_if_agent_disconnects_during_reauthorization() {
+    use axum::http::StatusCode;
+    use flyw8t_protocol::PhysicalConsoleState;
+
+    let server = start_fresh().await;
+    let (admin, org, agent) = enrolled(&server).await;
+    let device = agent.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let mut current = RawAgent::authenticate_with_capabilities(&server, &agent, true, &[]).await;
+    wait_connected(&server, device).await;
+    let path = format!("/devices/{device}/physical-console/check");
+
+    let (request_id, served) = tokio::join!(
+        async {
+            let ServerMsg::CheckPhysicalConsole { request_id } = next(&mut current.ws).await else {
+                panic!("expected a physical console check");
+            };
+            // The request has already been authorized and sent. Hold the device row only
+            // for the second authorization, which runs after the registry accepts the reply.
+            let mut blocker = server.state.db.begin().await.unwrap();
+            sqlx::query("SELECT id FROM devices WHERE id = $1 FOR UPDATE")
+                .bind(device)
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+            let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+            current
+                .send(&AgentMsg::PhysicalConsoleStatus {
+                    request_id,
+                    state: PhysicalConsoleState::ActiveConsole,
+                })
+                .await;
+            wait_for(
+                "the accepted reply to reach the locked device authorization query",
+                Duration::from_secs(10),
+                || async {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_stat_activity
+                              WHERE datname = current_database()
+                                AND query LIKE 'SELECT d.organization_id, COALESCE(d.display_name, d.hostname)%'
+                                AND $1 = ANY(pg_blocking_pids(pid))
+                         )",
+                    )
+                    .bind(blocker_pid)
+                    .fetch_one(&server.state.db)
+                    .await
+                    .unwrap()
+                },
+            )
+            .await;
+
+            current.ws.close(None).await.unwrap();
+            wait_for(
+                "the reporting agent to unregister before the authorization query can finish",
+                Duration::from_secs(10),
+                || async { server.state.registry.current_conn(device).is_none() },
+            )
+            .await;
+            blocker.rollback().await.unwrap();
+            request_id
+        },
+        admin.post(&server, &path, &[])
+    );
+    assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+    let audited: Vec<(String, String)> = sqlx::query_as(
+        "SELECT detail->>'status', outcome FROM audit_events
+          WHERE organization_id = $1 AND target_id = $2
+            AND action = 'device.physical_console.result' AND detail->>'request_id' = $3",
+    )
+    .bind(org)
+    .bind(device)
+    .bind(request_id.to_string())
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(audited, [("not_connected".into(), "failed".into())]);
     server.stop().await;
 }
 

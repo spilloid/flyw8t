@@ -4,8 +4,10 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- Explain how to interpret a script's exit code and output on its job page instead of displaying an unknown action contract.
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.
 - Build an opt-in Windows helper preview that sends the selected window to the authenticated browser viewer after the participant compares security codes. The helper records view consent and supports local Stop.
+- Allow the signing rehearsal to produce a Windows viewing helper and its post-signing checksum for attended acceptance.
 - Defer automatic Windows agent replacement during accepted jobs and pending, active, or reconnectable terminal sessions.
 - Deliver a configured signed Windows agent release over an authenticated, fleet-policy-checked fetch and record delivery eligibility in Device Activity. The Windows service stages publisher-verified update and fallback files when its release key and exact installed baseline are configured.
 - Import an offline-signed manifest for the exact installed Windows agent with `flyw8t-agent update-trust baseline`. After a verified rollback, the service skips the same release version and digest on later automatic checks.
@@ -20,6 +22,7 @@ All notable changes to flyw8t. Dates are UTC.
 - Opt in a same-site enrolled device as a Network node and choose its pinned PortGlass probe from an asset's management interface. Audit the selected device and destination when handing off to PortGlass.
 - Show the selected network node, interface address and matching probe fingerprint with connection steps supported by the released PortGlass controller.
 - Verify the complete release binary inventory before GitHub publication and check downloaded assets against it.
+- Device Activity shows what the Windows agent reported about the physical console and flags checks that could not confirm its status.
 - Device Activity distinguishes enabled and disabled background terminal policy observations.
 - Require an exact publisher match when verifying signed Windows release executables.
 - Return a device-scoped browser link to the connection options with the `device_terminal_handoff` MCP tool.

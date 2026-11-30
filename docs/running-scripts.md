@@ -63,7 +63,11 @@ The tool refuses if the file you reviewed is not the revision's source. Paste `a
 
 ## 4. Run it
 
-On the Windows device page, choose **Run script**, pick an approved revision, enter its requested values and choose **Start run**. For a non-secret input bound to a custom field, Flyw8t starts at the level specified by the revision and falls back through less specific levels to the field default. A device-level binding looks for device, site, company, and global values in that order. Flyw8t stores the resolved values with the job so later changes to the fields cannot change a queued run.
+From **Scripts**, choose **Run on a device**, search for an enrolled Windows device and select it. Alternatively, open the Windows device page and choose **Run script** in the header, alongside **Terminal** when you have terminal access. These actions require permission to run scripts on an active device. Find the card for the approved script and revision you want, enter its requested values and choose **Start run**. If none are available, use **Browse script library** to review revisions and approvals.
+
+For C0 and C1, the console opens the job page. For C2 and C3, **Sign this run** opens first. Sign the run request as described below and choose **Upload and run** to open the job page. Check **Outcome** for execution and verification, the reported Windows account and any exit code, and **Output** for standard output and error. The page refreshes while the job is in progress. You can return through **Jobs** or the device's **Job history**. An unknown outcome does not establish whether the script ran.
+
+For a non-secret input bound to a custom field, Flyw8t starts at the level specified by the revision and falls back through less specific levels to the field default. A device-level binding looks for device, site, company, and global values in that order. Flyw8t stores the resolved values with the job so later changes to the fields cannot change a queued run.
 
 The installed Windows service normally runs approved scripts as LocalSystem (`NT AUTHORITY\SYSTEM`). A foreground agent uses its own Windows account. The job outcome shows the account class the agent observed on PowerShell's primary token. Older results and unavailable observations carry no account evidence. The result contains only the account class.
 

@@ -295,6 +295,11 @@ pub async fn device_activity(
                          WHEN 'device.agent_update_policy' THEN a.action || '.' || (a.detail->>'to_opted_out')
                          WHEN 'device.agent_update_preflight' THEN a.action || '.' || (a.detail->>'policy')
                          WHEN 'device.agent_update_delivery' THEN a.action || '.' || (a.detail->>'policy')
+                         WHEN 'device.physical_console.result' THEN
+                             CASE WHEN a.detail->>'status' IN ('active_console', 'no_interactive_user',
+                                                               'no_console', 'unavailable', 'not_connected',
+                                                               'unsupported', 'busy', 'timeout')
+                                  THEN a.action || '.' || (a.detail->>'status') ELSE a.action END
                          WHEN 'device.background_terminal_policy.result' THEN
                              CASE WHEN a.detail->>'status' IN ('enabled', 'disabled') AND a.outcome = 'success'
                                   THEN a.action || '.' || (a.detail->>'status') ELSE a.action END
@@ -415,6 +420,26 @@ pub async fn device_activity(
                     "device.retire" => "Device retired",
                     "device.physical_console.requested" => "Physical console check requested",
                     "device.physical_console.result" => "Physical console check recorded",
+                    "device.physical_console.result.active_console" => {
+                        "Agent reported a signed-in user at the physical console"
+                    }
+                    "device.physical_console.result.no_interactive_user" => {
+                        "Agent reported no signed-in user at the physical console"
+                    }
+                    "device.physical_console.result.no_console" => {
+                        "Agent reported no physical console"
+                    }
+                    "device.physical_console.result.unavailable" => {
+                        "Agent could not determine physical console status"
+                    }
+                    "device.physical_console.result.not_connected" => {
+                        "Physical console status unconfirmed because the agent was offline or disconnected"
+                    }
+                    "device.physical_console.result.unsupported" => {
+                        "Agent does not support physical console checks"
+                    }
+                    "device.physical_console.result.busy" => "Physical console check busy",
+                    "device.physical_console.result.timeout" => "Physical console check timed out",
                     "device.background_terminal_policy.requested" => {
                         "Background terminal policy check requested"
                     }
@@ -812,9 +837,12 @@ pub async fn job(state: &Shared, p: &Principal, id: Uuid) -> sqlx::Result<Option
             truncated: t.unwrap_or(false),
         })
     };
-    let success_contract = catalog::info(&row.action)
-        .map_or("Unknown action.", |i| i.success_contract)
-        .to_string();
+    let success_contract = if row.action == "script.run" {
+        "A script's result is its exit code and output; read them."
+    } else {
+        catalog::info(&row.action).map_or("Unknown action.", |i| i.success_contract)
+    }
+    .to_string();
     Ok(Some(JobDetail {
         row,
         request_channel: x.request_channel,
