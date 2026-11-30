@@ -9,7 +9,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-struct Mcp {
+pub(super) struct Mcp {
     child: Child,
     replies: Lines<BufReader<ChildStdout>>,
     id: u32,
@@ -133,7 +133,7 @@ pub(super) async fn exercise(
     session_id: &str,
     out: &Path,
     binary: OsString,
-) {
+) -> Mcp {
     let mut mcp = Mcp::start(binary, server).await;
     let request = Uuid::new_v4();
     let status = mcp
@@ -230,7 +230,77 @@ pub(super) async fn exercise(
     );
 
     assert_no_image(&mcp.shot(session_id, request).await);
-    cdp.click(part, "#screenshot-revoke").await;
+
+    // Hold a real encrypted browser frame at the upload boundary. Revocation must
+    // cancel both the waiting MCP request and the browser's original upload signal.
+    let pending = Uuid::new_v4();
+    let path = format!("/support/{session_id}/screenshot/{pending}");
+    let intercept = format!(
+        r#"(() => {{
+        const original = window.fetch.bind(window);
+        window.fetch = (url, options) => {{
+            if (url !== {path}) return original(url, options);
+            const body = JSON.parse(options.body);
+            if (!body.envelope?.ciphertext) throw new Error('expected encrypted fixture frame');
+            let release;
+            const held = new Promise(resolve => {{ release = resolve; }});
+            const capture = {{
+                signal: options.signal,
+                release: () => {{ window.fetch = original; release(); }},
+            }};
+            window.heldScreenshot = capture;
+            return held.then(() => original(url, options)).catch(error => {{
+                capture.uploadError = error.name;
+                throw error;
+            }});
+        }};
+        return true;
+    }})()"#,
+        path = json!(path)
+    );
+    assert_eq!(cdp.eval(tech, &intercept).await, true);
+    let ((answered_at, revoked), revoked_at) = tokio::join!(
+        async {
+            let reply = mcp.shot(session_id, pending).await;
+            (tokio::time::Instant::now(), reply)
+        },
+        async {
+            cdp.wait_for(
+                tech,
+                "encrypted screenshot held before upload",
+                "!!window.heldScreenshot && !window.heldScreenshot.signal.aborted",
+                Duration::from_secs(10),
+            )
+            .await;
+            let started = tokio::time::Instant::now();
+            cdp.click(part, "#screenshot-revoke").await;
+            started
+        }
+    );
+    assert_no_image(&revoked);
+    assert!(
+        answered_at
+            .checked_duration_since(revoked_at)
+            .is_some_and(|elapsed| elapsed < Duration::from_secs(3)),
+        "revocation must cancel the pending request without waiting for capture expiry"
+    );
+    cdp.wait_for(
+        tech,
+        "viewer cancelled the revoked screenshot upload",
+        "window.heldScreenshot.signal.aborted",
+        Duration::from_secs(3),
+    )
+    .await;
+    cdp.eval(tech, "window.heldScreenshot.release(); true")
+        .await;
+    cdp.wait_for(
+        tech,
+        "original screenshot upload rejected the aborted signal",
+        "window.heldScreenshot.uploadError === 'AbortError'",
+        Duration::from_secs(3),
+    )
+    .await;
+    cdp.eval(tech, "window.heldScreenshot = null; true").await;
     cdp.wait_for(
         part,
         "screenshot access turned off",
@@ -238,6 +308,33 @@ pub(super) async fn exercise(
         Duration::from_secs(10),
     )
     .await;
+    let (released,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM audit_events WHERE action = 'support.screenshot.release_authorized'
+           AND target_id = $1::uuid AND detail->>'request_id' = $2",
+    )
+    .bind(session_id)
+    .bind(pending.to_string())
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(released, 0);
+    assert_no_image(&mcp.shot(session_id, request).await);
+    assert_no_image(&mcp.shot(session_id, pending).await);
+    assert_no_image(&mcp.shot(session_id, Uuid::new_v4()).await);
+    mcp
+}
+
+pub(super) async fn after_end(mut mcp: Mcp, session_id: &str) {
+    let status = mcp
+        .call(
+            "tools/call",
+            json!({"name":"support_session_status","arguments":{"session_id":session_id}}),
+        )
+        .await;
+    assert_eq!(
+        status["structuredContent"],
+        json!({"session_id":session_id,"state":"closed","screenshot_access":"unavailable"})
+    );
     assert_no_image(&mcp.shot(session_id, Uuid::new_v4()).await);
     drop(mcp.child.stdin.take());
     let exit = tokio::time::timeout(Duration::from_secs(5), mcp.child.wait())
