@@ -26,7 +26,7 @@ jobs:
       - name: Build the attended viewing helper on Windows
         run: cargo build --locked --target x86_64-pc-windows-msvc -p flyw8t-helper --features native-window-media
       - name: Check the helper's standalone Windows runtime
-        run: ./scripts/check-helper-runtime.ps1 -Binary ./target/x86_64-pc-windows-msvc/debug/flyw8t-helper.exe
+        run: python scripts/check-helper-runtime.py ./target/x86_64-pc-windows-msvc/debug/flyw8t-helper.exe
       - name: Registered device link opens the idle technician chooser
         run: ./scripts/test-technician-handoff.ps1 -Binary ./target/x86_64-pc-windows-msvc/debug/flyw8t-technician.exe
       - name: First-use Chrome prompt and Windows device-page links
