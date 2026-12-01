@@ -52,6 +52,7 @@ impl WindowVideo for Dialog {
             .and_then(|selection| selection.clone())
             .context("no locally approved window")?;
         let (sender, receiver) = mpsc::channel(1);
+        let _observer = StopHotkey::watch(sender.downgrade(), stopped.clone())?;
         std::thread::Builder::new()
             .name("flyw8t-window-capture".into())
             .spawn(move || {
@@ -69,14 +70,16 @@ fn capture(
     sender: &mpsc::Sender<Result<Vec<u8>>>,
     stopped: &AtomicBool,
 ) -> Result<()> {
-    let hotkey = StopHotkey::register()?;
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut capture = WindowFrames::start(grant)?;
     let source = capture.layout()?;
     let mut encoder = None;
     let mut pixels = None;
     let mut sent_keyframe = false;
     let mut next_frame = Instant::now();
-    while !sender.is_closed() && !hotkey.pressed(stopped) {
+    while !sender.is_closed() && !stopped.load(Ordering::Acquire) {
         grant.current_window()?;
         if Instant::now() < next_frame {
             std::thread::sleep(POLL_INTERVAL);
@@ -104,7 +107,7 @@ fn capture(
             sent_keyframe = true;
             let mut payload = Ok(frame.bytes);
             loop {
-                if hotkey.pressed(stopped) {
+                if stopped.load(Ordering::Acquire) {
                     return Ok(());
                 }
                 grant.current_window()?;
@@ -125,6 +128,38 @@ fn capture(
 struct StopHotkey;
 
 impl StopHotkey {
+    fn watch(
+        frames: mpsc::WeakSender<Result<Vec<u8>>>,
+        stopped: Arc<AtomicBool>,
+    ) -> Result<std::thread::JoinHandle<()>> {
+        let (ready, registered) = std::sync::mpsc::sync_channel(0);
+        let observer = std::thread::Builder::new()
+            .name("flyw8t-window-stop".into())
+            .spawn(move || {
+                let hotkey = match Self::register() {
+                    Ok(hotkey) => hotkey,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                // Capture may be blocked inside Windows. Observe only the channel lifetime.
+                while frames.upgrade().is_some_and(|sender| !sender.is_closed()) {
+                    if hotkey.pressed(&stopped) {
+                        return;
+                    }
+                    std::thread::sleep(POLL_INTERVAL);
+                }
+            })?;
+        registered
+            .recv()
+            .context("local Stop observer exited during registration")??;
+        Ok(observer)
+    }
+
     fn register() -> Result<Self> {
         // A thread-local hotkey takes no focus from the approved foreground window. If
         // already in use, never start a capture that cannot offer this Stop control.
@@ -156,7 +191,56 @@ impl StopHotkey {
 
 impl Drop for StopHotkey {
     fn drop(&mut self) {
-        // Only the capture thread registers, polls and drops the hotkey.
+        // Windows requires unregistration on the thread that registered the hotkey.
         unsafe { UnregisterHotKey(null_mut(), STOP_HOTKEY) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::GetThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+
+    fn join_observer(observer: std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !observer.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        assert!(observer.is_finished(), "Stop observer did not exit");
+        observer.join().expect("Stop observer panicked");
+    }
+
+    #[test]
+    fn stop_hotkey_is_observed_without_capture_progress() -> Result<()> {
+        let (frames, mut receiver) = mpsc::channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let observer = StopHotkey::watch(frames.downgrade(), stopped.clone())?;
+        assert!(!stopped.load(Ordering::Acquire));
+
+        // Deliver just the notification to the registered observer in this process.
+        // No system keyboard input, capture source or encoder is involved.
+        let thread_id = unsafe { GetThreadId(observer.as_raw_handle()) };
+        ensure!(thread_id != 0, "missing Stop observer thread");
+        ensure!(
+            unsafe { PostThreadMessageW(thread_id, WM_HOTKEY, STOP_HOTKEY as usize, 0) } != 0,
+            "could not notify the Stop observer"
+        );
+        join_observer(observer);
+        assert!(stopped.load(Ordering::Acquire), "Stop waited for capture");
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // A normally ended session must release the registration too.
+        let next_stop = Arc::new(AtomicBool::new(false));
+        let next_observer = StopHotkey::watch(frames.downgrade(), next_stop.clone())?;
+        drop(receiver);
+        join_observer(next_observer);
+        assert!(!next_stop.load(Ordering::Acquire));
+        StopHotkey::register()?;
+        Ok(())
     }
 }
