@@ -1,6 +1,6 @@
 # Background terminal
 
-The 0.3.0 candidate opens interactive **Background terminal** from an opted-in Windows device through the enrolled agent connection. Choose **Terminal** on the device page to check its policy, review the account, then select **Open background terminal**. The same PowerShell process handles input, output, prompt replies, and Ctrl+C. The agent starts it in Windows Session 0 and verifies its account before accepting input. End the session from the terminal toolbar.
+Flyw8t 0.3.0 opens an interactive **Background terminal** from an opted-in Windows device through the enrolled agent connection. Choose **Terminal** on the device page to check its policy, review the account, then select **Open background terminal**. The same PowerShell process handles input, output, prompt replies, and Ctrl+C. The agent starts it in Windows Session 0 and verifies its account before accepting input. End the session from the terminal toolbar.
 
 ## Account choices
 
