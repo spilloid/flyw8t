@@ -11,11 +11,11 @@ On 2026-11-26 the operator scoped the **0.2.0 pre-release** to Windows agent set
 - [x] Device Activity with operator and job evidence, including linked browser screen-share activity.
 - [x] Background PowerShell on an enrolled Windows PC, including interactive prompts and Ctrl+C while the employee continues working.
 - [x] Export a site-specific Intune Win32 kit with the signed Windows agent. On Windows, validate quiet install, packaged detection, setup retry after restored connectivity, and identity preservation on later retries.
-- [ ] Browser remote control, consented MCP screenshot and input tools, and Network access through a selected opted-in device.
+- [x] Attended browser viewing, permission and revocation for MCP screenshots, and Network access through a selected opted-in device.
 - [x] Default-on signed agent updates, including device and organization opt-outs, reconnect evidence, and rollback.
-- [ ] Live Windows acceptance, a verified GitHub release, and the HomeLab rollout.
+- [ ] Verify final CI and signing, the published GitHub assets and image, and the HomeLab deployment and enrolled Windows canary.
 
-The checked items have candidate evidence. Repeat their checks against the release commit. For background PowerShell, the enrolled Windows lab completed an actual second-account sign-in and an operator-authorized two-host meeting test with an automated participant. The Device Activity scope above covers browser screen sharing. Native desktop session evidence remains part of the browser and Windows acceptance work.
+The checked items have candidate evidence. Repeat their checks against the release commit. For background PowerShell, the enrolled Windows lab completed an actual second-account sign-in and an operator-authorized two-host meeting test with an automated participant. The Device Activity scope above covers browser screen sharing. On December 1 the operator moved browser and MCP keyboard and mouse, physical pre-login viewing, and native desktop session audit to the 0.3.1 target. [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
 
 Gate 5 passed on reviewed commit `e85f314`. The protected Windows run exported the signed site-specific kit and verified quiet installation, detection and identity preservation through retry. Tenant assignment belongs to the downstream deployment process. [Signed Intune validation](https://github.com/spilloid/flyw8t/actions/runs/46334924863/job/141577897582)
 
