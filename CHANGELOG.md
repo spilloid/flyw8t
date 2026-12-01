@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.0 (in development)
 
+- The Windows viewing helper listens for the local Stop shortcut on its own thread so a stalled capture or encoder cannot delay the notification.
+
 - Explain the separate-person requirement before a C2 script run is signed.
 - Explain how to interpret a script's exit code and output on its job page instead of displaying an unknown action contract.
 - Open **Run script** and **Terminal** directly from the Windows device header. The Scripts library also lists eligible devices for a run, and an empty run page points to the library and approval setup.

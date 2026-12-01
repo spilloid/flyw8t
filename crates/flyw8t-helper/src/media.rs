@@ -207,6 +207,11 @@ where
         let mut approved = false;
         let mut running = false;
         loop {
+            #[cfg(all(windows, feature = "native-window-media"))]
+            if stopped.load(Ordering::Acquire) {
+                send(tx, json!({"type": "end"})).await?;
+                return Ok(Outcome::StoppedLocally);
+            }
             tokio::select! {
                 biased;
                 message = incoming.next() => match message {
@@ -246,11 +251,6 @@ where
                     }
                     match peer.connection_state() {
                         RTCPeerConnectionState::Connected => {
-                            #[cfg(all(windows, feature = "native-window-media"))]
-                            if stopped.load(Ordering::Acquire) {
-                                send(tx, json!({"type": "end"})).await?;
-                                return Ok(Outcome::StoppedLocally);
-                            }
                             if !code_shown {
                                 let der = transport.get_remote_certificate().await;
                                 ensure!(!der.is_empty(), "missing actual technician certificate");
@@ -284,6 +284,7 @@ where
                                         Ok(Ok(bytes)) => bytes,
                                         Ok(Err(error)) => return Err(error),
                                         Err(mpsc::error::TryRecvError::Empty) => continue,
+                                        Err(mpsc::error::TryRecvError::Disconnected) if stopped.load(Ordering::Acquire) => continue,
                                         Err(mpsc::error::TryRecvError::Disconnected) => bail!("the approved window source stopped"),
                                     }
                                 }
