@@ -2,6 +2,12 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
+## 0.3.1 — 2026-12-04 (Windows Setup prerelease)
+
+- Enable Background Terminal by default for new managed Windows enrollments, with choices to start with access disabled. Agents that already support Background Terminal keep their local policy.
+
+- Upgrade an existing Windows agent with a newer Setup package from the same console. Setup preserves enrollment, verifies the new service reconnects, and restores the previous agent if it fails. Setup can repair a removed service from the saved enrollment.
+
 ## 0.3.0 — 2026-12-01 (Terminal and Scripts prerelease)
 
 Open an enrolled Windows device and choose **Terminal** for interactive PowerShell, or **Run script** to run an approved revision and inspect its outcome. The **Scripts** library also lets you choose a device. MCP can open the authenticated browser terminal and read its lifecycle status. Browser and MCP keyboard and mouse control, physical pre-login viewing, and native desktop session audit are targeted for 0.3.1. [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)

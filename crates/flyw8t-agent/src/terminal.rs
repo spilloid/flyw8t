@@ -113,14 +113,22 @@ mod policy {
         enabled(&enrolled_marker(state_dir)?)
     }
 
+    fn enable(path: &Path) -> Result<()> {
+        ensure!(
+            create_dir(path, PRIVATE)? != Created::NotElevated,
+            "run the command as Administrator"
+        );
+        check_private_dir(path)
+    }
+
+    pub(crate) fn initialize(state_dir: &Path, device: Uuid) -> Result<()> {
+        enable(&marker(&protected_state(state_dir)?, device))
+    }
+
     pub fn configure(state_dir: &Path, allow: bool) -> Result<()> {
         let path = enrolled_marker(state_dir)?;
         if allow {
-            ensure!(
-                create_dir(&path, PRIVATE)? != Created::NotElevated,
-                "run the command as Administrator"
-            );
-            check_private_dir(&path)?;
+            enable(&path)?;
         } else if enabled(&path)? {
             std::fs::remove_dir(&path).with_context(|| format!("removing {}", path.display()))?;
         }
@@ -130,6 +138,8 @@ mod policy {
 
 #[cfg(windows)]
 pub use policy::configure as configure_background_policy;
+#[cfg(windows)]
+pub(crate) use policy::initialize as initialize_background_policy;
 #[cfg(windows)]
 pub(crate) use policy::read as read_background_policy;
 #[cfg(windows)]

@@ -8,6 +8,11 @@ Program
   Uninstall command     cmd.exe /d /c Uninstall-Flyw8t.cmd
   Install behavior      System
 
+Background Terminal is enabled by default on new enrollments. This allows
+authorized Flyw8t technicians to open PowerShell as LocalSystem. To enroll with
+it off, use Flyw8t-Setup-x64.exe --quiet --no-background-terminal as the install
+command. Existing enrollments keep their device policy.
+
 Requirements
   Architecture          x64
   Minimum OS            Select the oldest Windows release supported by your fleet.
@@ -22,8 +27,9 @@ Assign to a test group first. After installation, check the device's site,
 connection, and version in Flyw8t. Uninstall removes the Windows service
 and retains the endpoint identity for recovery.
 
-For an existing enrollment, apply the signed agent upgrade separately and
-wait for the agent to check in. Detection uses the original enrollment
+When the package contains a newer signed agent, Setup upgrades the existing
+service and waits for the agent to check in with its original enrollment.
+Setup also repairs a missing service using the saved enrollment. Detection uses the original enrollment
 scope, which an upgraded agent can recover from the console's token history.
 Check that scope with flyw8t-agent status --json on the device.
 

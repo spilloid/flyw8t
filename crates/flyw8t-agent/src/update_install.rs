@@ -4,8 +4,10 @@ mod baseline;
 mod queue;
 mod queue_poll;
 mod receipt;
+mod setup;
 pub(crate) use queue::consider_update;
 pub use queue::{apply_queued, stage};
+pub use setup::{check_setup_repair, upgrade_from_setup};
 
 use crate::service_work::WorkGate;
 use crate::{connection, service, update_verify, winsec, AgentConfig, AGENT_VERSION};
@@ -108,15 +110,11 @@ impl Installation {
             }
         };
         let root = staging_root()?;
+        let lock = lock_replacement(&root)?;
         ensure!(
-            winsec::ensure_dir(&root, winsec::READABLE)?,
-            "agent replacement requires an elevated Administrator session"
+            !setup::pending(&root)?,
+            "a Setup upgrade is unfinished; reopen Windows Setup to finish or recover it"
         );
-        let lock_path = root.join("replacement.lock");
-        winsec::publish_private_file_once(&lock_path, b"")?;
-        let lock = OpenOptions::new().write(true).open(lock_path)?;
-        lock.try_lock()
-            .context("another Windows agent replacement holds the update lock")?;
         let service = match staging_service {
             Some(service) => service,
             None => {
@@ -259,32 +257,7 @@ impl Installation {
             "a reconnect attempt is already staged"
         );
         move_file(&prepared, &staging.join(ATTEMPT), true)?;
-        service::start_registered_service(&self.service)?;
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        loop {
-            let status = self.service.query_status()?;
-            if status.current_state == ServiceState::Running {
-                if let Some(pid) = status.process_id {
-                    let receipt: Option<Receipt> =
-                        read_optional_json(&receipt_path(staging, attempt.id))?;
-                    if receipt.is_some_and(|receipt| receipt.matches(&attempt, device, pid)) {
-                        return Ok(pid);
-                    }
-                }
-            }
-            ensure!(
-                !matches!(
-                    status.current_state,
-                    ServiceState::Stopped | ServiceState::StopPending
-                ),
-                "the replacement service stopped before its authenticated reconnect"
-            );
-            ensure!(
-                Instant::now() < deadline,
-                "no authenticated service reconnect within 90 seconds"
-            );
-            std::thread::sleep(POLL);
-        }
+        start_and_confirm(&self.service, staging, device, &attempt)
     }
 
     fn restore(&self, plan: &Plan, staging: &Path) -> Result<u32> {
@@ -555,6 +528,8 @@ pub fn recover(state: &Path) -> Result<()> {
 /// Record reconnect evidence only after the installed service completes its normal handshake.
 pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
     let root = staging_root()?;
+    setup::record_reconnect(&root, device)?;
+
     let pending = root.join(PENDING);
     if !pending.try_exists()? {
         return Ok(());
@@ -566,7 +541,10 @@ pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
     if plan.device != device {
         return Ok(());
     }
-    let staging = root.join(plan.id.to_string());
+    record_attempt(&root.join(plan.id.to_string()), device)
+}
+
+fn record_attempt(staging: &Path, device: Uuid) -> Result<()> {
     let Some(attempt): Option<Attempt> = read_optional_json(&staging.join(ATTEMPT))? else {
         return Ok(());
     };
@@ -581,9 +559,57 @@ pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
     };
     // A reconnect after an SCM restart with a new process must supersede an older process's receipt.
     crate::config::write_atomic(
-        &receipt_path(&staging, attempt.id),
+        &receipt_path(staging, attempt.id),
         &serde_json::to_vec(&evidence)?,
     )
+}
+
+fn lock_replacement(root: &Path) -> Result<File> {
+    ensure!(
+        winsec::ensure_dir(root, winsec::READABLE)?,
+        "agent replacement requires an elevated Administrator session"
+    );
+    let lock_path = root.join("replacement.lock");
+    winsec::publish_private_file_once(&lock_path, b"")?;
+    winsec::check_private_file(&lock_path)?;
+    let lock = OpenOptions::new().write(true).open(lock_path)?;
+    lock.try_lock()
+        .context("another Windows agent replacement holds the update lock")?;
+    Ok(lock)
+}
+
+fn start_and_confirm(
+    service: &Service,
+    staging: &Path,
+    device: Uuid,
+    attempt: &Attempt,
+) -> Result<u32> {
+    service::start_registered_service(service)?;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        let status = service.query_status()?;
+        if status.current_state == ServiceState::Running {
+            if let Some(pid) = status.process_id {
+                let receipt: Option<Receipt> =
+                    read_optional_json(&receipt_path(staging, attempt.id))?;
+                if receipt.is_some_and(|receipt| receipt.matches(attempt, device, pid)) {
+                    return Ok(pid);
+                }
+            }
+        }
+        ensure!(
+            !matches!(
+                status.current_state,
+                ServiceState::Stopped | ServiceState::StopPending
+            ),
+            "the replacement service stopped before its authenticated reconnect"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "no authenticated service reconnect within 90 seconds"
+        );
+        std::thread::sleep(POLL);
+    }
 }
 
 fn staging_root() -> Result<PathBuf> {

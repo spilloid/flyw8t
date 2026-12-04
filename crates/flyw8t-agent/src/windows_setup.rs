@@ -1,6 +1,6 @@
-use crate::windows_setup_mode::FINISH;
+use crate::windows_setup_mode::{FINISH, NO_BACKGROUND_TERMINAL};
 use anyhow::{ensure, Context, Result};
-use flyw8t_agent::{config, identity::DeviceKey, service, winsec, AgentConfig};
+use flyw8t_agent::{config, connection, identity::DeviceKey, service, winsec, AgentConfig};
 use flyw8t_protocol::enrollment_package::EnrollmentPackage;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -27,7 +27,7 @@ use windows_sys::Win32::{
 
 const TITLE: &str = "Flyw8t Setup";
 
-pub fn run_quiet(source: io::Result<File>) -> i32 {
+pub fn run_quiet(source: io::Result<File>, background_terminal: bool) -> i32 {
     let package = source
         .context("Could not open the enrollment installer.")
         .and_then(|mut source| {
@@ -48,7 +48,7 @@ pub fn run_quiet(source: io::Result<File>) -> i32 {
         eprintln!("{TITLE}: Run quiet setup as SYSTEM or from an elevated administrator process.");
         return ERROR_ELEVATION_REQUIRED as i32;
     }
-    match enroll_and_install(source, length, package, true, |text| {
+    match enroll_and_install(source, length, package, background_terminal, |text| {
         println!("{TITLE}: {text}")
     }) {
         Ok(detail) => {
@@ -62,7 +62,7 @@ pub fn run_quiet(source: io::Result<File>) -> i32 {
     }
 }
 
-pub fn run(source: io::Result<File>, finish: bool) -> Result<()> {
+pub fn run(source: io::Result<File>, elevated_choice: Option<bool>) -> Result<()> {
     // Explorer creates a console for this executable. Preserve the caller's console for CLI use.
     unsafe {
         let mut process = 0;
@@ -70,7 +70,7 @@ pub fn run(source: io::Result<File>, finish: bool) -> Result<()> {
             ShowWindow(GetConsoleWindow(), SW_HIDE);
         }
     }
-    let result = run_setup(source, finish);
+    let result = run_setup(source, elevated_choice);
     if let Err(ref error) = result {
         message(
             null_mut(),
@@ -81,7 +81,7 @@ pub fn run(source: io::Result<File>, finish: bool) -> Result<()> {
     result
 }
 
-fn run_setup(source: io::Result<File>, finish: bool) -> Result<()> {
+fn run_setup(source: io::Result<File>, elevated_choice: Option<bool>) -> Result<()> {
     let mut source = source.context("Open the installer again from your Downloads folder.")?;
     let Some((original_length, package)) = EnrollmentPackage::read(&mut source)? else {
         message(null_mut(), "Get a Windows installer from Devices → Enroll a Windows device in your Flyw8t console. Choose an organization and site, then open the downloaded installer on this PC.", MB_OK | MB_ICONINFORMATION);
@@ -92,26 +92,41 @@ fn run_setup(source: io::Result<File>, finish: bool) -> Result<()> {
         Some(site) => format!("{} · {site}", package.organization),
         None => package.organization.clone(),
     };
-    if !finish && message(null_mut(), &format!(
-        "Set up this PC for {destination}?\n\nConsole: {}\n\nSetup enrolls this PC and starts the Flyw8t Windows service. Windows may ask for administrator approval.",
-        package.server_url,
-    ), MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) != IDYES {
-        return Ok(());
-    }
+    let background_terminal = match elevated_choice {
+        Some(choice) => choice,
+        None => match message(
+            null_mut(),
+            &format!(
+                "Set up or update this PC for {destination}?\n\nConsole: {}\n\nSetup installs or updates the Flyw8t Windows service. It keeps any existing device enrollment. Windows may ask for administrator approval.\n\nYes: Enable Background Terminal when enrolling or upgrading an agent that predates it. Authorized technicians can open PowerShell as LocalSystem without prompting the desktop user.\nNo: Leave Background Terminal off for new enrollments and older agents.\nCancel: Exit setup.",
+                package.server_url
+            ),
+            MB_YESNOCANCEL | MB_ICONINFORMATION,
+        ) {
+            IDYES => true,
+            IDNO => false,
+            _ => return Ok(()),
+        },
+    };
     if unsafe { IsUserAnAdmin() } == 0 {
         ensure!(
-            !finish,
+            elevated_choice.is_none(),
             "Administrator approval is required to enroll and install the service."
         );
-        return elevate();
+        return elevate(background_terminal);
     }
 
     let progress = Progress::new(&destination)?;
     let (stages, stage) = mpsc::channel();
     let work = std::thread::spawn(move || {
-        enroll_and_install(source, original_length, package, false, |text| {
-            let _ = stages.send(text);
-        })
+        enroll_and_install(
+            source,
+            original_length,
+            package,
+            background_terminal,
+            |text| {
+                let _ = stages.send(text);
+            },
+        )
     });
     while !work.is_finished() {
         for text in stage.try_iter() {
@@ -134,14 +149,18 @@ fn run_setup(source: io::Result<File>, finish: bool) -> Result<()> {
     }
 }
 
-fn elevate() -> Result<()> {
+fn elevate(background_terminal: bool) -> Result<()> {
     let path = std::env::current_exe()?
         .as_os_str()
         .encode_wide()
         .chain([0])
         .collect::<Vec<_>>();
     let verb = wide("runas");
-    let argument = wide(FINISH);
+    let argument = if background_terminal {
+        wide(FINISH)
+    } else {
+        wide(&format!("{FINISH} {NO_BACKGROUND_TERMINAL}"))
+    };
     let mut request = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
@@ -179,7 +198,7 @@ fn enroll_and_install(
     source: File,
     original_length: u64,
     package: EnrollmentPackage,
-    resume_enrollment: bool,
+    background_terminal: bool,
     mut stage: impl FnMut(&'static str),
 ) -> Result<String> {
     let state_dir = config::default_state_dir()?;
@@ -219,31 +238,41 @@ fn enroll_and_install(
         ensure!(existing.ws_url()? == cfg.ws_url()?, "This PC is enrolled with a different Flyw8t console. Open that console to manage the existing device.");
         let id = existing.device_id.context("The existing enrollment is incomplete. Preserve the files and follow agent recovery in the deployment guide.")?;
         DeviceKey::load(&existing.key_path()).context("The existing device key could not be read. Preserve the files and follow agent recovery in the deployment guide.")?;
-        if current_service == Some(ServiceState::Running) {
-            if resume_enrollment {
-                service::resume_installation()?;
-                wait_for_service()?;
+        if current_service.is_some() {
+            stage("Checking the installed Flyw8t agent…");
+            #[cfg(target_arch = "x86_64")]
+            if let Some((previous, installed)) = flyw8t_agent::update_install::upgrade_from_setup(
+                &existing,
+                source.take(original_length),
+                background_terminal,
+            )? {
+                return Ok(format!("Flyw8t upgraded from {previous} to {installed} and reconnected.\n\nDevice ID: {id}"));
             }
-            return Ok("Flyw8t is already installed and running. Open Devices in your console to see this PC and its current site.".into());
+            service::resume_installation()?;
+            wait_for_service()?;
+            return Ok("Flyw8t is already installed and running. Setup installs a newer agent when available. Open Devices in your console to see this PC and its current site.".into());
         }
-        ensure!(resume_enrollment, "This PC already has an enrollment. To keep its current site and identity, finish service setup using the signed agent and the deployment guide.");
+        #[cfg(target_arch = "x86_64")]
+        flyw8t_agent::update_install::check_setup_repair()?;
         id
     } else {
         ensure!(current_service.is_none(), "The Flyw8t service already exists. Check it in Windows Services before enrolling this PC.");
         stage("Enrolling this PC with your Flyw8t console…");
         let (id, _, _) = super::runtime()?.block_on(async {
-            tokio::time::timeout(Duration::from_secs(90), flyw8t_agent::enroll(cfg, &package.token, None)).await
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                connection::enroll_windows(cfg, &package.token, None, background_terminal),
+            )
+            .await
         }).context("Setup timed out while enrolling. Check connectivity and look for this PC in Devices before retrying.")?
             .context("Enrollment failed. Verify the installer is still valid in the console and that this PC can reach it.")?;
         id
     };
     stage("Installing and starting the Windows service…");
-    if current_service.is_some() {
-        service::resume_installation().context("Could not resume the existing Flyw8t service.")?;
-    } else {
-        // Copy exactly the original release bytes so the service image carries no token.
-        service::install(&state_dir, source.take(original_length)).context("This PC enrolled successfully. To finish, follow Windows service installation in the deployment guide.")?;
-    }
+    // Copy only the original release bytes. A repaired service keeps its existing enrollment.
+    service::install(&state_dir, source.take(original_length)).context(
+        "Flyw8t could not start the service. Keep this PC's enrollment and follow Windows service installation in the deployment guide.",
+    )?;
     wait_for_service()?;
     Ok(format!("This PC is enrolled and the Flyw8t service is running.\n\nOpen Devices in your console to confirm check-in.\nDevice ID: {id}"))
 }

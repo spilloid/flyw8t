@@ -40,6 +40,11 @@ enum Command {
         /// The organization id this device belongs in, also from your own notes. Required with --trust.
         #[arg(long, requires = "trust")]
         org: Option<uuid::Uuid>,
+        /// Start with Background Terminal disabled on a managed Windows enrollment. By default,
+        /// authorized Flyw8t technicians can open a LocalSystem PowerShell session without a desktop prompt.
+        #[cfg(windows)]
+        #[arg(long)]
+        no_background_terminal: bool,
     },
     /// Pin, or show, what this agent trusts to run scripts (ADR-0015).
     Trust {
@@ -233,9 +238,17 @@ fn main() -> Result<()> {
     if let Some(mode) = windows_setup_mode::SetupMode::parse(std::env::args_os().skip(1)) {
         use windows_setup_mode::SetupMode;
         match mode {
-            SetupMode::Interactive => return windows_setup::run(own_file, false),
-            SetupMode::Elevated => return windows_setup::run(own_file, true),
-            SetupMode::Quiet => std::process::exit(windows_setup::run_quiet(own_file)),
+            SetupMode::Interactive => return windows_setup::run(own_file, None),
+            SetupMode::Elevated {
+                background_terminal,
+            } => {
+                return windows_setup::run(own_file, Some(background_terminal));
+            }
+            SetupMode::Quiet {
+                background_terminal,
+            } => {
+                std::process::exit(windows_setup::run_quiet(own_file, background_terminal));
+            }
         }
     }
     let cli = Cli::parse();
@@ -291,6 +304,8 @@ fn main() -> Result<()> {
             ca_cert,
             trust,
             org,
+            #[cfg(windows)]
+            no_background_terminal,
         } => {
             let pin = match (trust, org) {
                 (Some(t), Some(o)) => Some(flyw8t_agent::trust::Pin::parse(&t, o)?),
@@ -311,7 +326,12 @@ fn main() -> Result<()> {
             config::ws_url(&cfg.server_url)?;
             #[cfg(windows)]
             prepare_state_dir(&cfg.state_dir)?;
-            let (id, org, pinned) = runtime()?.block_on(flyw8t_agent::enroll(cfg, &token, pin))?;
+            #[cfg(windows)]
+            let enrollment =
+                flyw8t_agent::connection::enroll_windows(cfg, &token, pin, !no_background_terminal);
+            #[cfg(not(windows))]
+            let enrollment = flyw8t_agent::enroll(cfg, &token, pin);
+            let (id, org, pinned) = runtime()?.block_on(enrollment)?;
             println!("Enrolled as device {id} in organization {org:?}.");
             match pinned {
                 Some(p) => print_trust(&p),

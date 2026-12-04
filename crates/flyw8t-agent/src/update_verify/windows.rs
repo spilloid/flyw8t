@@ -72,7 +72,7 @@ fn read_bounded(file: &File, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify_publisher(file: &File) -> Result<()> {
+pub(crate) fn verify_publisher(file: &File) -> Result<()> {
     let handle = file.as_raw_handle();
     let mut path = vec![0u16; 32_768];
     // SAFETY: a live file handle and a writable UTF-16 buffer of the declared length.

@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const QUEUED: &str = "queued.json";
+pub(super) const QUEUED: &str = "queued.json";
 const QUEUE_ORIGIN: &str = "queue-origin.json";
 const CONTROLLER: &str = "controller.exe";
 static POLL: Mutex<Poll> = Mutex::new(Poll::new());

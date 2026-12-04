@@ -63,6 +63,6 @@ Under **Technician and connection options**, **Open direct SSH** opens the exist
 
 `flyw8t-agent terminal-check` checks for a local SSH 2.0 greeting on port 22. The enrolled browser terminal uses the Flyw8t agent connection.
 
-On an enrolled Windows agent, a local administrator can run `flyw8t-agent terminal-policy status` from an elevated console. Use `flyw8t-agent terminal-policy enable` or `flyw8t-agent terminal-policy disable` to change the local setting. The default is disabled. The device page can query the setting on the current authenticated agent connection, and a policy change is visible on the next check without restarting the service.
+On an enrolled Windows agent, a local administrator can run `flyw8t-agent terminal-policy status` from an elevated console. Use `flyw8t-agent terminal-policy enable` or `flyw8t-agent terminal-policy disable` to change the local setting. New managed Windows enrollments enable the policy by default. Choose No during interactive setup or append `--no-background-terminal` to quiet setup or the signed agent’s `enroll` command to start with it off. Existing devices retain their local policy during setup retries and agent upgrades. The device page can query the setting on the current authenticated agent connection, and a policy change is visible on the next check without restarting the service.
 
 The check records the technician, device, time and observed policy. If access changes while a check is in flight, the audit records a denied outcome under the original request ID and Flyw8t withholds the policy result.
