@@ -6,6 +6,8 @@ use flyw8t_protocol::agent_update::{Error, SignedRelease};
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use windows::verify_publisher;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub use windows::{check, check_rollback};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod key_pin;

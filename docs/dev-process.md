@@ -617,6 +617,8 @@ The Windows viewing helper now registers and observes its local Stop shortcut on
 
 ## Default Background Terminal for Windows Setup, 2026-12-04
 
-Windows Setup records the local administrator's Background Terminal choice during fresh enrollment. Interactive setup and the managed quiet path default to enabled. The opt-out remains available in both paths. Retrying setup after a stopped or removed service preserves a locally disabled policy and the original enrollment.
+Windows Setup records the local administrator's Background Terminal choice during fresh enrollment. Interactive setup, managed quiet setup, and direct signed-agent enrollment default to enabled. Administrators can opt out during enrollment. Retrying setup after a stopped or removed service preserves a locally disabled policy and the original enrollment.
 
 The setup argument test passed on 10t7 and failed with the default mutated to disabled. The Windows x64 GNU agent and Windows installer acceptance fixture both passed cross-checks. The Windows CI fixture checks the actual initial policy and confirms that a retry does not re-enable it. ST-BK-02 separately verified the live 0.3.0 policy switch and an audited LocalSystem PowerShell session.
+
+Setup now upgrades a publisher-verified older service or restores a missing service using the enrollment on disk. It holds the replacement lock, keeps the prior signed image, and waits for an authenticated reconnect from the new service process. A failed reconnect restores the previous image. The signing rehearsal uses pinned published agents from 0.3.0 and 0.1.8 to verify reconnect, identity preservation, the existing disabled policy, and the default for agents that predate terminal support.

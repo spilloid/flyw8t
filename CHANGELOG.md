@@ -4,7 +4,9 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## 0.3.1 — 2026-12-04 (Windows Setup prerelease)
 
-- Enable Background Terminal by default for new enrollments through Windows Setup, with choices to start with access disabled. Existing enrollments keep their local policy.
+- Enable Background Terminal by default for new managed Windows enrollments, with choices to start with access disabled. Agents that already support Background Terminal keep their local policy.
+
+- Upgrade an existing Windows agent with a newer Setup package from the same console. Setup preserves enrollment, verifies the new service reconnects, and restores the previous agent if it fails. Setup can repair a removed service from the saved enrollment.
 
 ## 0.3.0 — 2026-12-01 (Terminal and Scripts prerelease)
 

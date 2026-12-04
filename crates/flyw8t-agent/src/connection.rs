@@ -813,15 +813,16 @@ pub async fn enroll(
     enroll_with_local_setup(cfg, token, pin, |_, _| Ok(())).await
 }
 
-/// Apply the administrator's setup choice before committing the new local enrollment.
+/// Apply the administrator's Background Terminal choice for a new managed Windows enrollment.
 #[cfg(windows)]
-pub async fn enroll_for_windows_setup(
+pub async fn enroll_windows(
     cfg: AgentConfig,
     token: &str,
+    pin: Option<Pin>,
     background_terminal: bool,
 ) -> Result<(Uuid, String, Option<Pinned>)> {
-    enroll_with_local_setup(cfg, token, None, |state_dir, device| {
-        if background_terminal {
+    enroll_with_local_setup(cfg, token, pin, |state_dir, device| {
+        if background_terminal && crate::config::is_default_state_dir(state_dir)? {
             crate::terminal::initialize_background_policy(state_dir, device)?;
         }
         Ok(())

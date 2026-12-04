@@ -4,7 +4,7 @@ flyw8t (pronounced *flyweight*) is a self-hosted remote monitoring and managemen
 
 **Windows enrollment.** Start in **Devices → Enroll a Windows device** or download an installer from a site. Open it on the PC you manage to enroll the signed **agent** and start its service. The signed **Technician** app opens from your device page on your Windows workstation. An end user can also share a screen with you in their browser. [Install and verify the Windows beta](docs/beta-trial.md) · [Product tour and screenshots](https://spilloid.github.io/flyw8t/)
 
-**0.3.0 Terminal and Scripts prerelease.** Open an opted-in Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
+**0.3.1 Windows Setup prerelease.** New managed Windows enrollments enable Background Terminal by default. Open the Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
 
 [![The Devices page shows the connection status of Windows PCs in a synthetic trial organization.](site/screenshots/devices.png)](https://spilloid.github.io/flyw8t/)
 

@@ -186,7 +186,8 @@ impl SignedRelease {
     }
 }
 
-fn windows_build_version(image: &[u8]) -> Option<&str> {
+/// Read the embedded version from a Windows x64 agent executable.
+pub fn windows_build_version(image: &[u8]) -> Option<&str> {
     const COFF_HEADER_END: usize = 24;
     const SECTION_HEADER_BYTES: usize = 40;
     const READ_ONLY_DATA: u32 = 0x4000_0040;
