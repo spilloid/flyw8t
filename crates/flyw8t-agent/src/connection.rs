@@ -806,9 +806,34 @@ async fn fetch_chain(ws: &mut Ws, pin: &Pin) -> Result<Pinned> {
 /// against the fingerprint before the device key is sent, and the organization the server enrolls it into must
 /// be the one given (ADR-0015 section 3); otherwise nothing is stored.
 pub async fn enroll(
+    cfg: AgentConfig,
+    token: &str,
+    pin: Option<Pin>,
+) -> Result<(Uuid, String, Option<Pinned>)> {
+    enroll_with_local_setup(cfg, token, pin, |_, _| Ok(())).await
+}
+
+/// Apply the administrator's setup choice before committing the new local enrollment.
+#[cfg(windows)]
+pub async fn enroll_for_windows_setup(
+    cfg: AgentConfig,
+    token: &str,
+    background_terminal: bool,
+) -> Result<(Uuid, String, Option<Pinned>)> {
+    enroll_with_local_setup(cfg, token, None, |state_dir, device| {
+        if background_terminal {
+            crate::terminal::initialize_background_policy(state_dir, device)?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn enroll_with_local_setup(
     mut cfg: AgentConfig,
     token: &str,
     pin: Option<Pin>,
+    prepare: impl FnOnce(&std::path::Path, Uuid) -> Result<()>,
 ) -> Result<(Uuid, String, Option<Pinned>)> {
     if cfg.device_id.is_some() || cfg.key_path().exists() {
         bail!(
@@ -868,6 +893,9 @@ pub async fn enroll(
                 }
             }
             std::fs::create_dir_all(&cfg.state_dir)?;
+            prepare(&cfg.state_dir, device_id).with_context(|| {
+                format!("Windows could not prepare Background Terminal for device {device_id}. Retire this device entry if it never checks in.")
+            })?;
             key.save(&cfg.key_path())?;
             if let Some(p) = &pinned {
                 crate::trust::store(&cfg.state_dir, p)?;

@@ -233,9 +233,17 @@ fn main() -> Result<()> {
     if let Some(mode) = windows_setup_mode::SetupMode::parse(std::env::args_os().skip(1)) {
         use windows_setup_mode::SetupMode;
         match mode {
-            SetupMode::Interactive => return windows_setup::run(own_file, false),
-            SetupMode::Elevated => return windows_setup::run(own_file, true),
-            SetupMode::Quiet => std::process::exit(windows_setup::run_quiet(own_file)),
+            SetupMode::Interactive => return windows_setup::run(own_file, None),
+            SetupMode::Elevated {
+                background_terminal,
+            } => {
+                return windows_setup::run(own_file, Some(background_terminal));
+            }
+            SetupMode::Quiet {
+                background_terminal,
+            } => {
+                std::process::exit(windows_setup::run_quiet(own_file, background_terminal));
+            }
         }
     }
     let cli = Cli::parse();

@@ -103,6 +103,8 @@ Flyw8t-Setup-x64.exe --quiet
 
 `/quiet` is equivalent. Setup enrolls the device, copies the original agent executable to Program Files, and starts the `flyw8t-agent` service. Quiet setup runs without dialogs, an elevation prompt, or a restart. It writes status to stdout and errors to stderr and waits for Windows to report that the service is running. Confirm check-in in the console. Retrying with the same package preserves the existing device identity and site. Setup can resume a stopped or missing service without consuming another enrollment use.
 
+New Windows Setup enrollments enable Background Terminal by default. Authorized Flyw8t technicians can then open PowerShell as LocalSystem without a desktop prompt. Choose No in the interactive installer or run `Flyw8t-Setup-x64.exe --quiet --no-background-terminal` to enroll with it off. A local administrator can change it after setup with `flyw8t-agent terminal-policy enable` or `flyw8t-agent terminal-policy disable`. Setup retries and agent upgrades preserve the policy of existing enrollments.
+
 If quiet setup finds a running service already enrolled with the same console, it returns success with the installed executable still in place. Apply the signed agent upgrade to an existing installation before relying on the new bundle's minimum version. On the upgraded agent's first authenticated check-in with a 0.3.0 or newer console, the console can supply the scope of the original enrollment token. Verify the recovered scope with `flyw8t-agent status --json`, then confirm the result in Intune. If the console no longer has that token record, the scope stays unknown and Intune leaves the device undetected.
 
 | Exit code | Meaning |

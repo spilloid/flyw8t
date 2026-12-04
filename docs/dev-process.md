@@ -614,3 +614,9 @@ The first Windows build linked successfully and passed the VC import check. Its 
 ## Participant Stop during a capture stall, 2026-11-30
 
 The Windows viewing helper now registers and observes its local Stop shortcut on a dedicated thread before capture starts. An independent same-family review checked registration failure, receiver teardown and the media loop. A sample already being written can finish. A blocked Windows capture call can retain its resources until Windows returns. The Windows regression delivers a notification to the registered thread while the frame channel stays empty and checks that the registration is released after Stop and after ordinary teardown.
+
+## Default Background Terminal for Windows Setup, 2026-12-04
+
+Windows Setup records the local administrator's Background Terminal choice during fresh enrollment. Interactive setup and the managed quiet path default to enabled. The opt-out remains available in both paths. Retrying setup after a stopped or removed service preserves a locally disabled policy and the original enrollment.
+
+The setup argument test passed on 10t7 and failed with the default mutated to disabled. The Windows x64 GNU agent and Windows installer acceptance fixture both passed cross-checks. The Windows CI fixture checks the actual initial policy and confirms that a retry does not re-enable it. ST-BK-02 separately verified the live 0.3.0 policy switch and an audited LocalSystem PowerShell session.

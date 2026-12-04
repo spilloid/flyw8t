@@ -8,6 +8,11 @@ Program
   Uninstall command     cmd.exe /d /c Uninstall-Flyw8t.cmd
   Install behavior      System
 
+Background Terminal is enabled by default on new enrollments. This allows
+authorized Flyw8t technicians to open PowerShell as LocalSystem. To enroll with
+it off, use Flyw8t-Setup-x64.exe --quiet --no-background-terminal as the install
+command. Existing enrollments keep their device policy.
+
 Requirements
   Architecture          x64
   Minimum OS            Select the oldest Windows release supported by your fleet.

@@ -172,13 +172,10 @@ async fn verify_local_terminal_policy(
     admin: &Browser,
     exe: &Path,
     device: Uuid,
+    checks: &[(Option<&str>, &str)],
 ) {
     let path = format!("/devices/{device}/background-terminal/check");
-    for (action, expected) in [
-        (None, "disabled"),
-        (Some("enable"), "enabled"),
-        (Some("disable"), "disabled"),
-    ] {
+    for &(action, expected) in checks {
         if let Some(action) = action {
             let mut command = Command::new(exe);
             command.args(["terminal-policy", action]);
@@ -435,7 +432,19 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     )
     .await;
     assert_success(&terminal, "LocalSystem PowerShell check");
-    verify_local_terminal_policy(&server, &admin, &installed, device).await;
+    verify_local_terminal_policy(
+        &server,
+        &admin,
+        &installed,
+        device,
+        &[
+            (None, "enabled"),
+            (Some("disable"), "disabled"),
+            (Some("enable"), "enabled"),
+            (Some("disable"), "disabled"),
+        ],
+    )
+    .await;
 
     let repeated = capture_as_system(
         package.to_str().unwrap(),
@@ -474,6 +483,8 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
         || async { server.state.registry.connected_since(device).is_some() },
     )
     .await;
+
+    verify_local_terminal_policy(&server, &admin, &installed, device, &[(None, "disabled")]).await;
 
     // The one-use package is spent. A service-only retry keeps the original identity and site.
     let removed = capture_as_system(
@@ -520,6 +531,7 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
         || async { server.state.registry.connected_since(device).is_some() },
     )
     .await;
+    verify_local_terminal_policy(&server, &admin, &installed, device, &[(None, "disabled")]).await;
     let current = AgentConfig::load(&state_dir).unwrap();
     assert_eq!(current.device_id, Some(device));
     assert_eq!(current.enrollment_scope, initial.enrollment_scope);
