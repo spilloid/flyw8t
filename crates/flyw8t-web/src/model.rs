@@ -354,7 +354,14 @@ pub struct DeviceActivityEvent {
     pub job: Option<Uuid>,
     pub job_action: Option<String>,
     pub support_session: Option<Uuid>,
+    pub native_desktop: Option<NativeDesktopActivity>,
     pub version_report: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct NativeDesktopActivity {
+    pub attempt_id: Uuid,
+    pub desktop: flyw8t_domain::desktop::PhysicalDesktop,
 }
 
 #[derive(Debug, Clone, Serialize)]

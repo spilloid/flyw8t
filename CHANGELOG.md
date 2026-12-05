@@ -2,6 +2,10 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
+## Unreleased
+
+- Add device-scoped storage and Device Activity rendering for native desktop receipts. The timeline associates endpoint-confirmed start and end with the technician and session reference. It shows an unknown outcome when the provider reports receipt loss.
+
 ## 0.3.0 — 2026-12-01 (Terminal and Scripts prerelease)
 
 Open an enrolled Windows device and choose **Terminal** for interactive PowerShell, or **Run script** to run an approved revision and inspect its outcome. The **Scripts** library also lets you choose a device. MCP can open the authenticated browser terminal and read its lifecycle status. Browser and MCP keyboard and mouse control, physical pre-login viewing, and native desktop session audit are targeted for 0.3.1. [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)

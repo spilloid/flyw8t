@@ -1636,6 +1636,14 @@ pub fn device_activity_page(
                     let session = event.support_session.map(|id| view! {
                         <p class="small"><a href=format!("/support/{id}")>"View support session"</a></p>
                     });
+                    let desktop = event.native_desktop.map(|activity| {
+                        use flyw8t_domain::desktop::PhysicalDesktop;
+                        let target = match activity.desktop {
+                            PhysicalDesktop::SignIn => "Windows sign-in desktop",
+                            PhysicalDesktop::SignedIn => "Signed-in Windows desktop",
+                        };
+                        view! { <p class="small muted">{target}" · Session reference "{activity.attempt_id.to_string()}</p> }
+                    });
                     view! {
                         <li>
                             <time datetime=fmt::iso(event.at)>{fmt::timestamp(event.at)}</time>
@@ -1643,6 +1651,7 @@ pub fn device_activity_page(
                             {event.version_report.map(|report| view! { <p class="small muted">{report}</p> })}
                             {job}
                             {session}
+                            {desktop}
                         </li>
                     }
                 }).collect_view()}

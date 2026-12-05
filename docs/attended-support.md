@@ -34,6 +34,14 @@ For a lab server and two computers on the same LAN, build `flyw8t-helper` with `
 
 Press **Ctrl+Alt+Shift+S** or use **End session** on either page to stop. Changing the active window, logging out, locking Windows, resizing the window or losing the support session stops sharing. The helper records local viewing consent in the session audit. This preview uses a direct WebRTC connection and grants viewing only. It is available as a separate lab build while keyboard, mouse, MCP access and signed helper distribution are still under development.
 
+### Native desktop receipts in Device Activity
+
+The server can persist a provider-approved native desktop attempt for an enrolled Windows device and its authenticated technician. A receipt is bound to the agent connection, desktop incarnation, approved viewer and attempt. Device Activity shows the technician, the Windows desktop type and a common session reference after the device confirms the first frame or confirms that the session ended. The server records an unknown outcome if the provider reports receipt loss. If the start receipt arrived, the known start remains in the timeline and the end is marked unknown.
+
+The activity audit event retains the session reference, desktop type, actor identities and lifecycle evidence. The attempt record retains the full binding for replay checks, including the browser-session ID, desktop incarnation and peer SHA-256 fingerprint.
+
+The physical pre-login provider and its authenticated receipt delivery are tracked in [#75](https://github.com/spilloid/flyw8t/issues/75). The existing browser screen share and Windows window-sharing preview keep their own consent and lifecycle events.
+
 ## Components and reuse
 
 ```text

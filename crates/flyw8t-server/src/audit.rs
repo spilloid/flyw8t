@@ -2,6 +2,7 @@
 
 use crate::auth::Principal;
 use serde_json::Value;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,7 @@ pub struct Audit {
     target_type: Option<&'static str>,
     target_id: Option<Uuid>,
     outcome: &'static str,
+    at: Option<OffsetDateTime>,
     client_ip: Option<String>,
     detail: Value,
 }
@@ -94,6 +96,7 @@ impl Audit {
             target_type: None,
             target_id: None,
             outcome: "success",
+            at: None,
             client_ip: None,
             detail: Value::Object(Default::default()),
         }
@@ -125,6 +128,11 @@ impl Audit {
         self
     }
 
+    pub(crate) fn at(mut self, at: OffsetDateTime) -> Self {
+        self.at = Some(at);
+        self
+    }
+
     pub fn detail(mut self, detail: Value) -> Self {
         self.detail = detail;
         self
@@ -133,8 +141,8 @@ impl Audit {
     pub async fn record<'e, E: sqlx::PgExecutor<'e>>(self, exec: E) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO audit_events (actor_type, actor_id, actor_label, channel, credential, organization_id,
-                                       action, target_type, target_id, outcome, client_ip, detail)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                                       action, target_type, target_id, outcome, client_ip, detail, at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, coalesce($13, now()))",
         )
         .bind(self.actor_type)
         .bind(self.actor_id)
@@ -148,6 +156,7 @@ impl Audit {
         .bind(self.outcome)
         .bind(self.client_ip)
         .bind(self.detail)
+        .bind(self.at)
         .execute(exec)
         .await?;
         Ok(())
