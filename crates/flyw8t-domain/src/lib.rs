@@ -5,6 +5,7 @@
 //! so they can be tested exhaustively without a database.
 
 pub mod access;
+pub mod desktop;
 pub mod evidence;
 pub mod finding;
 pub mod job;

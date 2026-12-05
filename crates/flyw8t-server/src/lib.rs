@@ -16,6 +16,7 @@ pub mod audit;
 pub mod auth;
 pub mod client_ip;
 pub mod config;
+pub mod desktop_audit;
 pub mod devices;
 pub mod directory;
 pub mod error;

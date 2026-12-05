@@ -319,6 +319,31 @@ async fn console_renders_cleanly_everywhere() {
     .execute(&server.state.db)
     .await
     .unwrap();
+    let native_attempt = uuid::Uuid::new_v4();
+    let native_detail = json!({
+        "attempt_id": native_attempt,
+        "technician_id": myself,
+        "technician": "technician@example.test",
+        "desktop": "sign_in",
+        "start_observed": true,
+    });
+    use flyw8t_server::audit::Audit;
+    for event in [
+        Audit::device(
+            windows_device,
+            "workstation.example.test",
+            "device.native_desktop.started",
+        ),
+        Audit::system("device.native_desktop.outcome_unknown").failed(),
+    ] {
+        event
+            .org(org)
+            .target("device", windows_device)
+            .detail(native_detail.clone())
+            .record(&server.state.db)
+            .await
+            .unwrap();
+    }
     // Synthetic completed script result: no PowerShell runs on this test agent.
     let (script_job,): (uuid::Uuid,) = sqlx::query_as(
         "INSERT INTO jobs (organization_id, device_id, action, request, timeout_secs, requested_by, request_channel, state, verification, deliver_by, started_at, finished_at, terminal_at, exit_code, stdout, result)
@@ -371,6 +396,10 @@ async fn console_renders_cleanly_everywhere() {
         (
             format!("/devices/{}/activity", agent.device_id),
             "device-activity",
+        ),
+        (
+            format!("/devices/{windows_device}/activity"),
+            "windows-device-activity",
         ),
         ("/jobs".into(), "jobs"),
         (format!("/jobs/{ok}"), "job-succeeded"),

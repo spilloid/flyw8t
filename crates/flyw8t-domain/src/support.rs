@@ -1,6 +1,6 @@
 //! Attended support session lifecycle. See `docs/attended-support.md`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,7 +128,7 @@ impl SupportState {
 
 /// What a session may do. A browser can share pixels and nothing more (`ViewScreen`); input
 /// needs the native helper and its own consent (`ControlInput`, ADR-0012).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     ViewScreen,

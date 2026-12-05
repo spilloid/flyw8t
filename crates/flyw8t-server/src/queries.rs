@@ -274,6 +274,7 @@ pub async fn device_activity(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<Value>,
     );
     let (all, orgs) = p.scope();
     let (at, source, id) = before.map_or((None, None, None), |c| (Some(c.0), Some(c.1), Some(c.2)));
@@ -289,12 +290,18 @@ pub async fn device_activity(
                FROM jobs j JOIN scoped_device d ON j.device_id = d.id AND j.organization_id = d.organization_id
          ), activity AS (
              SELECT a.at, 0::smallint AS source, a.id,
-                    CASE WHEN a.action IN ('device.support.connected', 'device.support.ended')
+                    CASE WHEN a.action IN ('device.support.connected', 'device.support.ended',
+                                           'device.native_desktop.started', 'device.native_desktop.ended',
+                                           'device.native_desktop.outcome_unknown')
                          THEN coalesce(a.detail->>'technician', a.actor_label) ELSE a.actor_label END AS actor,
                     CASE a.action
                          WHEN 'device.agent_update_policy' THEN a.action || '.' || (a.detail->>'to_opted_out')
                          WHEN 'device.agent_update_preflight' THEN a.action || '.' || (a.detail->>'policy')
                          WHEN 'device.agent_update_delivery' THEN a.action || '.' || (a.detail->>'policy')
+                         WHEN 'device.native_desktop.outcome_unknown' THEN
+                             CASE WHEN a.detail->>'start_observed' = 'true'
+                                  THEN 'device.native_desktop.end_unknown'
+                                  ELSE 'device.native_desktop.start_unknown' END
                          WHEN 'device.physical_console.result' THEN
                              CASE WHEN a.detail->>'status' IN ('active_console', 'no_interactive_user',
                                                                'no_console', 'unavailable', 'not_connected',
@@ -314,7 +321,9 @@ pub async fn device_activity(
                              CASE WHEN a.detail->>'reason' IN ('consent_declined', 'consent_timed_out')
                                   THEN a.action || '.' || (a.detail->>'reason') ELSE a.action END
                          ELSE a.action END AS action,
-                    a.outcome, NULL::uuid AS job, NULL::text AS job_action,
+                    CASE WHEN a.action = 'device.native_desktop.outcome_unknown'
+                         THEN 'unknown' ELSE a.outcome END AS outcome,
+                    NULL::uuid AS job, NULL::text AS job_action,
                     CASE WHEN a.action IN ('device.support.connected', 'device.support.ended')
                               AND ($2 OR a.detail->>'technician_id' = $8)
                          THEN a.detail->>'session_id' END AS support_session,
@@ -322,7 +331,11 @@ pub async fn device_activity(
                          WHEN 'device.connect' THEN a.detail->>'agent_version'
                          WHEN 'device.agent_update_preflight' THEN a.detail->'device_reported_candidate'->>'version'
                          WHEN 'device.agent_update_delivery' THEN a.detail->'approved_candidate'->>'version'
-                         END AS reported_version
+                         END AS reported_version,
+                    CASE WHEN a.action IN ('device.native_desktop.started', 'device.native_desktop.ended',
+                                           'device.native_desktop.outcome_unknown')
+                         THEN jsonb_build_object('attempt_id', a.detail->'attempt_id',
+                                                 'desktop', a.detail->'desktop') END AS native_desktop
                FROM audit_events a JOIN scoped_device d ON a.target_id = d.id
               WHERE a.target_type = 'device' AND (
                     a.organization_id = d.organization_id OR (
@@ -332,22 +345,25 @@ pub async fn device_activity(
               )
              UNION ALL
              SELECT a.at, 0::smallint, a.id, a.actor_label, a.action || '.' || (a.detail->>'to_enabled'),
-                    a.outcome, NULL::uuid, NULL::text, NULL::text, NULL::text
+                    a.outcome, NULL::uuid, NULL::text, NULL::text, NULL::text, NULL::jsonb
                FROM audit_events a JOIN scoped_device d ON a.organization_id = d.organization_id
               WHERE a.target_type = 'organization' AND a.action = 'organization.agent_update_policy'
                 AND a.target_id = d.organization_id AND a.at >= d.enrolled_at
              UNION ALL
-             SELECT a.at, 0::smallint, a.id, a.actor_label, a.action, a.outcome, j.id, j.action, NULL::text, NULL::text
+             SELECT a.at, 0::smallint, a.id, a.actor_label, a.action, a.outcome, j.id, j.action,
+                    NULL::text, NULL::text, NULL::jsonb
                FROM audit_events a JOIN device_jobs j ON a.target_id = j.id AND a.organization_id = j.organization_id
               WHERE a.target_type = 'job'
              UNION ALL
-             SELECT e.at, 1::smallint, e.id, e.actor, e.to_state, 'recorded', j.id, j.action, NULL::text, NULL::text
+             SELECT e.at, 1::smallint, e.id, e.actor, e.to_state, 'recorded', j.id, j.action,
+                    NULL::text, NULL::text, NULL::jsonb
                FROM job_events e JOIN device_jobs j ON e.job_id = j.id
               WHERE e.to_state IN ('dispatched', 'acknowledged', 'running', 'completed', 'failed',
                                    'timed_out', 'cancelled', 'expired', 'outcome_unknown')
                  OR (e.from_state = 'dispatched' AND e.to_state = 'queued')
          )
-         SELECT at, source, id, actor, action, outcome, job, job_action, support_session, reported_version FROM activity
+         SELECT at, source, id, actor, action, outcome, job, job_action, support_session,
+                reported_version, native_desktop FROM activity
           WHERE $4::timestamptz IS NULL OR (at, source, id) < ($4, $5, $6)
           ORDER BY at DESC, source DESC, id DESC LIMIT $7",
     )
@@ -380,6 +396,7 @@ pub async fn device_activity(
                 job_action,
                 support_session,
                 reported_version,
+                native_desktop,
             )| {
                 let label = match action.as_str() {
                     "device.enroll" => "Device enrolled",
@@ -492,6 +509,10 @@ pub async fn device_activity(
                     }
                     "device.support.connected" => "Linked screen share connected",
                     "device.support.ended" => "Linked screen share ended",
+                    "device.native_desktop.started" => "Device confirmed native desktop session start",
+                    "device.native_desktop.ended" => "Device confirmed native desktop session end",
+                    "device.native_desktop.start_unknown" => "Native desktop session start outcome unknown",
+                    "device.native_desktop.end_unknown" => "Native desktop session end outcome unknown",
                     "job.create" => "Job requested",
                     "job.authorize" => "Script run authorization submitted",
                     "script.schedule.create" => "Script schedule created",
@@ -520,6 +541,7 @@ pub async fn device_activity(
                     job,
                     job_action,
                     support_session: support_session.and_then(|id| id.parse().ok()),
+                    native_desktop: native_desktop.and_then(|detail| serde_json::from_value(detail).ok()),
                     version_report: reported_version
                         .filter(|v| {
                             !v.is_empty()

@@ -4,7 +4,9 @@ flyw8t (pronounced *flyweight*) is a self-hosted remote monitoring and managemen
 
 **Windows enrollment.** Start in **Devices → Enroll a Windows device** or download an installer from a site. Open it on the PC you manage to enroll the signed **agent** and start its service. The signed **Technician** app opens from your device page on your Windows workstation. An end user can also share a screen with you in their browser. [Install and verify the Windows beta](docs/beta-trial.md) · [Product tour and screenshots](https://spilloid.github.io/flyw8t/)
 
-**0.3.0 Terminal and Scripts prerelease.** Open an opted-in Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
+**0.3.1 native desktop audit prerelease.** The server can store endpoint-confirmed session receipts and display the technician and session reference in Device Activity. Production receipt delivery and physical Windows acceptance remain open. [Receipt details](docs/attended-support.md#native-desktop-receipts-in-device-activity) · [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
+
+**Terminal and Scripts.** Open an opted-in Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
 
 [![The Devices page shows the connection status of Windows PCs in a synthetic trial organization.](site/screenshots/devices.png)](https://spilloid.github.io/flyw8t/)
 
