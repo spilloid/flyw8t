@@ -2,9 +2,11 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
-## Unreleased
+## 0.3.1 — 2026-12-05 (native desktop audit prerelease)
 
-- Add device-scoped storage and Device Activity rendering for native desktop receipts. The timeline associates endpoint-confirmed start and end with the technician and session reference. It shows an unknown outcome when the provider reports receipt loss.
+The server can store receipts for an authorized native desktop session and show the technician and session reference in Device Activity. A first-frame receipt records the start. A confirmed stop records the end. If observation is lost after the first frame, the start remains visible and the end is marked unknown.
+
+This prerelease covers server-side receipt storage and the activity timeline. Integration tests used synthetic provider reports. Production receipt delivery, the Windows pre-login provider and physical Windows acceptance remain open. [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
 
 ## 0.3.0 — 2026-12-01 (Terminal and Scripts prerelease)
 
