@@ -108,6 +108,7 @@ pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
         can_run_scripts: p.can(Permission::RunScripts),
         flash,
         version: env!("CARGO_PKG_VERSION"),
+        is_alpha: p.is_alpha,
         family: FAMILY.get().cloned().unwrap_or_default(),
     }
 }
@@ -217,6 +218,7 @@ pub(crate) fn login_page_response(
             no_admin,
             &token,
             state.config.oidc.is_some(),
+            state.config.is_alpha,
         )),
     )
         .into_response()
@@ -466,12 +468,20 @@ pub async fn device(
                 && !job.state.is_terminal()
                 && job.state != flyw8t_domain::job::ExecState::OutcomeUnknown
         });
-        html(flyw8t_web::device_page(
+        let can_open_rdp = p.can(Permission::RunControlSessions)
+            && !d.row.retired
+            && d.os_family.eq_ignore_ascii_case("windows");
+        let mut response = Html(flyw8t_web::device_page(
             &ctx(&p, flash(q.m.as_deref())),
             d,
             &history,
             refreshing,
         ))
+        .into_response();
+        if can_open_rdp {
+            crate::browser_rdp::allow_form_redirect(&state, &mut response)?;
+        }
+        Ok(response)
     })
     .await
 }

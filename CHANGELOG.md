@@ -2,6 +2,12 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
+## Unreleased
+
+- Put **Join Session**, **RDP**, **Terminal**, and **Run Script** on the device page. Join Session opens your linked browser support session or offers a device-scoped invitation.
+- Let administrators link enrolled Windows devices to their Guacamole RDP connections. Technicians open the mapped connection in the browser after Flyw8t checks their device scope.
+- Mark the sign-in page and console as **ALPHA** when the deployment opts in.
+
 ## 0.3.1 — 2026-12-05 (native desktop audit prerelease)
 
 The server can store receipts for an authorized native desktop session and show the technician and session reference in Device Activity. A first-frame receipt records the start. A confirmed stop records the end. If observation is lost after the first frame, the start remains visible and the end is marked unknown.

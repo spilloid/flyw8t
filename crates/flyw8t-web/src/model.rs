@@ -32,6 +32,7 @@ pub struct PageCtx {
     pub flash: Option<Flash>,
     /// The server's own version, shown in the frame.
     pub version: &'static str,
+    pub is_alpha: bool,
     /// The operator's other products, as configured (`FLYW8T_FAMILY_LINKS`): links only, never a shared sign-in.
     pub family: Vec<FamilyLink>,
 }

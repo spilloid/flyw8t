@@ -1507,7 +1507,7 @@ async fn background_terminal_policy_is_scoped_live_and_audited() {
     let page = admin.get(&server, &format!("/devices/{device}")).await;
     let section = page.body.find("id=\"device-connection-options\"").unwrap();
     let button = page.body.find("Terminal</button>").unwrap();
-    let details = page.body.find("class=\"desktop-link-help\"").unwrap();
+    let details = page.body.find("desktop-link-help").unwrap();
     assert!(section < button && button < details);
     assert!(page.body.contains(&format!("action=\"{path}\"")));
 

@@ -224,15 +224,22 @@ async fn device_changes_respect_organization_scope_and_role() {
     assert!(run.body.contains("No approved revisions are available"));
     assert!(run.body.contains("Browse script library"));
     for text in [
-        "Start a screen share",
-        "grants control separately",
-        "Open physical desktop",
-        "Sign in with RDP",
-        "Open direct SSH",
+        "Join Session",
+        "RDP</button>",
+        "Terminal</button>",
+        "Run Script",
+        "Direct Windows tools",
     ] {
         assert!(allowed.body.contains(text), "missing {text}");
     }
-    assert!(!allowed.body.contains("flyw8t://open/powershell"));
+    let positions = [
+        "Join Session",
+        "RDP</button>",
+        "Terminal</button>",
+        "Run Script",
+    ]
+    .map(|label| allowed.body.find(label).unwrap());
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     let hidden = tech.get(&server, &format!("/devices/{}", b[0])).await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert!(!hidden.body.contains("flyw8t://"));
@@ -656,5 +663,124 @@ async fn retiring_disconnects_and_cannot_interleave_with_a_new_job() {
         }
     );
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn browser_actions_keep_the_selected_device_and_enforce_scope() {
+    let mut config = test_config(&fresh_database().await);
+    config.guacamole_url = Some("https://rdp.example.test/guacamole/".into());
+    let server = start(config).await;
+    let admin = server.admin_sudo().await;
+    let (org, devices) = org_with_devices(&server, &admin, "Browser fixture", 1).await;
+    let (_, other) = org_with_devices(&server, &admin, "Other organization", 1).await;
+    let tech = technician(&server, &admin, "browser-tech@example.test", org).await;
+    let id = devices[0];
+    for device in [id, other[0]] {
+        sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+            .bind(device)
+            .execute(&server.state.db)
+            .await
+            .unwrap();
+    }
+    let rdp = format!("/devices/{id}/rdp");
+    let settings = format!("{rdp}/settings");
+    let join = format!("/devices/{id}/join");
+
+    let console = tech.get(&server, &format!("/devices/{id}")).await;
+    assert!(console.headers["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("form-action 'self' https://rdp.example.test;"));
+    let listing = tech.get(&server, "/devices").await;
+    assert!(listing.headers["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("form-action 'self';"));
+
+    let page = tech.get(&server, &join).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Create screen-share invitation"));
+    assert!(page
+        .body
+        .contains(&format!("name=\"device\" value=\"{id}\"")));
+    assert_eq!(
+        tech.get(&server, &format!("/devices/{}/join", other[0]))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        tech.post(&server, &format!("/devices/{}/rdp", other[0]), &[])
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert!(tech
+        .post(&server, &rdp, &[])
+        .await
+        .body
+        .contains("needs a Guacamole connection link"));
+    assert_eq!(
+        tech.post(&server, &settings, &[("connection", "")])
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    for invalid in [
+        "https://attacker.example.test/guacamole/#/client/MTI",
+        "https://rdp.example.test/admin/#/client/MTI",
+        "https://rdp.example.test/guacamole/?token=secret#/client/MTI",
+        "https://rdp.example.test/guacamole/#/client/MTI%3Ftoken%3Dsecret",
+    ] {
+        let refused = admin
+            .post(&server, &settings, &[("connection", invalid)])
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            refused.body
+        );
+    }
+    let link = "https://rdp.example.test/guacamole/#/client/MTIAYwBwb3N0Z3Jlc3Fs";
+    let save = admin
+        .post(&server, &settings, &[("connection", link)])
+        .await;
+    assert_eq!(save.status, StatusCode::SEE_OTHER, "{}", save.body);
+    let opened = tech.post(&server, &rdp, &[]).await;
+    assert_eq!(opened.status, StatusCode::SEE_OTHER, "{}", opened.body);
+    assert_eq!(opened.location(), link);
+    let audit = tech.get(&server, &format!("/devices/{id}/activity")).await;
+    assert!(audit.body.contains("Browser RDP requested"));
+    assert!(!audit.body.contains("Browser RDP connected"));
+
+    let invite = tech
+        .post(
+            &server,
+            "/support",
+            &[
+                ("organization", &org.to_string()),
+                ("device", &id.to_string()),
+            ],
+        )
+        .await;
+    let session = extract(&invite.body, r#"/support/([0-9a-f-]{36})"#).unwrap();
+    sqlx::query("UPDATE support_sessions SET state='authorizing' WHERE id=$1::uuid")
+        .bind(&session)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        tech.get(&server, &join).await.location(),
+        format!("/support/{session}")
+    );
+    assert!(admin
+        .get(&server, &join)
+        .await
+        .body
+        .contains("Create screen-share invitation"));
     server.stop().await;
 }

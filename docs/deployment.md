@@ -65,6 +65,7 @@ Everything else is the console and may sit behind the proxy. Keep `/metrics` off
 |---|---|---|---|
 | `FLYW8T_DATABASE_URL` (or `DATABASE_URL`) | yes | — | PostgreSQL URL |
 | `FLYW8T_PUBLIC_URL` | yes | — | URL technicians and agents use; `https://` unless loopback. Use a **host name**, not an IP address (`http://localhost:8080` locally): browsers refuse passkeys for an IP address, and sudo mode (field definitions, users, API tokens) needs one. It must also be the address people actually open, since passkeys are bound to it |
+| `FLYW8T_ENVIRONMENT` | no | (none) | Set to `alpha` to show an ALPHA marker at sign-in and in the console header |
 | `FLYW8T_BIND` | no | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | listen address |
 | `FLYW8T_ICE_SERVERS` | no | `[]` | JSON array of STUN/TURN servers sent to the browsers for attended screen sharing. An empty array uses local ICE candidates. |
 | `FLYW8T_TLS_CERT`, `FLYW8T_TLS_KEY` | together | — | PEM chain and key for native TLS |

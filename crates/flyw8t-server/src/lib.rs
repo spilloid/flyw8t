@@ -14,6 +14,7 @@ pub mod agent_update_release;
 pub mod api;
 pub mod audit;
 pub mod auth;
+mod browser_rdp;
 pub mod client_ip;
 pub mod config;
 pub mod desktop_audit;
@@ -213,6 +214,12 @@ pub fn router(state: Shared) -> Router {
         .route("/probe/heartbeat", post(network::heartbeat))
         .route("/devices/{id}", get(web::device))
         .route("/devices/{id}/activity", get(web::device_activity))
+        .route("/devices/{id}/join", get(support::join_device))
+        .route("/devices/{id}/rdp", post(browser_rdp::open))
+        .route(
+            "/devices/{id}/rdp/settings",
+            get(browser_rdp::settings).post(browser_rdp::save),
+        )
         .route(
             "/devices/{id}/physical-console/check",
             post(web::check_physical_console),

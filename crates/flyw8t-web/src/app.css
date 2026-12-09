@@ -68,6 +68,7 @@ h3 { font-size: 0.95rem; margin: 1rem 0 0.4rem; }
 .top { display: flex; align-items: center; gap: 1rem; padding: 0.6rem 1rem; background: var(--surface); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { font-weight: 700; font-size: 1.1rem; text-decoration: none; color: var(--text); letter-spacing: 0.02em; display: inline-flex; align-items: center; gap: 0.5rem; }
 .brand img { width: 1.5rem; height: 1.5rem; border-radius: 5px; }
+.alpha-marker { border-radius: 4px; padding: 0.15rem 0.35rem; background: #1648bd; color: #fff; font: 700 0.7rem/1.2 var(--mono); letter-spacing: 0.08em; }
 .top nav { display: flex; gap: 0.2rem; flex-wrap: wrap; flex: 1; }
 .navgroup { display: contents; }
 .navlabel { display: none; }

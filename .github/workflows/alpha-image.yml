@@ -1,0 +1,45 @@
+name: Flywat alpha image
+
+on:
+  push:
+    branches: [alpha/flywat]
+
+concurrency:
+  group: flywat-alpha-image
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and smoke-test alpha image
+        id: build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/flyw8t-server:alpha-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          docker build -f deploy/compose/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${version}" \
+            --label 'spillerstech.us.release-channel=alpha' \
+            --tag "$image" .
+          test "$(docker run --rm "$image" --version)" = "flyw8t-server $version"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Publish alpha digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.build.outputs.image }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          case "$ref" in *@sha256:*) ;; *) echo "Alpha digest missing"; exit 1 ;; esac
+          printf 'Flywat alpha image `%s@%s`\n' "$IMAGE" "${ref#*@}" >> "$GITHUB_STEP_SUMMARY"

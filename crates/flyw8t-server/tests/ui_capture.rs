@@ -630,7 +630,7 @@ async fn console_renders_cleanly_everywhere() {
                 }
                 let script_entry = match *name {
                     "windows-device" => {
-                        Some((format!("/devices/{windows_device}/scripts"), "Run script"))
+                        Some((format!("/devices/{windows_device}/scripts"), "Run Script"))
                     }
                     "scripts" => Some(("/scripts/devices".into(), "Run on a device")),
                     "script-devices" => Some((

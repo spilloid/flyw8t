@@ -1080,6 +1080,34 @@ async fn linked_support_device(
     })
 }
 
+/// Continue the technician's linked browser session, or offer its scoped invitation.
+pub async fn join_device(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let result = async {
+        let device = linked_support_device(&state, &p, id).await?;
+        let current: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM support_sessions
+             WHERE linked_device_id = $1 AND organization_id = $2 AND created_by = $3
+               AND ended_at IS NULL AND state IN ('authorizing', 'awaiting_helper', 'connecting', 'connected')
+             ORDER BY created_at DESC LIMIT 2",
+        )
+        .bind(device.id)
+        .bind(device.organization.id)
+        .bind(p.user_id)
+        .fetch_all(&state.db)
+        .await?;
+        if let [session] = current.as_slice() {
+            return crate::web::to(format!("/support/{session}"));
+        }
+        list(&state, &p, None, Some(device)).await
+    }
+    .await;
+    result.unwrap_or_else(|error| error_response(Some(&crate::web::ctx(&p, None)), error))
+}
+
 pub async fn list_page(
     State(state): State<Shared>,
     WebUser(p): WebUser,
@@ -1108,12 +1136,13 @@ async fn list(
     p.require(Permission::RunSupportSessions)?;
     let (all, orgs) = p.scope();
     let rows: Vec<SessionRow> = sqlx::query_as(&format!(
-        "{SESSION_SELECT} WHERE {} ORDER BY s.created_at DESC LIMIT 50",
+        "{SESSION_SELECT} WHERE {} AND ($4::uuid IS NULL OR s.linked_device_id = $4) ORDER BY s.created_at DESC LIMIT 50",
         session_scope(1)
     ))
     .bind(all)
     .bind(p.user_id)
     .bind(&orgs)
+    .bind(device.as_ref().map(|d| d.id))
     .fetch_all(&state.db)
     .await?;
     let now = OffsetDateTime::now_utc();

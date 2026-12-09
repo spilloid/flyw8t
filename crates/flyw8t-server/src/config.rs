@@ -15,6 +15,10 @@ pub struct Config {
     pub bind: SocketAddr,
     /// The URL technicians and agents use to reach this server.
     pub public_url: String,
+    /// Visually identify an alpha deployment in the browser.
+    pub is_alpha: bool,
+    /// HTTPS base URL of the operator-managed Guacamole gateway.
+    pub guacamole_url: Option<String>,
     /// Native TLS (PEM chain, PEM key). Omit when a reverse proxy terminates TLS.
     pub tls: Option<(PathBuf, PathBuf)>,
     pub bootstrap_admin: Option<(String, String)>,
@@ -188,6 +192,7 @@ impl Config {
             database_url,
             bind,
             public_url: public_url.trim_end_matches('/').to_string(),
+            is_alpha: var("FLYW8T_ENVIRONMENT").as_deref() == Some("alpha"),
             tls,
             bootstrap_admin,
             ice_servers: var("FLYW8T_ICE_SERVERS").unwrap_or_else(|| "[]".into()),
@@ -235,6 +240,7 @@ impl Config {
                 Some("false") => false,
                 Some(other) => bail!("FLYW8T_REQUIRE_MFA must be true or false, not {other:?}"),
             },
+            guacamole_url: var("FLYW8T_GUACAMOLE_URL"),
             family_links: match var("FLYW8T_FAMILY_LINKS") {
                 None => Vec::new(),
                 Some(v) => parse_family_links(&v)?,
@@ -252,6 +258,8 @@ impl Config {
             database_url: String::new(),
             bind: "127.0.0.1:0".parse().unwrap(),
             public_url: "http://127.0.0.1".into(),
+            is_alpha: false,
+            guacamole_url: None,
             tls: None,
             bootstrap_admin: None,
             heartbeat_secs: 30,
@@ -276,6 +284,9 @@ impl Config {
     /// Plaintext is allowed only when the public URL is loopback. A deployment reachable
     /// from anywhere else must present HTTPS, natively or through a proxy.
     pub fn validate(&self) -> Result<()> {
+        if let Some(url) = self.guacamole_url.as_deref() {
+            crate::browser_rdp::gateway_url(url)?;
+        }
         if let Some(oidc) = &self.oidc {
             oidc.validate()?;
         }

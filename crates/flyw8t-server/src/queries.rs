@@ -507,6 +507,8 @@ pub async fn device_activity(
                     "device.background_terminal.end_unconfirmed" => {
                         "Background terminal end unconfirmed"
                     }
+                    "device.browser_rdp.open_requested" => "Browser RDP requested",
+                    "device.browser_rdp.configured" => "Browser RDP connection updated",
                     "device.support.connected" => "Linked screen share connected",
                     "device.support.ended" => "Linked screen share ended",
                     "device.native_desktop.started" => "Device confirmed native desktop session start",

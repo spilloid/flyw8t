@@ -226,3 +226,11 @@ Run `cargo test -p flyw8t-server --test support_browser -- --ignored` with
 For deterministic media, set `FLYW8T_TEST_SYNTHETIC_CAPTURE=1`. After the
 participant clicks Allow, Chrome shares an animated canvas. Omit the setting
 to exercise the platform's normal test capture source and picker behavior.
+
+## Connect from a device
+
+Choose **Join Session** on the device page. One active browser support session you started for that device opens directly. If more than one session is active, choose the intended one from the device’s session list. When you need a new session, the form uses the device’s organization and asks only for the invitation details. Device-linked invitations share the screen the participant chooses.
+
+For **RDP**, the deployment operator sets `FLYW8T_GUACAMOLE_URL` to the HTTPS base address of an existing Guacamole gateway. A Flyw8t administrator opens **Configure browser RDP** on the Windows device and saves the matching Guacamole client URL. Use a Guacamole connection whose Windows target and access grants match that enrolled device. Guacamole authenticates the technician and applies its RDP permissions. Flyw8t records the requested handoff in Device Activity. It cannot confirm that the Windows sign-in succeeded.
+
+**Terminal** and **Run Script** remain in Flyw8t. The device page’s **Direct Windows tools** section carries the existing Technician launch options.

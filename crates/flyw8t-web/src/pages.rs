@@ -68,6 +68,10 @@ pub(crate) fn shell(
     shell_with(title, ctx, active, refresh, None, body)
 }
 
+fn alpha_marker() -> impl IntoView {
+    view! { <span class="alpha-marker">"ALPHA"</span> }
+}
+
 /// The authenticated page frame. Pages that need JavaScript supply their own script.
 fn shell_with(
     title: &str,
@@ -140,7 +144,7 @@ fn shell_with(
             <body class="app">
                 <a class="skip" href="#main">"Skip to content"</a>
                 <header class="top">
-                    <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="24" height="24"/>"flyw8t"</a>
+                    <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="24" height="24"/>"flyw8t"{ctx.is_alpha.then(alpha_marker)}</a>
                     <nav aria-label="Main">{nav}{family}</nav>
                     <form class="logout" method="post" action="/logout">
                         <input type="hidden" name="csrf" value=csrf/>
@@ -304,7 +308,13 @@ fn job_table(rows: Vec<JobRow>, now: OffsetDateTime, show_device: bool) -> impl 
 // ---------------------------------------------------------------------------------------
 
 /// The sign-in page. `login_token` is the value of the sign-in cookie set with it (login CSRF).
-pub fn login_page(error: Option<String>, no_admin: bool, login_token: &str, oidc: bool) -> String {
+pub fn login_page(
+    error: Option<String>,
+    no_admin: bool,
+    login_token: &str,
+    oidc: bool,
+    is_alpha: bool,
+) -> String {
     let note = no_admin.then(|| {
         view! {
             <p class="flash bad">
@@ -319,7 +329,7 @@ pub fn login_page(error: Option<String>, no_admin: bool, login_token: &str, oidc
             {head("Sign in · flyw8t".into(), None, None)}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"</h1>
+                    <h1>"flyw8t"{is_alpha.then(alpha_marker)}</h1>
                     <p class="muted">"Lightweight agents. Heavyweight control."</p>
                     {note}
                     {err}
@@ -1146,48 +1156,89 @@ fn windows_downloads(component: &str, label: &'static str) -> impl IntoView {
 }
 
 fn desktop_launch_section(ctx: &PageCtx, d: &DeviceDetail) -> Option<impl IntoView> {
-    if !ctx.can_support || d.row.retired {
+    if !ctx.can_support || d.row.retired || !d.os_family.eq_ignore_ascii_case("windows") {
         return None;
     }
-    let windows = d.os_family.eq_ignore_ascii_case("windows");
     let host = flyw8t_protocol::desktop_link::host(&d.row.hostname);
     let query = host.map(|h| format!("?host={h}")).unwrap_or_default();
     let target = match host {
         Some(h) => format!("Confirm {h} in Technician before connecting."),
         None => "Enter the computer name or IP address in Technician.".into(),
     };
-    let help = format!("/support?device={}", d.row.id);
     Some(view! {
-        <section class="device-section" aria-labelledby="desktop-launch-title">
-            <h2 id="desktop-launch-title">"Connect"</h2>
-            <div class="device-session-actions">
-                <div>
-                    <a class="device-button" href=help aria-describedby="desktop-help-hint">"Start a screen share"</a>
-                    <p class="muted small" id="desktop-help-hint">"Send an invitation. The person chooses what to share and grants control separately."</p>
-                </div>
-                {windows.then(|| view! {
-                    <div>
-                        <a class="device-button" href=format!("flyw8t://open/console{query}") aria-describedby="desktop-control-hint">"Open physical desktop"</a>
-                        <p class="muted small" id="desktop-control-hint">"Open Technician to connect to the signed-in physical desktop when Windows policy allows it."</p>
-                    </div>
-                    <div>
-                        <a class="device-button" href=format!("flyw8t://open/sign-in{query}") aria-describedby="desktop-rdp-hint">"Sign in with RDP"</a>
-                        <p class="muted small" id="desktop-rdp-hint">"Open Technician to start or resume a Windows session. The physical screen may lock."</p>
-                    </div>
-                })}
-            </div>
-            {windows.then(|| view! {
-                <details class="desktop-link-help">
-                    <summary>"Technician and connection options"</summary>
-                    <p class="muted small">{target}" Direct connections require a LAN or VPN route."</p>
-                    <p><a href=format!("flyw8t://open/assist{query}")>"Help a Windows session through Technician"</a></p>
-                    <p><a href=format!("flyw8t://open/terminal{query}")>"Open direct SSH"</a>" · Opens Technician and requires a separate SSH service on the device."</p>
-                    {windows_downloads("technician", "Download Flyw8t Technician (Windows x64)")}
-                    <p class="muted small">"Check the executable against SHA256SUMS and verify the publisher signature. Open Technician and choose Browser links → Enable for this Windows user."</p>
-                </details>
-            })}
-        </section>
+        <details class="device-section desktop-link-help">
+            <summary>"Direct Windows tools"</summary>
+            <p class="muted small">{target}" These connections use a LAN or VPN route."</p>
+            <ul>
+                <li><a href=format!("flyw8t://open/console{query}")>"Open physical desktop"</a>" · Windows policy must allow access."</li>
+                <li><a href=format!("flyw8t://open/sign-in{query}")>"Sign in with RDP through Technician"</a></li>
+                <li><a href=format!("flyw8t://open/assist{query}")>"Help a Windows session through Technician"</a></li>
+                <li><a href=format!("flyw8t://open/terminal{query}")>"Open direct SSH"</a>" · Requires SSH on the device."</li>
+            </ul>
+            {windows_downloads("technician", "Download Flyw8t Technician (Windows x64)")}
+            <p class="muted small">"Check the executable against SHA256SUMS and verify the publisher signature. Open Technician and choose Browser links → Enable for this Windows user."</p>
+        </details>
     })
+}
+
+pub fn browser_rdp_unavailable(
+    ctx: &PageCtx,
+    device: uuid::Uuid,
+    name: &str,
+    gateway_configured: bool,
+) -> String {
+    shell(
+        "RDP",
+        ctx,
+        Nav::Devices,
+        None,
+        view! {
+            <p class="crumbs"><a href=format!("/devices/{device}#device-connection-options")>{name.to_owned()}</a></p>
+            <h1>"RDP"</h1>
+            <p>{if gateway_configured {
+                "This device needs a Guacamole connection link. Ask an administrator to link its RDP connection."
+            } else {
+                "An administrator needs to configure the browser RDP gateway first."
+            }}</p>
+            {(gateway_configured && ctx.is_admin).then(|| view! {
+                <p><a class="button" href=format!("/devices/{device}/rdp/settings")>"Configure browser RDP"</a></p>
+            })}
+        },
+    )
+}
+
+pub fn browser_rdp_settings(
+    ctx: &PageCtx,
+    device: uuid::Uuid,
+    name: &str,
+    form: Option<(String, Option<String>)>,
+) -> String {
+    shell(
+        "Configure browser RDP",
+        ctx,
+        Nav::Devices,
+        None,
+        view! {
+            <p class="crumbs"><a href=format!("/devices/{device}#device-connection-options")>{name.to_owned()}</a></p>
+            <h1>"Configure browser RDP"</h1>
+            {if let Some((gateway, existing)) = form {
+                view! {
+                    <p>"Open the device’s RDP connection in Guacamole and copy its connection URL."
+                        " The gateway still controls who can use it."</p>
+                    <form class="card stack" method="post" action=format!("/devices/{device}/rdp/settings")>
+                        <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                        <label>"Guacamole connection URL"
+                            <input type="url" name="connection" maxlength="768" value=existing.unwrap_or_default()/>
+                        </label>
+                        <p class="muted small">"Gateway: "{gateway}". Clear the URL and save to remove the link."</p>
+                        <button type="submit">"Save connection"</button>
+                    </form>
+                }.into_any()
+            } else {
+                view! { <p>"Set "<code>"FLYW8T_GUACAMOLE_URL"</code>" to the gateway’s HTTPS address before linking a connection."</p> }.into_any()
+            }}
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1497,6 +1548,8 @@ pub fn device_page(
     let manage = manage_section(ctx, &d);
     let desktop = desktop_launch_section(ctx, &d);
     let windows = d.os_family.eq_ignore_ascii_case("windows");
+    let join = ctx.can_support && !d.row.retired;
+    let rdp = ctx.can_control && windows && !d.row.retired;
     let run_scripts = ctx.can_run_scripts && windows && !d.row.retired;
     let terminal = (ctx.can_support || ctx.can_control) && windows && !d.row.retired;
     let terminal_note = if !ctx.can_control {
@@ -1539,10 +1592,16 @@ pub fn device_page(
                 <p class="crumbs"><a href="/devices">"Devices"</a></p>
                 <h1>{title.clone()}" "{connection_badge(&d.row.connection, now)}</h1>
                 <p class="device-location">{org_line.clone()}{hostname}{tags}</p>
-                {(run_scripts || terminal).then(|| view! {
+                {(join || rdp || run_scripts || terminal).then(|| view! {
                     <div class="device-action-group">
-                        {run_scripts.then(|| view! {
-                            <a class="device-button" href=format!("/devices/{}/scripts", d.row.id)>"Run script"</a>
+                        {join.then(|| view! {
+                            <a class="device-button" href=format!("/devices/{}/join", d.row.id)>"Join Session"</a>
+                        })}
+                        {rdp.then(|| view! {
+                            <form method="post" action=format!("/devices/{}/rdp", d.row.id)>
+                                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                                <button type="submit" class="device-button" aria-describedby="rdp-hint">"RDP"</button>
+                            </form>
                         })}
                         {terminal.then(|| view! {
                             <form method="post" action=format!("/devices/{}/background-terminal/check", d.row.id)>
@@ -1551,7 +1610,13 @@ pub fn device_page(
                                     aria-describedby=terminal_note.map(|_| "background-terminal-hint")>"Terminal"</button>
                             </form>
                         })}
+                        {run_scripts.then(|| view! {
+                            <a class="device-button" href=format!("/devices/{}/scripts", d.row.id)>"Run Script"</a>
+                        })}
                     </div>
+                    {rdp.then(|| view! {
+                        <p class="muted small" id="rdp-hint">"RDP signs in to Windows and may lock the local screen."</p>
+                    })}
                     {terminal.then(|| terminal_note.map(|note| view! {
                         <p class="muted small" id="background-terminal-hint">{note}</p>
                     }))}
@@ -1569,6 +1634,9 @@ pub fn device_page(
             <div class="device-columns">
                 <div class="device-operations">
                     {desktop}
+                    {(rdp && ctx.is_admin).then(|| view! {
+                        <p><a href=format!("/devices/{}/rdp/settings", d.row.id)>"Configure browser RDP"</a></p>
+                    })}
                     <section id="device-jobs" class="device-section">
                         <h2>"Job history"</h2>
                         {job_table(d.recent_jobs.clone(), now, false)}
@@ -2673,6 +2741,7 @@ pub fn support_list_page(
     control_available: bool,
 ) -> String {
     let now = ctx.now;
+    let device_detail = device.as_ref().map(|d| (d.id, d.name.clone()));
     let invite = invite.map(|i| {
         let href = format!("/support/{}", i.session_id);
         view! {
@@ -2686,7 +2755,8 @@ pub fn support_list_page(
             </section>
         }
     });
-    let rows = if sessions.is_empty() {
+    let has_sessions = !sessions.is_empty();
+    let rows = if !has_sessions {
         view! { <p class="empty">"No support sessions yet."</p> }.into_any()
     } else {
         let body = sessions
@@ -2729,7 +2799,7 @@ pub fn support_list_page(
         .collect_view();
     let request = match device {
         Some(d) => view! {
-            <p>"Link this screen share to "<strong>{d.name}</strong>" in "{d.organization.name}". The participant chooses the source to share."</p>
+            <p>"Send an invitation to the person at "<strong>{d.name}</strong>". The participant chooses the source to share."</p>
             <form method="post" action="/support" class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <input type="hidden" name="device" value=d.id.to_string()/>
@@ -2753,18 +2823,24 @@ pub fn support_list_page(
             </form>
         }.into_any(),
     };
+    let scoped = device_detail.is_some();
     let body = view! {
-        <h1>"Support"</h1>
+        {device_detail.map(|(id, name)| view! {
+            <p class="crumbs"><a href=format!("/devices/{id}#device-connection-options")>{name}</a></p>
+        })}
+        <h1>{if scoped { "Join Session" } else { "Support" }}</h1>
         {no_orgs}
         {invite}
         <section class="card">
             <h2>"Start an attended session"</h2>
             {request}
         </section>
-        <section>
-            <h2>"Recent sessions"</h2>
-            {rows}
-        </section>
+        {(!scoped || has_sessions).then(|| view! {
+            <section>
+                <h2>"Recent sessions"</h2>
+                {rows}
+            </section>
+        })}
     };
     shell("Support", ctx, Nav::Support, None, body)
 }
@@ -4225,8 +4301,31 @@ mod tests {
             can_run_scripts: true,
             flash: None,
             version: "9.9.9",
+            is_alpha: false,
             family: Vec::new(),
         }
+    }
+
+    #[test]
+    fn alpha_marker_appears_only_when_enabled() {
+        let render_console = |ctx: &PageCtx| {
+            shell(
+                "Overview",
+                ctx,
+                Nav::Overview,
+                None,
+                view! { <p>"Fleet"</p> },
+            )
+        };
+        let context = ctx();
+        assert!(!render_console(&context).contains("alpha-marker"));
+        assert!(!login_page(None, false, "", false, false).contains("alpha-marker"));
+        let alpha = PageCtx {
+            is_alpha: true,
+            ..context
+        };
+        assert!(render_console(&alpha).contains("ALPHA"));
+        assert!(login_page(None, false, "", false, true).contains("ALPHA"));
     }
 
     #[test]
