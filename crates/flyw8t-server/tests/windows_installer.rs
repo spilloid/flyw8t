@@ -6,11 +6,12 @@ mod common;
 mod intune_bundle;
 
 use common::*;
-use flyw8t_agent::{config, service, AgentConfig};
+use flyw8t_agent::{service, service_instance::ServiceInstance, AgentConfig};
 use flyw8t_protocol::{enrollment_package::EnrollmentPackage, messages::EnrollmentScope};
 use reqwest::{header, StatusCode};
 use std::{
     io::Cursor,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Output,
     time::Duration,
@@ -18,7 +19,7 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     process::Command,
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 use uuid::Uuid;
 
@@ -29,12 +30,45 @@ struct Installation {
 
 impl Drop for Installation {
     fn drop(&mut self) {
-        if service::status().ok().flatten().is_some() {
-            let _ = service::uninstall();
+        match service::status_for(&self.state) {
+            Ok(Some(_)) if service::uninstall_for(&self.state).is_ok() => {}
+            Ok(None) => {}
+            _ => return,
         }
-        let _ = std::fs::remove_dir_all(&self.state);
+        let _ = std::fs::remove_dir_all(self.state.parent().unwrap());
         let _ = std::fs::remove_dir_all(&self.program);
     }
+}
+
+impl Installation {
+    fn unused(instance: &ServiceInstance) -> Self {
+        let state = instance.state_dir().unwrap();
+        let program = instance
+            .install_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        assert!(service::status_for(&state).unwrap().is_none());
+        assert!(!state.parent().unwrap().try_exists().unwrap());
+        assert!(!program.try_exists().unwrap());
+        Self { state, program }
+    }
+}
+
+fn relay_agent_endpoint(agent_endpoint: TcpListener, console: SocketAddr) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let (mut client, _) = agent_endpoint.accept().await.unwrap();
+            connections.spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(console).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+            while connections.try_join_next().is_some() {}
+        }
+    })
 }
 
 async fn setup(executable: &Path, flag: &str) -> Output {
@@ -171,22 +205,29 @@ async fn verify_local_terminal_policy(
     server: &TestServer,
     admin: &Browser,
     exe: &Path,
+    state: &Path,
     device: Uuid,
 ) {
     let path = format!("/devices/{device}/background-terminal/check");
     for (action, expected) in [
-        (None, "disabled"),
-        (Some("enable"), "enabled"),
+        (None, "enabled"),
         (Some("disable"), "disabled"),
+        (Some("enable"), "enabled"),
     ] {
         if let Some(action) = action {
             let mut command = Command::new(exe);
-            command.args(["terminal-policy", action]);
+            command
+                .arg("--state-dir")
+                .arg(state)
+                .args(["terminal-policy", action]);
             let output = run_fixture_command(command, "changing local terminal policy").await;
             assert_success(&output, "changing local terminal policy");
         }
         let mut command = Command::new(exe);
-        command.args(["terminal-policy", "status"]);
+        command
+            .arg("--state-dir")
+            .arg(state)
+            .args(["terminal-policy", "status"]);
         let output = run_fixture_command(command, "reading local terminal policy").await;
         assert_success(&output, "reading local terminal policy");
         assert_eq!(
@@ -252,32 +293,22 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     );
     let expect_signed = std::env::var("FLYW8T_TEST_EXPECT_SIGNED_INSTALL").as_deref() == Ok("1");
     let baseline = std::fs::read(&binary).unwrap();
-    let state_dir = config::default_state_dir().unwrap();
-    let state_root = state_dir.parent().unwrap();
-    let installed = service::install_path().unwrap();
-    assert!(
-        service::status().unwrap().is_none(),
-        "a disposable machine without the service is required"
-    );
-    assert!(
-        !state_root.try_exists().unwrap() && !installed.parent().unwrap().try_exists().unwrap(),
-        "a disposable machine without Flyw8t state is required"
-    );
-
-    let empty = setup(&binary, "--quiet").await;
-    assert_eq!(empty.status.code(), Some(87));
-    assert!(!state_root.exists());
-    let _installation = Installation {
-        state: state_root.to_owned(),
-        program: installed.parent().unwrap().to_owned(),
-    };
-
     // The package points to a separate loopback listener so enrollment connectivity can
     // change while the console and database stay up.
     let agent_endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = test_config(&fresh_database().await);
     let agent_port = agent_endpoint.local_addr().unwrap().port();
     config.public_url = format!("http://localhost:{agent_port}");
+    let instance = ServiceInstance::for_console(&config.public_url).unwrap();
+    let installation = Installation::unused(&instance);
+    let state_dir = instance.state_dir().unwrap();
+    let installed = instance.install_path().unwrap();
+    assert!(service::status().unwrap().is_none());
+
+    let empty = setup(&binary, "--quiet").await;
+    assert_eq!(empty.status.code(), Some(87));
+    assert!(!state_dir.parent().unwrap().exists());
+
     let server = start(config).await;
     server
         .state
@@ -362,7 +393,7 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     refused.expect("the first setup never reached its packaged enrollment endpoint");
     assert_eq!(offline.code, 1);
     assert!(String::from_utf8_lossy(&offline.stderr).contains("Enrollment failed"));
-    assert!(service::status().unwrap().is_none());
+    assert!(service::status_for(&state_dir).unwrap().is_none());
     assert!(!state_dir.join("agent.json").try_exists().unwrap());
     assert!(!state_dir.join("device.key").try_exists().unwrap());
     let (devices, token_uses): (i64, i32) = sqlx::query_as(
@@ -377,19 +408,7 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     assert_intune_detection(&detector, false).await;
 
     // Restore connectivity at the same address and rerun the very same package.
-    let console = server.addr;
-    let relay = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let (mut client, _) = agent_endpoint.accept().await.unwrap();
-            connections.spawn(async move {
-                if let Ok(mut upstream) = TcpStream::connect(console).await {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                }
-            });
-            while connections.try_join_next().is_some() {}
-        }
-    });
+    let relay = relay_agent_endpoint(agent_endpoint, server.addr);
     let first = run_as_system(
         &package,
         "--quiet",
@@ -435,7 +454,44 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     )
     .await;
     assert_success(&terminal, "LocalSystem PowerShell check");
-    verify_local_terminal_policy(&server, &admin, &installed, device).await;
+    verify_local_terminal_policy(&server, &admin, &installed, &state_dir, device).await;
+
+    let first_connection = server.state.registry.connected_since(device).unwrap();
+    let (second, second_installation, second_device, second_relay) =
+        install_second_console(&baseline, temp.path()).await;
+    let second_connection = second
+        .state
+        .registry
+        .connected_since(second_device)
+        .unwrap();
+    assert_eq!(
+        server.state.registry.connected_since(device),
+        Some(first_connection)
+    );
+    assert_ne!(device, second_device);
+
+    let conflicting = temp.path().join("Conflicting-Setup.exe");
+    let mut conflicting_bytes = baseline.clone();
+    let (_, mut conflicting_package) =
+        EnrollmentPackage::read(&mut std::fs::File::open(&package).unwrap())
+            .unwrap()
+            .unwrap();
+    conflicting_package.server_url.push_str("/other-console");
+    conflicting_package.append(&mut conflicting_bytes).unwrap();
+    std::fs::write(&conflicting, conflicting_bytes).unwrap();
+    let conflicting = capture_as_system(
+        conflicting.to_str().unwrap(),
+        "--quiet",
+        temp.path(),
+        "LocalSystem setup refuses a conflicting base path on the same hostname",
+    )
+    .await;
+    assert_eq!(conflicting.code, 1);
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("different console URL"));
+    assert_eq!(
+        server.state.registry.connected_since(device),
+        Some(first_connection)
+    );
 
     let repeated = capture_as_system(
         package.to_str().unwrap(),
@@ -452,7 +508,10 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
     );
     assert!(String::from_utf8_lossy(&repeated.stdout).contains("already installed and running"));
 
-    let stop = powershell("Stop-Service -Name 'flyw8t-agent' -ErrorAction Stop");
+    let stop = powershell(&format!(
+        "Stop-Service -Name {} -ErrorAction Stop",
+        ps_literal(&instance.name())
+    ));
     let stopped = run_fixture_command(stop, "stopping the installed service").await;
     assert_success(&stopped, "stopping the installed service");
     wait_for(
@@ -494,11 +553,18 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
         "service record to be removed",
         Duration::from_secs(15),
         || async {
-            service::status().is_ok_and(|state| state.is_none())
+            service::status_for(&state_dir).is_ok_and(|state| state.is_none())
                 && server.state.registry.connected_since(device).is_none()
         },
     )
     .await;
+    assert!(service::status_for(&second_installation.state)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        second.state.registry.connected_since(second_device),
+        Some(second_connection)
+    );
     assert_intune_detection(&detector, false).await;
     let saved = AgentConfig::load(&state_dir).unwrap();
     assert_eq!(saved.device_id, Some(device));
@@ -535,7 +601,76 @@ async fn intune_package_enrolls_quietly_and_preserves_its_identity_on_retry() {
             .await
             .unwrap();
     assert_eq!(uses, 1);
+    assert!(service::status().unwrap().is_none());
+    assert_eq!(
+        second.state.registry.connected_since(second_device),
+        Some(second_connection)
+    );
+    drop(second_installation);
+    second_relay.abort();
+    let _ = second_relay.await;
+    second.stop().await;
+    drop(installation);
     relay.abort();
     let _ = relay.await;
     server.stop().await;
+}
+
+async fn install_second_console(
+    binary: &[u8],
+    directory: &Path,
+) -> (TestServer, Installation, Uuid, JoinHandle<()>) {
+    use flyw8t_server::auth::{digest, random_secret, ENROLL_PREFIX};
+
+    // The address is distinctly named from localhost and still uses loopback transport.
+    let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config(&fresh_database().await);
+    config.public_url = format!("http://{}", endpoint.local_addr().unwrap());
+    let instance = ServiceInstance::for_console(&config.public_url).unwrap();
+    let installation = Installation::unused(&instance);
+    let server = start(config).await;
+    let relay = relay_agent_endpoint(endpoint, server.addr);
+
+    let organization: Uuid = sqlx::query_scalar(
+        "INSERT INTO organizations (name) VALUES ('Independent console fixture') RETURNING id",
+    )
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    let token = format!("{ENROLL_PREFIX}{}", random_secret(32));
+    // An IP-address fixture has no WebAuthn ceremony. Seed this fixture's enrollment token.
+    sqlx::query(
+        "INSERT INTO enrollment_tokens (organization_id, token_hash, created_by, expires_at, max_uses)
+         SELECT $1, $2, id, now() + interval '20 minutes', 1 FROM users WHERE role = 'admin'",
+    )
+    .bind(organization)
+    .bind(digest(&token))
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+
+    let mut exe = binary.to_vec();
+    EnrollmentPackage {
+        server_url: server.state.config.public_url.clone(),
+        organization: "Independent console fixture".into(),
+        site: None,
+        token,
+    }
+    .append(&mut exe)
+    .unwrap();
+    let package = directory.join("Independent-Console-Setup.exe");
+    std::fs::write(&package, exe).unwrap();
+    let setup = run_as_system(&package, "--quiet", "installing the second console service").await;
+    assert_success(&setup, "installing the second console service");
+    let config = AgentConfig::load(&installation.state).unwrap();
+    assert_eq!(config.server_url, server.state.config.public_url);
+    let device = config.device_id.unwrap();
+    wait_for(
+        "second console to connect independently",
+        Duration::from_secs(60),
+        || async { server.state.registry.connected_since(device).is_some() },
+    )
+    .await;
+
+    (server, installation, device, relay)
 }

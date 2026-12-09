@@ -163,13 +163,15 @@ fn prepare_controller(installation: &Installation, plan: &Plan, staging: &Path) 
 
 /// Entry point for the protected copy launched by the authenticated Windows service.
 pub async fn apply_queued(state: &Path) -> Result<()> {
+    let instance = ServiceInstance::from_state_dir(state)?;
+    let controller = instance.update_root()?.join(CONTROLLER);
     ensure!(
         crate::runner::current_windows_execution_account()
             == Some(WindowsExecutionAccount::LocalSystem)
             && std::env::current_exe()?
                 .canonicalize()?
                 .as_os_str()
-                .eq_ignore_ascii_case(staging_root()?.join(CONTROLLER).canonicalize()?.as_os_str()),
+                .eq_ignore_ascii_case(controller.canonicalize()?.as_os_str()),
         "queued update installation runs only from the protected LocalSystem controller"
     );
     let result = apply_verified_queue(state).await;
@@ -251,7 +253,9 @@ fn poll(
     shutdown: &CancellationToken,
     runtime: &tokio::runtime::Handle,
 ) -> Result<()> {
-    let root = staging_root()?;
+    let instance = ServiceInstance::from_state_dir(&config.state_dir)?;
+    instance.verify_console(&config.server_url)?;
+    let root = instance.update_root()?;
     if shutdown.is_cancelled() || !root.try_exists()? {
         return Ok(());
     }
@@ -266,7 +270,7 @@ fn poll(
         if work_gate.try_replace()?.is_none() {
             return Ok(());
         }
-        let Some(key) = download_key(&root, &config.state_dir)? else {
+        let Some(key) = download_key(&instance, &root, &config.state_dir)? else {
             return Ok(());
         };
         let update = runtime.block_on(async {
@@ -287,14 +291,14 @@ fn poll(
             stage_downloaded(&config.state_dir, device, &update, shutdown)?;
         }
     }
-    launch_controller(&root, &config.state_dir, device, work_gate, shutdown)
+    launch_controller(&instance, &root, device, work_gate, shutdown)
 }
 
-fn download_key(root: &Path, state: &Path) -> Result<Option<[u8; 32]>> {
+fn download_key(instance: &ServiceInstance, root: &Path, state: &Path) -> Result<Option<[u8; 32]>> {
     let Some(key) = update_verify::key_pin::load(state)? else {
         return Ok(None);
     };
-    let image = installed_bytes(&service::install_path()?)?;
+    let image = installed_bytes(&instance.install_path()?)?;
     let release = Release::from_artifact(AGENT_VERSION.into(), &image)?;
     let path = baseline::path(root, &release);
     if !path.try_exists()? {
@@ -311,12 +315,13 @@ fn download_key(root: &Path, state: &Path) -> Result<Option<[u8; 32]>> {
 }
 
 fn launch_controller(
+    instance: &ServiceInstance,
     root: &Path,
-    state: &Path,
     device: Uuid,
     work_gate: &WorkGate,
     shutdown: &CancellationToken,
 ) -> Result<()> {
+    let state = instance.state_dir()?;
     let queued = root.join(QUEUED);
     if shutdown.is_cancelled() || root.join(PENDING).try_exists()? || !queued.try_exists()? {
         return Ok(());
@@ -328,7 +333,7 @@ fn launch_controller(
     if plan.device != device || plan.previous.version != AGENT_VERSION {
         return Ok(());
     }
-    let key = update_verify::key_pin::load(state)?.context("the local release key is unpinned")?;
+    let key = update_verify::key_pin::load(&state)?.context("the local release key is unpinned")?;
     let path = root.join(CONTROLLER);
     let manifest = root.join(plan.id.to_string()).join(PREVIOUS_MANIFEST);
     let controller = update_verify::check_rollback(&manifest, &path, &key)?;
@@ -340,14 +345,17 @@ fn launch_controller(
     let Some(launch_reservation) = work_gate.try_replace()? else {
         return Ok(());
     };
-    let service =
-        service::open_standard_service(&service::install_path()?, state, ServiceAccess::empty())?;
+    let service = service::open_instance_service(instance, ServiceAccess::empty())?;
     if shutdown.is_cancelled() {
         return Ok(());
     }
     Installation::require_current_service(&service)?;
-    let mut child = Command::new(&path)
-        .arg("update-apply-queued")
+    let mut controller = Command::new(&path);
+    controller.arg("update-apply-queued");
+    if !instance.is_legacy() {
+        controller.arg("--state-dir").arg(&state);
+    }
+    let mut child = controller
         .current_dir(root)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())

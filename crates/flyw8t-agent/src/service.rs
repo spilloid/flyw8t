@@ -1,9 +1,11 @@
 //! Windows service integration: install, uninstall, and the service control loop.
 
+use crate::service_instance::ServiceInstance;
+use crate::AgentConfig;
 use anyhow::{Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -24,13 +26,11 @@ const DISPLAY_NAME: &str = "flyw8t Agent";
 const DESCRIPTION: &str =
     "flyw8t remote monitoring and management agent (https://github.com/spilloid/flyw8t)";
 
-static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static INSTANCE: OnceLock<ServiceInstance> = OnceLock::new();
 
 /// Where the service's program lives: `flyw8t\flyw8t-agent.exe` under Windows' Program Files folder.
 pub fn install_path() -> Result<PathBuf> {
-    Ok(crate::winsec::program_files()?
-        .join("flyw8t")
-        .join("flyw8t-agent.exe"))
+    ServiceInstance::legacy().install_path()
 }
 
 /// Register the service to start automatically as LocalSystem, restarting on failure.
@@ -40,41 +40,26 @@ pub fn install_path() -> Result<PathBuf> {
 /// `source`, a handle to this program opened when it started, so the file cannot be swapped by name in between. The
 /// program folder is created owned by Administrators (Users may read and run it); an existing one must already be
 /// exactly that and hold nothing but the agent. The state folder (which holds the device key) is never repaired:
-/// it must be as `enroll` made it, or install refuses. Only the default state folder may be used: the folders above
-/// a custom one are not checked, and could be swapped under a service running as SYSTEM.
-pub fn install(state_dir: &std::path::Path, source: impl std::io::Read) -> Result<()> {
+/// it must be as `enroll` made it. Only the legacy or a console's managed state folder can host a service.
+pub fn install(state_dir: &Path, source: impl std::io::Read) -> Result<()> {
     use crate::winsec::{check_tree, ensure_dir, READABLE};
-    let default = crate::config::default_state_dir()?;
-    anyhow::ensure!(
-        crate::config::is_default_state_dir(state_dir)?,
-        "the service uses only the default state folder, {}; enroll without --state-dir (got {})",
-        default.display(),
-        state_dir.display()
-    );
-    // Windows' own spelling from here on.
-    let state_dir = default.as_path();
+    let instance = ServiceInstance::from_state_dir(state_dir)?;
+    let state_dir = instance.state_dir()?;
+    let service_name = instance.name();
+    instance.check_state_tree()?;
+    load_instance_config(&instance)?;
     let manager =
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CREATE_SERVICE)
             .context("opening the service manager (run as Administrator)")?;
-    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+    match manager.open_service(&service_name, ServiceAccess::QUERY_STATUS) {
         Ok(_) => anyhow::bail!(
-            "the {SERVICE_NAME} service is already installed; run `flyw8t-agent service uninstall` first"
+            "the {service_name} service is already installed; uninstall this instance first"
         ),
         // Only "no such service" means it is absent; anything else (access denied, say) stops here.
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1060) => {}
         Err(e) => return Err(e).context("checking whether the service is already installed"),
     }
-    // %ProgramData%\flyw8t\agent: the flyw8t folder above it must be ours too.
-    let state_root = state_dir.parent().context("state folder has no parent")?;
-    check_tree(state_root, false).with_context(|| {
-        format!(
-            "{} is not as `enroll` made it (owned by Administrators, open only to SYSTEM and Administrators, no links). \
-             Check what is in it, delete it, and enroll again",
-            state_root.display()
-        )
-    })?;
-
-    let exe = install_path()?;
+    let exe = instance.install_path()?;
     let program_dir = exe.parent().context("install path has no folder")?;
     anyhow::ensure!(
         ensure_dir(program_dir, READABLE)?,
@@ -99,19 +84,22 @@ pub fn install(state_dir: &std::path::Path, source: impl std::io::Read) -> Resul
     }
     check_tree(program_dir, true)?;
 
+    let display_name = if instance.is_legacy() {
+        DISPLAY_NAME.to_owned()
+    } else {
+        format!("{DISPLAY_NAME} ({service_name})")
+    };
     let info = ServiceInfo {
-        name: SERVICE_NAME.into(),
-        display_name: DISPLAY_NAME.into(),
+        name: service_name.into(),
+        display_name: display_name.into(),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
         executable_path: exe,
-        launch_arguments: vec![
-            "service".into(),
-            "run".into(),
-            "--state-dir".into(),
-            state_dir.as_os_str().to_os_string(),
-        ],
+        launch_arguments: launch_arguments(&state_dir)
+            .into_iter()
+            .map(OsStr::to_os_string)
+            .collect(),
         dependencies: vec![],
         account_name: None, // LocalSystem
         account_password: None,
@@ -124,34 +112,74 @@ pub fn install(state_dir: &std::path::Path, source: impl std::io::Read) -> Resul
 
 /// Resume only the service registration created by this installer.
 pub fn resume_installation() -> Result<()> {
-    let exe = install_path()?;
-    let state_dir = crate::config::default_state_dir()?;
-    let service = open_standard_service(&exe, &state_dir, ServiceAccess::CHANGE_CONFIG)?;
+    resume_installation_for(&ServiceInstance::legacy().state_dir()?)
+}
+
+/// Resume the selected service registration after setup stopped partway through.
+pub fn resume_installation_for(state_dir: &Path) -> Result<()> {
+    let instance = ServiceInstance::from_state_dir(state_dir)?;
+    let service = open_instance_service(
+        &instance,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+    )?;
     match service.query_status()?.current_state {
         ServiceState::Stopped => configure_and_start(&service),
         ServiceState::StartPending | ServiceState::Running => Ok(()),
-        _ => anyhow::bail!("the {SERVICE_NAME} service is busy or paused; check Windows Services"),
+        _ => anyhow::bail!(
+            "the {} service is busy or paused; check Windows Services",
+            instance.name()
+        ),
     }
 }
 
-pub(crate) fn open_standard_service(
-    exe: &std::path::Path,
-    state_dir: &std::path::Path,
-    extra: ServiceAccess,
-) -> Result<Service> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START | extra,
-    )?;
-    let config = service.query_config()?;
-    let expected = [
-        exe.as_os_str(),
+fn launch_arguments(state_dir: &Path) -> [&OsStr; 4] {
+    [
         OsStr::new("service"),
         OsStr::new("run"),
         OsStr::new("--state-dir"),
         state_dir.as_os_str(),
-    ];
+    ]
+}
+
+/// Check the protected config and its console binding without walking live job files.
+pub(crate) fn load_instance_config(instance: &ServiceInstance) -> Result<AgentConfig> {
+    let config = instance.load_enrollment()?;
+    anyhow::ensure!(
+        config.device_id.is_some(),
+        "the agent service must be enrolled"
+    );
+    Ok(config)
+}
+
+pub(crate) fn open_instance_service(
+    instance: &ServiceInstance,
+    extra: ServiceAccess,
+) -> Result<Service> {
+    find_instance_service(instance, extra)?
+        .with_context(|| format!("the {} service is not installed", instance.name()))
+}
+
+fn find_instance_service(
+    instance: &ServiceInstance,
+    extra: ServiceAccess,
+) -> Result<Option<Service>> {
+    let name = instance.name();
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(
+        &name,
+        ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | extra,
+    ) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1060) => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error).with_context(|| format!("opening the {name} service")),
+    };
+    let exe = instance.install_path()?;
+    let state_dir = instance.state_dir()?;
+    let config = service.query_config()?;
+    let args = launch_arguments(&state_dir);
+    let expected = [exe.as_os_str(), args[0], args[1], args[2], args[3]];
     anyhow::ensure!(
         config.service_type == ServiceType::OWN_PROCESS
             && config.start_type == ServiceStartType::AutoStart
@@ -160,11 +188,14 @@ pub(crate) fn open_standard_service(
                     || account.eq_ignore_ascii_case(r"NT AUTHORITY\SYSTEM")
             })
             && matches_command_line(config.executable_path.as_os_str(), &expected)?,
-        "the existing {SERVICE_NAME} registration differs from the standard Flyw8t installation"
+        "the existing {name} registration differs from this Flyw8t installation"
     );
     crate::winsec::check_tree(exe.parent().context("install path has no folder")?, true)?;
     anyhow::ensure!(exe.is_file(), "the installed agent executable is missing");
-    Ok(service)
+    if !instance.is_legacy() {
+        load_instance_config(instance)?;
+    }
+    Ok(Some(service))
 }
 
 fn matches_command_line(command: &OsStr, expected: &[&OsStr]) -> Result<bool> {
@@ -218,23 +249,27 @@ pub(crate) fn start_registered_service(service: &Service) -> Result<()> {
 }
 
 pub fn status() -> Result<Option<ServiceState>> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-        Ok(service) => Ok(Some(service.query_status()?.current_state)),
-        Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(1060) => {
-            Ok(None)
-        }
-        Err(error) => Err(error).context("checking the Flyw8t service"),
-    }
+    status_for(&ServiceInstance::legacy().state_dir()?)
+}
+
+/// Check the selected managed Windows service, if it exists.
+pub fn status_for(state_dir: &Path) -> Result<Option<ServiceState>> {
+    let instance = ServiceInstance::from_state_dir(state_dir)?;
+    let Some(service) = find_instance_service(&instance, ServiceAccess::empty())? else {
+        return Ok(None);
+    };
+    Ok(Some(service.query_status()?.current_state))
 }
 
 /// Stop the service, wait until it has stopped, and remove it. The program and state folders are left in place.
 pub fn uninstall() -> Result<()> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
+    uninstall_for(&ServiceInstance::legacy().state_dir()?)
+}
+
+/// Unregister only the selected instance. Its state and program are left in place.
+pub fn uninstall_for(state_dir: &Path) -> Result<()> {
+    let instance = ServiceInstance::from_state_dir(state_dir)?;
+    let service = open_instance_service(&instance, ServiceAccess::STOP | ServiceAccess::DELETE)?;
     if service.query_status()?.current_state != ServiceState::Stopped {
         let _ = service.stop();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -252,31 +287,47 @@ pub fn uninstall() -> Result<()> {
 
 /// Hand control to the Service Control Manager. Blocks until the service stops.
 pub fn run_dispatcher(state_dir: PathBuf) -> Result<()> {
-    let _ = STATE_DIR.set(state_dir);
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-        .context("starting service dispatcher")?;
+    let instance = ServiceInstance::from_state_dir(&state_dir)?;
+    let name = instance.name();
+    INSTANCE
+        .set(instance)
+        .map_err(|_| anyhow::anyhow!("the service dispatcher already has an instance"))?;
+    service_dispatcher::start(name, ffi_service_main).context("starting service dispatcher")?;
     Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn in_dispatcher() -> bool {
-    STATE_DIR.get().is_some()
+    INSTANCE.get().is_some()
+}
+
+pub(crate) fn dispatcher_instance() -> Result<&'static ServiceInstance> {
+    INSTANCE
+        .get()
+        .context("the agent is not running as a managed service")
 }
 
 define_windows_service!(ffi_service_main, service_main);
 
-fn service_main(_args: Vec<OsString>) {
-    if let Err(e) = run_service() {
+fn service_main(args: Vec<OsString>) {
+    if let Err(e) = run_service(&args) {
         tracing::error!(error = %format!("{e:#}"), "service failed");
     }
 }
 
-fn run_service() -> Result<()> {
+fn run_service(args: &[OsString]) -> Result<()> {
+    let instance = INSTANCE.get().context("missing service instance")?;
+    let name = instance.name();
+    anyhow::ensure!(
+        args.first()
+            .is_some_and(|supplied| supplied.eq_ignore_ascii_case(OsStr::new(&name))),
+        "SCM started a different service than {name}"
+    );
     let shutdown = CancellationToken::new();
     let stop = shutdown.clone();
     let status_handle = Arc::new(OnceLock::<ServiceStatusHandle>::new());
     let stop_status = Arc::clone(&status_handle);
-    let handle = service_control_handler::register(SERVICE_NAME, move |control| match control {
+    let handle = service_control_handler::register(&name, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             if let Some(handle) = stop_status.get() {
                 if let Err(error) = handle.set_service_status(service_status(
@@ -309,16 +360,20 @@ fn run_service() -> Result<()> {
         0,
     ))?;
 
-    let state_dir = STATE_DIR.get().cloned();
     let result = tokio::runtime::Runtime::new()
         .context("starting the service runtime")
         .and_then(|runtime| {
             runtime.block_on(async {
-                let state_dir = match state_dir {
-                    Some(d) => d,
-                    None => crate::config::default_state_dir()?,
-                };
-                let cfg = crate::AgentConfig::load(&state_dir)?;
+                open_instance_service(instance, ServiceAccess::empty())?;
+                let expected = instance.install_path()?.canonicalize()?;
+                let actual = std::env::current_exe()?.canonicalize()?;
+                anyhow::ensure!(
+                    actual
+                        .as_os_str()
+                        .eq_ignore_ascii_case(expected.as_os_str()),
+                    "SCM is running a different Flyw8t executable"
+                );
+                let cfg = load_instance_config(instance)?;
                 let agent = crate::Agent::new(cfg)?;
                 handle.set_service_status(service_status(
                     ServiceState::Running,
@@ -359,5 +414,31 @@ fn service_status(state: ServiceState, accept: ServiceControlAccept, code: u32) 
             Duration::ZERO
         },
         process_id: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_command_must_name_the_selected_executable_and_state_dir() {
+        let executable = Path::new(r"C:\Program Files\flyw8t\flyw8t-agent.exe");
+        let state = Path::new(r"C:\ProgramData\flyw8t\agent");
+        let args = launch_arguments(state);
+        let expected = [executable.as_os_str(), args[0], args[1], args[2], args[3]];
+        let command = format!(
+            "\"{}\" service run --state-dir \"{}\"",
+            executable.display(),
+            state.display()
+        );
+        assert!(matches_command_line(OsStr::new(&command), &expected).unwrap());
+        for unexpected in [
+            command.replace("flyw8t\\agent", "other-console\\agent"),
+            command.replace("flyw8t-agent.exe", "other-agent.exe"),
+            format!("{command} --extra"),
+        ] {
+            assert!(!matches_command_line(OsStr::new(&unexpected), &expected).unwrap());
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! A Windows administrator's independent release verification key.
 
-use crate::config::{default_state_dir, is_default_state_dir};
-use crate::winsec::{check_private_dir, check_private_file, publish_private_file_once};
+use crate::service_instance::ServiceInstance;
+use crate::winsec::{check_private_file, publish_private_file_once};
 use anyhow::{ensure, Context, Result};
 use flyw8t_protocol::trust::sig::ed25519_key_is_canonical;
 use std::fs::{self, OpenOptions};
@@ -20,13 +20,13 @@ pub fn parse(hex: &str) -> Result<[u8; 32]> {
 }
 
 fn protected_path(state_dir: &Path) -> Result<PathBuf> {
-    ensure!(
-        is_default_state_dir(state_dir)?,
-        "the release key pin requires the default Windows agent state folder"
-    );
-    let state = default_state_dir()?;
-    check_private_dir(state.parent().context("missing state folder parent")?)?;
-    check_private_dir(&state)?;
+    let instance = ServiceInstance::from_state_dir(state_dir)
+        .context("the release key pin requires a managed Windows agent state folder")?;
+    instance.check_state_dirs()?;
+    let state = instance.state_dir()?;
+    if state.join("agent.json").try_exists()? {
+        instance.load_enrollment()?;
+    }
     Ok(state.join(FILE))
 }
 
@@ -80,7 +80,7 @@ fn pin_at(path: &Path, key: &[u8; 32]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::winsec::{create_dir, Created, PRIVATE};
+    use crate::winsec::{check_private_dir, create_dir, Created, PRIVATE};
     use ed25519_dalek::SigningKey;
 
     fn key(seed: u8) -> [u8; 32] {
@@ -107,7 +107,7 @@ mod tests {
             assert!(result
                 .unwrap_err()
                 .to_string()
-                .contains("default Windows agent state folder"));
+                .contains("managed Windows agent state folder"));
         }
         assert!(!temporary.path().join(FILE).exists());
     }

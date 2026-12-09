@@ -7,6 +7,7 @@ mod receipt;
 pub(crate) use queue::consider_update;
 pub use queue::{apply_queued, stage};
 
+use crate::service_instance::ServiceInstance;
 use crate::service_work::WorkGate;
 use crate::{connection, service, update_verify, winsec, AgentConfig, AGENT_VERSION};
 use anyhow::{bail, ensure, Context, Result};
@@ -69,27 +70,22 @@ impl Installation {
     }
 
     fn open_for(state_dir: &Path, purpose: InstallationUse) -> Result<Self> {
-        ensure!(
-            crate::config::is_default_state_dir(state_dir)?,
-            "Windows agent replacement uses only the default state directory"
-        );
-        let state_dir = crate::config::default_state_dir()?;
-        winsec::check_private_dir(state_dir.parent().context("missing state root")?)?;
-        winsec::check_private_dir(&state_dir)?;
-        let executable = service::install_path()?;
+        let instance = ServiceInstance::from_state_dir(state_dir)?;
+        let config = service::load_instance_config(&instance)?;
+        let executable = instance.install_path()?;
         let running_installed_image = std::env::current_exe()?
             .canonicalize()?
             .as_os_str()
             .eq_ignore_ascii_case(executable.canonicalize()?.as_os_str());
-        let staging_service = match purpose {
+        let access = match purpose {
             InstallationUse::Replacement => {
                 ensure!(
                     !running_installed_image,
                     "run the updater from a separate verified agent copy outside the installation folder"
                 );
-                None
+                ServiceAccess::STOP | ServiceAccess::START
             }
-            InstallationUse::BaselineImport => None,
+            InstallationUse::BaselineImport => ServiceAccess::empty(),
             InstallationUse::ServiceStaging => {
                 ensure!(
                     running_installed_image
@@ -98,38 +94,26 @@ impl Installation {
                             == Some(flyw8t_protocol::script::WindowsExecutionAccount::LocalSystem),
                     "download staging requires the installed LocalSystem service"
                 );
-                let registered = service::open_standard_service(
-                    &executable,
-                    &state_dir,
-                    ServiceAccess::empty(),
-                )?;
-                Self::require_current_service(&registered)?;
-                Some(registered)
+                ServiceAccess::empty()
             }
         };
-        let root = staging_root()?;
+        let service = service::open_instance_service(&instance, access)?;
+        if matches!(purpose, InstallationUse::ServiceStaging) {
+            Self::require_current_service(&service)?;
+        }
+        let key = update_verify::key_pin::load(&config.state_dir)?
+            .context("pin the release public key before replacing the installed agent")?;
+        let root = instance.update_root()?;
         ensure!(
             winsec::ensure_dir(&root, winsec::READABLE)?,
             "agent replacement requires an elevated Administrator session"
         );
         let lock_path = root.join("replacement.lock");
         winsec::publish_private_file_once(&lock_path, b"")?;
+        winsec::check_private_file(&lock_path)?;
         let lock = OpenOptions::new().write(true).open(lock_path)?;
         lock.try_lock()
             .context("another Windows agent replacement holds the update lock")?;
-        let service = match staging_service {
-            Some(service) => service,
-            None => {
-                let access = match purpose {
-                    InstallationUse::Replacement => ServiceAccess::STOP,
-                    _ => ServiceAccess::empty(),
-                };
-                service::open_standard_service(&executable, &state_dir, access)?
-            }
-        };
-        let key = update_verify::key_pin::load(&state_dir)?
-            .context("pin the release public key before replacing the installed agent")?;
-        let config = AgentConfig::load(&state_dir)?;
         Ok(Self {
             root,
             executable,
@@ -554,7 +538,8 @@ pub fn recover(state: &Path) -> Result<()> {
 
 /// Record reconnect evidence only after the installed service completes its normal handshake.
 pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
-    let root = staging_root()?;
+    let instance = service::dispatcher_instance()?;
+    let root = instance.update_root()?;
     let pending = root.join(PENDING);
     if !pending.try_exists()? {
         return Ok(());
@@ -573,6 +558,13 @@ pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
     if attempt.version != AGENT_VERSION {
         return Ok(());
     }
+    let config = service::load_instance_config(instance)?;
+    ensure!(
+        config.device_id == Some(device),
+        "the reconnect differs from this service's enrollment"
+    );
+    let registered = service::open_instance_service(instance, ServiceAccess::empty())?;
+    Installation::require_current_service(&registered)?;
     let evidence = Receipt {
         attempt: attempt.id,
         device,
@@ -584,12 +576,6 @@ pub(crate) fn record_reconnect(device: Uuid) -> Result<()> {
         &receipt_path(&staging, attempt.id),
         &serde_json::to_vec(&evidence)?,
     )
-}
-
-fn staging_root() -> Result<PathBuf> {
-    // Same protected volume as the standard installed executable, without adding state
-    // to a program folder that the enrollment installer expects to contain only the agent.
-    Ok(winsec::program_files()?.join("flyw8t-agent-update"))
 }
 
 fn candidate_progress(plan: &Plan, staging: &Path) -> Result<CandidateProgress> {

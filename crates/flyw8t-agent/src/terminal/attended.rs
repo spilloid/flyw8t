@@ -440,7 +440,9 @@ pub(crate) fn signed_in_available() -> bool {
 }
 
 fn installed_image() -> Result<std::path::PathBuf> {
-    let path = crate::service::install_path()?;
+    let legacy = crate::service_instance::ServiceInstance::legacy();
+    let instance = crate::service::dispatcher_instance().unwrap_or(&legacy);
+    let path = instance.install_path()?;
     ensure!(
         std::env::current_exe()?.canonicalize()? == path.canonicalize()?,
         "attended PowerShell requires the installed agent image"

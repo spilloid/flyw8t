@@ -7,6 +7,7 @@ pub enum SetupMode {
     Interactive,
     Elevated,
     Quiet,
+    Uninstall,
 }
 
 impl SetupMode {
@@ -16,6 +17,7 @@ impl SetupMode {
             (None, None) => Some(Self::Interactive),
             (Some(arg), None) if arg == FINISH => Some(Self::Elevated),
             (Some(arg), None) if arg == "--quiet" || arg == "/quiet" => Some(Self::Quiet),
+            (Some(arg), None) if arg == "--uninstall" => Some(Self::Uninstall),
             _ => None,
         }
     }
@@ -32,8 +34,10 @@ mod tests {
         assert_eq!(parse(&[FINISH]), Some(SetupMode::Elevated));
         assert_eq!(parse(&["--quiet"]), Some(SetupMode::Quiet));
         assert_eq!(parse(&["/quiet"]), Some(SetupMode::Quiet));
+        assert_eq!(parse(&["--uninstall"]), Some(SetupMode::Uninstall));
         for args in [
             &["--quiet", FINISH][..],
+            &["--uninstall", "--quiet"],
             &["status"],
             &["--help"],
             &["/quietly"],

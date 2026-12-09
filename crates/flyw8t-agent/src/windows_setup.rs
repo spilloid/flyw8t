@@ -1,11 +1,17 @@
 use crate::windows_setup_mode::FINISH;
 use anyhow::{ensure, Context, Result};
-use flyw8t_agent::{config, identity::DeviceKey, service, winsec, AgentConfig};
+use flyw8t_agent::{
+    identity::DeviceKey,
+    service,
+    service_instance::{same_console, ServiceInstance},
+    winsec, AgentConfig,
+};
 use flyw8t_protocol::enrollment_package::EnrollmentPackage;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -28,13 +34,49 @@ use windows_sys::Win32::{
 const TITLE: &str = "Flyw8t Setup";
 
 pub fn run_quiet(source: io::Result<File>) -> i32 {
+    run_quiet_command(source, |source, length, package| {
+        enroll_and_install(source, length, package, true, |text| {
+            println!("{TITLE}: {text}")
+        })
+    })
+}
+
+pub fn uninstall_quiet(source: io::Result<File>) -> i32 {
+    run_quiet_command(source, |_source, _length, package| {
+        let instance = select_instance(&package.server_url)?;
+        let state = instance.state_dir()?;
+        let absent = || Ok("This console has no registered Flyw8t service to remove.".into());
+        if !state.join("agent.json").try_exists()? && service::status_for(&state)?.is_none() {
+            return absent();
+        }
+
+        let existing = read_enrollment(&state)?;
+        verify_console(&existing, &package.server_url)?;
+        let _setup_lock = lock_setup(&state)?;
+        let existing = read_enrollment(&state)?;
+        verify_console(&existing, &package.server_url)?;
+        if service::status_for(&state)?.is_none() {
+            return absent();
+        }
+        service::uninstall_for(&state)?;
+        Ok(format!(
+            "Removed the {} service. Its enrollment remains on this PC.",
+            instance.name()
+        ))
+    })
+}
+
+fn run_quiet_command(
+    source: io::Result<File>,
+    command: impl FnOnce(File, u64, EnrollmentPackage) -> Result<String>,
+) -> i32 {
     let package = source
         .context("Could not open the enrollment installer.")
         .and_then(|mut source| {
             let (length, package) = EnrollmentPackage::read(&mut source)?.context(
                 "Use a Windows enrollment installer downloaded from your Flyw8t console.",
             )?;
-            config::ws_url(&package.server_url)?;
+            ServiceInstance::for_console(&package.server_url)?;
             Ok((source, length, package))
         });
     let (source, length, package) = match package {
@@ -45,12 +87,10 @@ pub fn run_quiet(source: io::Result<File>) -> i32 {
         }
     };
     if unsafe { IsUserAnAdmin() } == 0 {
-        eprintln!("{TITLE}: Run quiet setup as SYSTEM or from an elevated administrator process.");
+        eprintln!("{TITLE}: Run this command as SYSTEM or from an elevated administrator process.");
         return ERROR_ELEVATION_REQUIRED as i32;
     }
-    match enroll_and_install(source, length, package, true, |text| {
-        println!("{TITLE}: {text}")
-    }) {
+    match command(source, length, package) {
         Ok(detail) => {
             println!("{detail}");
             0
@@ -87,7 +127,7 @@ fn run_setup(source: io::Result<File>, finish: bool) -> Result<()> {
         message(null_mut(), "Get a Windows installer from Devices → Enroll a Windows device in your Flyw8t console. Choose an organization and site, then open the downloaded installer on this PC.", MB_OK | MB_ICONINFORMATION);
         return Ok(());
     };
-    config::ws_url(&package.server_url)?;
+    ServiceInstance::for_console(&package.server_url)?;
     let destination = match &package.site {
         Some(site) => format!("{} · {site}", package.organization),
         None => package.organization.clone(),
@@ -182,24 +222,13 @@ fn enroll_and_install(
     resume_enrollment: bool,
     mut stage: impl FnMut(&'static str),
 ) -> Result<String> {
-    let state_dir = config::default_state_dir()?;
-    if state_dir.try_exists()? {
-        winsec::check_private_dir(state_dir.parent().context("state folder has no parent")?)?;
-        winsec::check_private_dir(&state_dir)?;
-    } else {
-        super::prepare_state_dir(&state_dir)?;
+    let instance = select_instance(&package.server_url)?;
+    let state_dir = instance.state_dir()?;
+    instance.prepare_state_dir()?;
+    if state_dir.join("agent.json").try_exists()? {
+        verify_console(&read_enrollment(&state_dir)?, &package.server_url)?;
     }
-    let lock = state_dir.join("setup.lock");
-    if lock.try_exists()? {
-        winsec::check_private_file(&lock)?;
-    }
-    let _setup_lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(lock)
-        .context("Another setup may already be running. Close it before trying again.")?;
+    let _setup_lock = lock_setup(&state_dir)?;
     let cfg = AgentConfig {
         server_url: package.server_url,
         device_id: None,
@@ -207,22 +236,17 @@ fn enroll_and_install(
         ca_cert_pem: None,
         state_dir,
     };
-    let current_service = service::status()?;
+    let current_service = service::status_for(&cfg.state_dir)?;
     let state_dir = cfg.state_dir.clone();
     let config_path = cfg.state_dir.join("agent.json");
     let id = if config_path.try_exists()? || cfg.key_path().try_exists()? {
-        winsec::check_private_file(&config_path)
-            .context("Check the existing Flyw8t configuration before retrying setup.")?;
-        winsec::check_private_file(&cfg.key_path())
-            .context("Check the existing Flyw8t device key before retrying setup.")?;
-        let existing = AgentConfig::load(&cfg.state_dir).context("This PC has existing Flyw8t state. Preserve its enrollment and check the agent configuration before retrying.")?;
-        ensure!(existing.ws_url()? == cfg.ws_url()?, "This PC is enrolled with a different Flyw8t console. Open that console to manage the existing device.");
+        let existing = read_enrollment(&cfg.state_dir).context("This PC has existing Flyw8t state. Preserve its enrollment and check the agent configuration before retrying.")?;
+        verify_console(&existing, &cfg.server_url)?;
         let id = existing.device_id.context("The existing enrollment is incomplete. Preserve the files and follow agent recovery in the deployment guide.")?;
-        DeviceKey::load(&existing.key_path()).context("The existing device key could not be read. Preserve the files and follow agent recovery in the deployment guide.")?;
         if current_service == Some(ServiceState::Running) {
             if resume_enrollment {
-                service::resume_installation()?;
-                wait_for_service()?;
+                service::resume_installation_for(&state_dir)?;
+                wait_for_service(&state_dir)?;
             }
             return Ok("Flyw8t is already installed and running. Open Devices in your console to see this PC and its current site.".into());
         }
@@ -239,19 +263,80 @@ fn enroll_and_install(
     };
     stage("Installing and starting the Windows service…");
     if current_service.is_some() {
-        service::resume_installation().context("Could not resume the existing Flyw8t service.")?;
+        service::resume_installation_for(&state_dir)
+            .context("Could not resume the existing Flyw8t service.")?;
     } else {
         // Copy exactly the original release bytes so the service image carries no token.
         service::install(&state_dir, source.take(original_length)).context("This PC enrolled successfully. To finish, follow Windows service installation in the deployment guide.")?;
     }
-    wait_for_service()?;
+    wait_for_service(&state_dir)?;
     Ok(format!("This PC is enrolled and the Flyw8t service is running.\n\nOpen Devices in your console to confirm check-in.\nDevice ID: {id}"))
 }
 
-fn wait_for_service() -> Result<()> {
+pub(crate) fn select_instance(server_url: &str) -> Result<ServiceInstance> {
+    let named = ServiceInstance::for_console(server_url)?;
+    if named.state_dir()?.try_exists()? {
+        return Ok(named);
+    }
+
+    let legacy = ServiceInstance::legacy();
+    let legacy_state = legacy.state_dir()?;
+    let Ok(existing) = read_config(&legacy_state) else {
+        return Ok(named);
+    };
+    if ServiceInstance::for_console(&existing.server_url).is_ok_and(|instance| instance == named) {
+        verify_console(&existing, server_url)?;
+        read_enrollment(&legacy_state)
+            .context("The existing legacy enrollment for this console needs recovery.")?;
+        return Ok(legacy);
+    }
+    Ok(named)
+}
+
+fn verify_console(existing: &AgentConfig, server_url: &str) -> Result<()> {
+    ensure!(
+        same_console(&existing.server_url, server_url)?,
+        "The existing Flyw8t installation uses this hostname with a different console URL. Use its original console URL."
+    );
+    Ok(())
+}
+
+fn read_config(state_dir: &Path) -> Result<AgentConfig> {
+    winsec::check_private_dir(state_dir.parent().context("state folder has no parent")?)?;
+    winsec::check_private_dir(state_dir)?;
+    winsec::check_private_file(&state_dir.join("agent.json"))?;
+    AgentConfig::load(state_dir)
+}
+
+fn read_enrollment(state_dir: &Path) -> Result<AgentConfig> {
+    let config = read_config(state_dir)?;
+    ensure!(
+        config.device_id.is_some(),
+        "The enrollment has no device ID."
+    );
+    winsec::check_private_file(&config.key_path())?;
+    DeviceKey::load(&config.key_path())?;
+    Ok(config)
+}
+
+fn lock_setup(state_dir: &Path) -> Result<File> {
+    let lock = state_dir.join("setup.lock");
+    if lock.try_exists()? {
+        winsec::check_private_file(&lock)?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(lock)
+        .context("Another setup may already be running for this console.")
+}
+
+fn wait_for_service(state_dir: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if service::status()? == Some(ServiceState::Running) {
+        if service::status_for(state_dir)? == Some(ServiceState::Running) {
             return Ok(());
         }
         ensure!(Instant::now() < deadline, "This PC enrolled, but Windows has not confirmed that the service is running. Check Flyw8t in Windows Services.");

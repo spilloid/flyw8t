@@ -12,11 +12,11 @@ Flyw8t 0.3.0 opens an interactive **Background terminal** from an opted-in Windo
 
 The operator approved ordinary command input inside the live technician terminal on 2026-11-26. Catalog validation and script signing govern jobs, including scheduled runs. Terminal input belongs to one technician's live session on one Windows device. Job APIs, schedules, and MCP retain their existing execution rules.
 
-Check the technician's authenticated console session, device scope, account policy, and endpoint opt-in before attaching. Bind a short-lived attachment to the initiator and the exact agent connection. A device administrator authorizes the Windows account used for maintenance. Keep terminal activity attributable and make access revocation and local end controls close the stream.
+Check the technician's authenticated console session, device scope, account policy, and local endpoint policy before attaching. Bind a short-lived attachment to the initiator and the exact agent connection. A device administrator authorizes the Windows account used for maintenance. Keep terminal activity attributable and make access revocation and local end controls close the stream.
 
 An audit event records the initiator, device, execution account class, session lifecycle and end reason. A transport attachment and an authenticated terminal session are recorded as separate events. Audit records omit terminal contents.
 
-The admission has a 30-second lifetime and works once in the same browser sign-in. It rechecks the original device connection, current local opt-in, and technician access. The terminal socket verifies the same console origin and browser sign-in and uses a CSRF value carried in its first frame. The agent checks the opt-in before allowing writes and while the process is running. Audit links the confirmation to the policy check and records attachment, start, detach, resume, and termination evidence.
+The admission has a 30-second lifetime and works once in the same browser sign-in. It rechecks the original device connection, current local policy, and technician access. The terminal socket verifies the same console origin and browser sign-in and uses a CSRF value carried in its first frame. The agent checks the policy before allowing writes and while the process is running. Audit links the confirmation to the policy check and records attachment, start, detach, resume, and termination evidence.
 
 For a signed-in-user request, the agent checks the current physical console and binds approval to its exact Windows logon. The server verifies the original browser and agent connection again after local approval, then confirms the agent's one-use challenge. The agent verifies the logon again before launching PowerShell. Input is enabled only after the agent reports that the requested account is ready. A canceled or disconnected approval request requires a fresh request.
 
@@ -63,6 +63,8 @@ Under **Technician and connection options**, **Open direct SSH** opens the exist
 
 `flyw8t-agent terminal-check` checks for a local SSH 2.0 greeting on port 22. The enrolled browser terminal uses the Flyw8t agent connection.
 
-On an enrolled Windows agent, a local administrator can run `flyw8t-agent terminal-policy status` from an elevated console. Use `flyw8t-agent terminal-policy enable` or `flyw8t-agent terminal-policy disable` to change the local setting. The default is disabled. The device page can query the setting on the current authenticated agent connection, and a policy change is visible on the next check without restarting the service.
+Background Terminal is enabled by default for each protected, enrolled Windows service. A local administrator can run `flyw8t-agent terminal-policy status`, `enable`, or `disable` from an elevated console. On a PC with multiple Flyw8t installations, add `--console https://rmm.example.com` before `terminal-policy` to select the enrollment. The device page queries the setting on the current authenticated agent connection, and a policy change takes effect without a service restart. Signed-in-user sessions still require local approval.
+
+An explicit disable is stored for that enrollment. Older agents used the absence of an enable marker for both the default and a manual disable. When upgrading those agents, an enrollment without a policy marker takes the new default. Apply `terminal-policy disable` with the updated agent wherever local policy requires it.
 
 The check records the technician, device, time and observed policy. If access changes while a check is in flight, the audit records a denied outcome under the original request ID and Flyw8t withholds the policy result.

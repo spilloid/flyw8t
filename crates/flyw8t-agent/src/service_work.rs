@@ -29,14 +29,9 @@ pub(crate) struct ReplacePermit {
 impl WorkGate {
     #[cfg(all(windows, target_arch = "x86_64"))]
     fn protected_path(state_dir: &std::path::Path) -> Result<PathBuf> {
-        anyhow::ensure!(
-            crate::config::is_default_state_dir(state_dir)?,
-            "the Windows service work lock uses the default state directory",
-        );
-        let state = crate::config::default_state_dir()?;
-        crate::winsec::check_private_dir(state.parent().context("missing agent state root")?)?;
-        crate::winsec::check_private_dir(&state)?;
-        Ok(state.join("service-work.lock"))
+        let instance = crate::service_instance::ServiceInstance::from_state_dir(state_dir)?;
+        instance.check_state_dirs()?;
+        Ok(instance.state_dir()?.join("service-work.lock"))
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

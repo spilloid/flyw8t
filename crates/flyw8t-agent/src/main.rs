@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+#[cfg(windows)]
+use flyw8t_agent::service_instance::{same_console, ServiceInstance};
 use flyw8t_agent::{config, AgentConfig};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -16,6 +18,10 @@ struct Cli {
     /// Directory holding the agent's identity, configuration and job journal.
     #[arg(long, global = true, env = "FLYW8T_AGENT_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Select the managed Windows installation for this console URL.
+    #[cfg(windows)]
+    #[arg(long, global = true, conflicts_with = "state_dir")]
+    console: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -109,7 +115,7 @@ enum Command {
         #[command(subcommand)]
         action: UpdateTrustCmd,
     },
-    /// Inspect or change the administrator's local background terminal opt-in.
+    /// Inspect or change this installation's local background terminal policy.
     #[cfg(windows)]
     TerminalPolicy {
         #[command(subcommand)]
@@ -236,13 +242,33 @@ fn main() -> Result<()> {
             SetupMode::Interactive => return windows_setup::run(own_file, false),
             SetupMode::Elevated => return windows_setup::run(own_file, true),
             SetupMode::Quiet => std::process::exit(windows_setup::run_quiet(own_file)),
+            SetupMode::Uninstall => std::process::exit(windows_setup::uninstall_quiet(own_file)),
         }
     }
     let cli = Cli::parse();
-    let state_dir = match cli.state_dir {
-        Some(d) => d,
-        None => config::default_state_dir()?,
+    #[cfg(windows)]
+    let state_dir = if let Some(console) = cli.console.as_deref() {
+        if let Command::Enroll { server, .. } = &cli.command {
+            anyhow::ensure!(
+                same_console(console, server)?,
+                "--console and --server must identify the same console"
+            );
+        }
+        let instance = windows_setup::select_instance(console)?;
+        let state = instance.state_dir()?;
+        if state.join("agent.json").try_exists()? {
+            let existing = instance.load_enrollment()?;
+            anyhow::ensure!(
+                same_console(console, &existing.server_url)?,
+                "this installation is enrolled to a different URL on that hostname"
+            );
+        }
+        state
+    } else {
+        cli.state_dir.map_or_else(config::default_state_dir, Ok)?
     };
+    #[cfg(not(windows))]
+    let state_dir = cli.state_dir.map_or_else(config::default_state_dir, Ok)?;
     let filter =
         || tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     #[cfg(windows)]
@@ -254,6 +280,10 @@ fn main() -> Result<()> {
     );
     #[cfg(not(windows))]
     let as_service = false;
+    #[cfg(windows)]
+    if as_service {
+        ServiceInstance::from_state_dir(&state_dir)?.check_state_dirs()?;
+    }
     // A service has no console: log to `logs\agent.log` in the state directory, which only SYSTEM and Administrators
     // can read. If that cannot be opened, run anyway rather than fail to start.
     let log_file = as_service
@@ -310,7 +340,7 @@ fn main() -> Result<()> {
             };
             config::ws_url(&cfg.server_url)?;
             #[cfg(windows)]
-            prepare_state_dir(&cfg.state_dir)?;
+            prepare_state_dir(&cfg.state_dir, &cfg.server_url)?;
             let (id, org, pinned) = runtime()?.block_on(flyw8t_agent::enroll(cfg, &token, pin))?;
             println!("Enrolled as device {id} in organization {org:?}.");
             match pinned {
@@ -542,7 +572,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Service { action } => match action {
             ServiceCmd::Install => {
-                AgentConfig::load(&state_dir)?;
+                let instance = ServiceInstance::from_state_dir(&state_dir)?;
                 use std::io::Read;
                 let mut source = own_file.context("opening this program to copy it")?;
                 let base_len =
@@ -551,13 +581,13 @@ fn main() -> Result<()> {
                 flyw8t_agent::service::install(&state_dir, source.take(base_len))?;
                 println!(
                     "Service {} installed and started, running {}. Its log: {}",
-                    flyw8t_agent::service::SERVICE_NAME,
-                    flyw8t_agent::service::install_path()?.display(),
+                    instance.name(),
+                    instance.install_path()?.display(),
                     state_dir.join("logs").join("agent.log").display()
                 );
                 Ok(())
             }
-            ServiceCmd::Uninstall => flyw8t_agent::service::uninstall(),
+            ServiceCmd::Uninstall => flyw8t_agent::service::uninstall_for(&state_dir),
             ServiceCmd::Run => flyw8t_agent::service::run_dispatcher(state_dir),
         },
     }
@@ -577,29 +607,17 @@ fn print_trust(p: &flyw8t_agent::trust::Pinned) {
 /// folder must already be exactly that. This needs an elevated shell. A custom `--state-dir` is for running in the
 /// foreground only: it is used as it is, unprotected (the service refuses it).
 #[cfg(windows)]
-fn prepare_state_dir(state_dir: &std::path::Path) -> Result<()> {
-    use flyw8t_agent::winsec::{ensure_dir, PRIVATE};
-    if !config::is_default_state_dir(state_dir)? {
-        eprintln!(
-            "warning: {} is a custom state folder: its permissions are left as they are, so the device key in it \
-             is not protected, and `service install` will not use it",
-            state_dir.display()
-        );
-        std::fs::create_dir_all(state_dir)?;
-        return Ok(());
+fn prepare_state_dir(state_dir: &std::path::Path, server_url: &str) -> Result<()> {
+    if let Ok(instance) = ServiceInstance::from_state_dir(state_dir) {
+        instance.verify_console(server_url)?;
+        return instance.prepare_state_dir();
     }
-    // Use Windows' own spelling of the default folder from here on.
-    let state_dir = &config::default_state_dir()?;
-    for dir in [
-        state_dir.parent().context("state folder has no parent")?,
-        state_dir,
-    ] {
-        anyhow::ensure!(
-            ensure_dir(dir, PRIVATE)?,
-            "run enroll as Administrator: {} must be created owned by Administrators",
-            dir.display()
-        );
-    }
+    eprintln!(
+        "warning: {} is a custom state folder: its permissions are left as they are, so the device key in it \
+         is not protected, and `service install` will not use it",
+        state_dir.display()
+    );
+    std::fs::create_dir_all(state_dir)?;
     Ok(())
 }
 

@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Allow independent Windows service installations keyed to their console hostnames, with independent enrollment, state, and update paths. Preserve the existing service for its enrolled console.
+- Enable Background Terminal by default for enrolled Windows services. Store explicit local disable independently for each console installation.
 - Put **Join Session**, **RDP**, **Terminal**, and **Run Script** on the device page. Join Session opens your linked browser support session or offers a device-scoped invitation.
 - Let administrators link enrolled Windows devices to their Guacamole RDP connections. Technicians open the mapped connection in the browser after Flyw8t checks their device scope.
 - Mark the sign-in page and console as **ALPHA** when the deployment opts in.

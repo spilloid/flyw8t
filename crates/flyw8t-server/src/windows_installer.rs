@@ -18,6 +18,7 @@ pub fn intune_detection_script(
     use crate::web::powershell_literal;
 
     let site = site_id.map_or("$null".to_owned(), |id| powershell_literal(&id.to_string()));
+    let console_id = flyw8t_protocol::console_instance::console_id(server_url).unwrap_or_default();
     let script = include_str!("intune-detection.ps1")
         .replace(
             "__VERSION__",
@@ -28,6 +29,7 @@ pub fn intune_detection_script(
             &powershell_literal(&organization_id.to_string()),
         )
         .replace("__SITE_ID__", &site)
+        .replace("__CONSOLE_ID__", &powershell_literal(&console_id))
         .replace("__SERVER_URL__", &powershell_literal(server_url));
     // Windows PowerShell 5.1 recognizes UTF-8 scripts with a BOM.
     format!("\u{feff}{script}")
@@ -171,6 +173,20 @@ async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intune_detector_selects_the_canonical_console_hostname() {
+        let stable = intune_detection_script("https://flyw8t.spillerstech.us", Uuid::nil(), None);
+        let alpha = intune_detection_script(
+            "https://Flywat.spillerstech.us.:8443/control/",
+            Uuid::nil(),
+            None,
+        );
+        assert!(stable.contains("$consoleId = 'a2758aa97bdde8195b30204c578c26b6'"));
+        assert!(alpha.contains("$consoleId = 'f6c34231203a8d1349f830a55f0728a3'"));
+        assert!(alpha.contains("$expectedServer = 'https://Flywat.spillerstech.us.:8443/control/'"));
+        assert!(alpha.contains("Name = 'flyw8t-agent'"));
+    }
 
     #[test]
     fn pilot_template_requires_a_file_and_an_exact_digest() {
