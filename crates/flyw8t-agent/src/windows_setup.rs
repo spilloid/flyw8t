@@ -50,10 +50,10 @@ pub fn uninstall_quiet(source: io::Result<File>) -> i32 {
             return absent();
         }
 
-        let existing = read_enrollment(&state)?;
+        let existing = read_enrollment(&instance)?;
         verify_console(&existing, &package.server_url)?;
         let _setup_lock = lock_setup(&state)?;
-        let existing = read_enrollment(&state)?;
+        let existing = read_enrollment(&instance)?;
         verify_console(&existing, &package.server_url)?;
         if service::status_for(&state)?.is_none() {
             return absent();
@@ -226,7 +226,7 @@ fn enroll_and_install(
     let state_dir = instance.state_dir()?;
     instance.prepare_state_dir()?;
     if state_dir.join("agent.json").try_exists()? {
-        verify_console(&read_enrollment(&state_dir)?, &package.server_url)?;
+        verify_console(&read_enrollment(&instance)?, &package.server_url)?;
     }
     let _setup_lock = lock_setup(&state_dir)?;
     let cfg = AgentConfig {
@@ -240,7 +240,7 @@ fn enroll_and_install(
     let state_dir = cfg.state_dir.clone();
     let config_path = cfg.state_dir.join("agent.json");
     let id = if config_path.try_exists()? || cfg.key_path().try_exists()? {
-        let existing = read_enrollment(&cfg.state_dir).context("This PC has existing Flyw8t state. Preserve its enrollment and check the agent configuration before retrying.")?;
+        let existing = read_enrollment(&instance).context("This PC has existing Flyw8t state. Preserve its enrollment and check the agent configuration before retrying.")?;
         verify_console(&existing, &cfg.server_url)?;
         let id = existing.device_id.context("The existing enrollment is incomplete. Preserve the files and follow agent recovery in the deployment guide.")?;
         if current_service == Some(ServiceState::Running) {
@@ -280,13 +280,12 @@ pub(crate) fn select_instance(server_url: &str) -> Result<ServiceInstance> {
     }
 
     let legacy = ServiceInstance::legacy();
-    let legacy_state = legacy.state_dir()?;
-    let Ok(existing) = read_config(&legacy_state) else {
+    let Ok(existing) = legacy.load_enrollment() else {
         return Ok(named);
     };
     if ServiceInstance::for_console(&existing.server_url).is_ok_and(|instance| instance == named) {
         verify_console(&existing, server_url)?;
-        read_enrollment(&legacy_state)
+        read_enrollment(&legacy)
             .context("The existing legacy enrollment for this console needs recovery.")?;
         return Ok(legacy);
     }
@@ -301,15 +300,8 @@ fn verify_console(existing: &AgentConfig, server_url: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_config(state_dir: &Path) -> Result<AgentConfig> {
-    winsec::check_private_dir(state_dir.parent().context("state folder has no parent")?)?;
-    winsec::check_private_dir(state_dir)?;
-    winsec::check_private_file(&state_dir.join("agent.json"))?;
-    AgentConfig::load(state_dir)
-}
-
-fn read_enrollment(state_dir: &Path) -> Result<AgentConfig> {
-    let config = read_config(state_dir)?;
+fn read_enrollment(instance: &ServiceInstance) -> Result<AgentConfig> {
+    let config = instance.load_enrollment()?;
     ensure!(
         config.device_id.is_some(),
         "The enrollment has no device ID."
