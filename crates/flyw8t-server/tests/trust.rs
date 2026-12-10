@@ -340,6 +340,136 @@ async fn approvals_are_verified_before_they_are_stored() {
     server.stop().await;
 }
 
+#[tokio::test]
+#[ignore = "needs PostgreSQL (FLYW8T_TEST_DATABASE_URL)"]
+async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_key() {
+    use flyw8t_protocol::webauthn::{b64url, from_b64url};
+
+    let server = start_fresh().await;
+    let admin = server.admin().await;
+    let mut key = admin.sudo(&server, ADMIN_PASSWORD).await;
+    let (passkey_id,): (Uuid,) = sqlx::query_as("SELECT id FROM webauthn_credentials")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let exported = admin
+        .get(
+            &server,
+            &format!("/account/passkeys/{passkey_id}/signer.json"),
+        )
+        .await;
+    assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
+    let signer: Signer = serde_json::from_value(exported.json()).unwrap();
+    let mut list = genesis().list;
+    list.signers.push(signer.clone());
+    assert!(upload(&server, &admin, &signed(list.clone(), &root()))
+        .await
+        .contains("trust-stored"));
+
+    let script = admin
+        .post(
+            &server,
+            "/scripts",
+            &[
+                ("name", "Browser proof"),
+                ("scope", "global"),
+                ("language", "powershell"),
+            ],
+        )
+        .await
+        .location();
+    let revisions = format!("{script}/revisions");
+    for (base, source, risk) in [
+        ("0", "Write-Output reviewed", "C1"),
+        ("1", "Write-Output alternate", "C1"),
+        ("2", "Write-Output restricted", "C3"),
+    ] {
+        let response = admin
+            .post(
+                &server,
+                &revisions,
+                &[("base", base), ("source", source), ("risk_class", risk)],
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::SEE_OTHER, "{}", response.body);
+    }
+    let page = format!("{revisions}/1");
+    let review = admin.get(&server, &page).await;
+    assert!(
+        review.body.contains("Write-Output reviewed"),
+        "{}",
+        review.body
+    );
+    let control = review.body.find("Approve with passkey").unwrap();
+    assert!(review.body.find("Write-Output reviewed").unwrap() < control);
+    let approved_at = extract(&review.body, r#"name="approved_at" value="([0-9]+)""#).unwrap();
+    let options = ceremony_options(&review.body);
+    let passkey = passkey_id.to_string();
+    let options = &options["optionsByCredential"][passkey.as_str()];
+    let challenge = from_b64url(options["challenge"].as_str().unwrap()).unwrap();
+    let request = admin
+        .get(&server, &format!("{page}/approval-request.json"))
+        .await;
+    let revision: Revision = serde_json::from_value(request.json()["revision"].clone()).unwrap();
+    let statement = RevisionApproval::of(
+        list.deployment_id,
+        &revision,
+        approved_at.parse().unwrap(),
+        signer.key_id(),
+    );
+    assert_eq!(challenge, statement.hash().0);
+    let (auth, client, sig) = key.assert(&challenge);
+    let credential = options["allowCredentials"][0]["id"].as_str().unwrap();
+    let fields = [
+        ("passkey_id", passkey.as_str()),
+        ("approved_at", approved_at.as_str()),
+        ("credential_id", credential),
+        ("authenticator_data", &b64url(&auth)),
+        ("client_data_json", &b64url(&client)),
+        ("signature", &b64url(&sig)),
+    ];
+    let post = |path: String| {
+        let admin = &admin;
+        let server = &server;
+        let fields = &fields;
+        async move { admin.post(server, &path, fields).await.location() }
+    };
+    assert!(post(format!("{revisions}/2/approvals/passkey"))
+        .await
+        .contains("approval-passkey-refused"));
+    assert!(post(format!("{revisions}/3/approvals/passkey"))
+        .await
+        .contains("approval-passkey-refused"));
+    assert!(!admin
+        .get(&server, &format!("{revisions}/3"))
+        .await
+        .body
+        .contains("Approve with passkey"));
+    let route = format!("{page}/approvals/passkey");
+    let plain = server.admin().await;
+    assert!(plain
+        .post(&server, &route, &fields)
+        .await
+        .location()
+        .contains("/sudo"));
+    assert!(post(route.clone()).await.contains("approval-stored"));
+    assert!(post(route).await.contains("approval-stored"));
+    let saved: (String,) = sqlx::query_as("SELECT body FROM script_approvals")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let stored: SignedApproval = serde_json::from_str(&saved.0).unwrap();
+    assert_eq!(stored.approval, statement);
+    flyw8t_protocol::trust::verify_approval(&stored, &list).unwrap();
+    assert!(admin.get(&server, &page).await.body.contains(">valid<"));
+    let stored: (i64,) = sqlx::query_as("SELECT count(*) FROM script_approvals")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored.0, 1);
+    server.stop().await;
+}
+
 async fn connect_script_fixture(
     server: &TestServer,
     agent: &TestAgent,

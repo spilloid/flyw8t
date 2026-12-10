@@ -64,7 +64,7 @@ pub fn local_path(next: Option<&str>) -> String {
     }
 }
 
-fn ceremony_page(html: String) -> Response {
+pub(crate) fn ceremony_page(html: String) -> Response {
     let mut r = Html(html).into_response();
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,

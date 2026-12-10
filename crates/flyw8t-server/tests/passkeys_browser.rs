@@ -1,6 +1,6 @@
 //! Passkeys in a real browser: Chrome's virtual authenticator (DevTools `WebAuthn` domain) answers the ceremonies that
 //! `/static/passkey.js` starts, so the script, the page's options, the browser's own checks and the form posts are all
-//! the real ones. Needs Google Chrome and PostgreSQL:
+//! the real ones, including approval of an immutable script revision. Needs Google Chrome and PostgreSQL:
 //! `cargo test -p flyw8t-server --test passkeys_browser -- --ignored`.
 //!
 //! WebAuthn binds a credential to the page's origin, so the console is served at `http://localhost:<port>` with the
@@ -9,6 +9,10 @@
 mod common;
 
 use common::*;
+use flyw8t_protocol::trust::{
+    self, Bytes, MayApprove, RevisionApproval, Role, Scope, Signature, SignedApproval, SignedList,
+    Signer, SignerKind, TrustList,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -16,6 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
 
 struct Cdp {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
@@ -104,6 +109,157 @@ async fn http_json(port: u16, path: &str) -> Value {
     text.split_once("\r\n\r\n")
         .and_then(|(_, b)| serde_json::from_str(b).ok())
         .unwrap_or(Value::Null)
+}
+
+async fn approve_script_with_passkey(cdp: &mut Cdp, tab: &str, server: &TestServer, base: &str) {
+    // Use the browser's stepped-up session to import the test trust root and create a reviewable revision.
+    let cookies = cdp
+        .call(Some(tab), "Network.getCookies", json!({ "urls": [base] }))
+        .await;
+    let cookie_name = flyw8t_server::auth::cookie_name(&server.state);
+    let cookie = cookies["cookies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cookie| cookie["name"] == cookie_name)
+        .expect("browser session cookie");
+    let admin = server
+        .browser(format!(
+            "{cookie_name}={}",
+            cookie["value"].as_str().unwrap()
+        ))
+        .await;
+    let passkey_id: Uuid = sqlx::query_scalar("SELECT id FROM webauthn_credentials")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let exported = admin
+        .get(
+            server,
+            &format!("/account/passkeys/{passkey_id}/signer.json"),
+        )
+        .await;
+    assert_eq!(exported.status, axum::http::StatusCode::OK);
+    let mut signer: Signer = serde_json::from_str(&exported.body).unwrap();
+    signer.may_approve = MayApprove::C1;
+    let signer_id = signer.key_id();
+    let root = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let list = TrustList {
+        deployment_id: Uuid::new_v4(),
+        version: 1,
+        previous: None,
+        rp_id: "localhost".into(),
+        origins: vec![base.into()],
+        threshold: 1,
+        signers: vec![
+            Signer {
+                kind: SignerKind::Offline,
+                public_key: Bytes(root.verifying_key().to_bytes().to_vec()),
+                credential_id: None,
+                person_id: Uuid::new_v4(),
+                person_name: "Browser test root".into(),
+                may_approve: MayApprove::C3,
+                scope: Scope::All,
+                role: Role::Root,
+            },
+            signer,
+        ],
+        removed_keys: vec![],
+        revoked_revisions: vec![],
+        made_at: time::OffsetDateTime::now_utc().unix_timestamp() as u64,
+    };
+    let signed = SignedList {
+        signatures: vec![trust::sig::sign_offline(&root, &list.hash().unwrap())],
+        list,
+    };
+    let version = serde_json::to_string(&signed).unwrap();
+    let uploaded = admin
+        .post(server, "/admin/trust/versions", &[("version", &version)])
+        .await;
+    assert!(
+        uploaded.location().ends_with("?m=trust-stored"),
+        "{}",
+        uploaded.location()
+    );
+    let created = admin
+        .post(
+            server,
+            "/scripts",
+            &[
+                ("name", "Browser trust fixture"),
+                ("scope", "global"),
+                ("language", "powershell"),
+            ],
+        )
+        .await;
+    let script: Uuid = extract(&created.location(), r"/scripts/([0-9a-f-]{36})")
+        .expect("created script")
+        .parse()
+        .unwrap();
+    let saved = admin
+        .post(
+            server,
+            &format!("/scripts/{script}/revisions"),
+            &[
+                ("base", "0"),
+                ("source", "Write-Output 'browser trust fixture'\n"),
+                ("parameters", ""),
+                ("risk_class", "C1"),
+                ("note", ""),
+            ],
+        )
+        .await;
+    let page = format!("/scripts/{script}/revisions/1");
+    assert!(saved.location().starts_with(&page), "{}", saved.location());
+    let revision = flyw8t_server::trust::revision_for(&server.state, script, 1)
+        .await
+        .unwrap();
+
+    cdp.navigate(tab, &format!("{base}{page}")).await;
+    cdp.wait_for(tab, "the browser approval form", &format!(
+        "document.querySelector('#webauthn select')?.value === '{passkey_id}' && \
+         document.querySelector('#webauthn button:enabled')?.textContent === 'Approve with passkey' && \
+         document.querySelector('#webauthn-statement-hash')?.textContent.startsWith('sha256:')"
+    )).await;
+    let displayed_hash = cdp
+        .eval(
+            tab,
+            "document.querySelector('#webauthn-statement-hash').textContent",
+        )
+        .await;
+    cdp.submit(tab).await;
+    cdp.wait_for(
+        tab,
+        "the stored approval confirmation",
+        "location.search === '?m=approval-stored' && document.body.innerText.includes('Approval stored.')",
+    )
+    .await;
+
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM script_approvals WHERE script_id = $1 AND revision_number = 1",
+    )
+    .bind(script)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    let stored: SignedApproval = serde_json::from_str(&body).unwrap();
+    assert!(matches!(stored.signature, Signature::Passkey { .. }));
+    assert_eq!(
+        stored.approval,
+        RevisionApproval::of(
+            signed.list.deployment_id,
+            &revision,
+            stored.approval.approved_at,
+            signer_id
+        )
+    );
+    assert_eq!(displayed_hash, json!(stored.approval.hash().to_string()));
+    assert_eq!(
+        trust::verify_approval(&stored, &signed.list)
+            .unwrap()
+            .key_id(),
+        signer_id
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -274,6 +430,7 @@ async fn a_browser_adds_a_passkey_and_confirms_sudo_mode_with_it() {
         in_sudo && used,
         "sudo mode recorded and the key marked used"
     );
+    approve_script_with_passkey(&mut cdp, &tab, &server, &base).await;
 
     // A ceremony the person does not complete (here, the key fails to verify them) says so and changes nothing.
     cdp.call(

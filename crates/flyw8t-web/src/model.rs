@@ -1016,6 +1016,22 @@ pub struct ApprovalsView {
     /// Whether a trust list exists yet.
     pub trusted: bool,
     pub rows: Vec<ApprovalRow>,
+    pub browser: Option<BrowserApprovalStep>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowserApprovalStep {
+    RegisterPasskey,
+    AskTrustAdmin,
+    ConfirmSudo,
+    Ready(BrowserApproval),
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserApproval {
+    pub approved_at: i64,
+    pub options: String,
+    pub credentials: Vec<(Uuid, String)>,
 }
 
 /// An approved revision that could run on a device.

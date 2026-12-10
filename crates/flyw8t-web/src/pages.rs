@@ -2,6 +2,7 @@ use crate::fmt;
 use crate::model::*;
 use flyw8t_domain::finding::{freshness, Freshness};
 use flyw8t_domain::job::{outcome, ExecState, Tone, ALL_STATES};
+use flyw8t_protocol::display;
 use flyw8t_protocol::terminal::{TerminalAccount, TERMINAL_CONSENT_TIMEOUT};
 use flyw8t_protocol::{script::WindowsExecutionAccount, CATALOG};
 use leptos::prelude::*;
@@ -3254,6 +3255,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
         .into_iter()
         .map(|k| {
             let url = format!("/account/passkeys/{}/remove", k.id);
+            let signer = format!("/account/passkeys/{}/signer.json", k.id);
             let used = match k.last_used_at {
                 Some(t) => time_cell(now, t).into_any(),
                 None => view! { <span class="muted">"never"</span> }.into_any(),
@@ -3264,6 +3266,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
                     <td data-label="Added">{time_cell(now, k.created_at)}</td>
                     <td data-label="Last used">{used}</td>
                     <td>
+                        {ctx.can_view_scripts.then(|| view! { <a href=signer>"Download public signer file"</a> })}
                         <form method="post" action=url class="inline-form">
                             <input type="hidden" name="csrf" value=csrf.clone()/>
                             <button type="submit" class="link">"Remove"</button>
@@ -3344,7 +3347,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
             <h2>"Two-step verification"</h2>
             {mfa}
         </section>
-        <section>
+        <section id="passkeys">
             <h2>"Passkeys and security keys"</h2>
             {passkeys}
         </section>
@@ -3444,7 +3447,7 @@ pub fn passkey_new_page(ctx: &PageCtx, v: PasskeyNewView) -> String {
     };
     let body = view! {
         <h1>"Add a passkey"</h1>
-        <p class="muted">"A passkey or security key confirms changes that widen what can run (sudo mode), and will sign script approvals. It must check that it is you (a PIN, a fingerprint or your device's unlock), not only be touched."</p>
+        <p class="muted">"A passkey or security key confirms changes that widen what can run (sudo mode). A passkey listed in Script trust can also approve eligible C0 and C1 revisions. Use a key that verifies you with a PIN, fingerprint, or device unlock."</p>
         {ceremony_form(v.ceremony, ctx.csrf.clone(), fields, "Add passkey")}
         <p><a href="/account">"Cancel"</a></p>
     };
@@ -3558,15 +3561,15 @@ fn diff_table(rows: Vec<DiffRow>) -> impl IntoView {
         .into_iter()
         .map(|r| match r {
             DiffRow::Same { old, new, text } => view! {
-                <tr><td class="n">{old}</td><td class="n">{new}</td><td class="t">{format!("  {text}")}</td></tr>
+                <tr><td class="n">{old}</td><td class="n">{new}</td><td class="t" dir="ltr">{format!("  {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Removed { old, text } => view! {
-                <tr class="del"><td class="n">{old}</td><td class="n"></td><td class="t">{format!("- {text}")}</td></tr>
+                <tr class="del"><td class="n">{old}</td><td class="n"></td><td class="t" dir="ltr">{format!("- {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Added { new, text } => view! {
-                <tr class="add"><td class="n"></td><td class="n">{new}</td><td class="t">{format!("+ {text}")}</td></tr>
+                <tr class="add"><td class="n"></td><td class="n">{new}</td><td class="t" dir="ltr">{format!("+ {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Folded(n) => view! {
@@ -3881,7 +3884,11 @@ pub fn script_revision_page(
 ) -> String {
     let id = s.id;
     let n = r.number;
-    let approvals_view = approvals_card(ctx, id, n, approvals);
+    let browser_eligible =
+        can_edit && approvals.trusted && matches!(r.risk_class.as_str(), "C0" | "C1");
+    let browser_ready = browser_eligible
+        && matches!(&approvals.browser, Some(BrowserApprovalStep::Ready(a)) if !a.credentials.is_empty());
+    let approvals_view = approvals_card(ctx, id, n, approvals, can_edit, browser_eligible);
     let unchanged = |rows: &[DiffRow]| rows.iter().all(|d| matches!(d, DiffRow::Folded(_)));
     let changes_view = changes.map(|c| {
         let (source, params) = (c.source, c.parameters);
@@ -3908,8 +3915,12 @@ pub fn script_revision_page(
     });
     let note =
         (!r.note.is_empty()).then(|| view! { <dt>"What changed"</dt><dd>{r.note.clone()}</dd> });
-    let params = (!r.parameters.is_empty())
-        .then(|| view! { <h2>"Parameters"</h2><pre class="code">{r.parameters.clone()}</pre> });
+    let source = display::block(&r.source);
+    let params = if r.parameters.is_empty() {
+        view! { <p class="muted">"No parameters."</p> }.into_any()
+    } else {
+        view! { <pre class="code" dir="ltr">{display::block(&r.parameters)}</pre> }.into_any()
+    };
     let title = format!("{}: revision {n}", s.name);
     let body = view! {
         <p class="crumbs"><a href="/scripts">"Scripts"</a>" / "<a href=script_href>{s.name.clone()}</a>" / "</p>
@@ -3924,15 +3935,24 @@ pub fn script_revision_page(
             <dt>"File"</dt><dd><a href=download>"Download"</a></dd>
         </dl>
         {checks}
-        {approvals_view}
         {changes_view}
         <section class="card">
             <h2>"Script"</h2>
-            <pre class="code">{r.source.clone()}</pre>
+            <p class="muted small">"Review the full source and parameter declarations. Backslashes and invisible characters use escapes such as "<code>"\\t"</code>" or "<code>"\\u{202e}"</code>"."</p>
+            <pre class="code" dir="ltr">{source}</pre>
+            <h2>"Parameters"</h2>
             {params}
         </section>
+        {approvals_view}
     };
-    shell(&title, ctx, Nav::Scripts, None, body)
+    shell_with(
+        &title,
+        ctx,
+        Nav::Scripts,
+        None,
+        browser_ready.then_some("/static/passkey.js"),
+        body,
+    )
 }
 
 /// A committed same-origin document lets the following user navigation send Strict cookies.
@@ -3960,9 +3980,47 @@ pub fn oidc_return_page(
     )
 }
 
-fn approvals_card(ctx: &PageCtx, id: uuid::Uuid, n: i32, a: ApprovalsView) -> impl IntoView {
+fn browser_approval_form(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    revision: i32,
+    approval: BrowserApproval,
+) -> impl IntoView {
+    let credentials = approval
+        .credentials
+        .into_iter()
+        .map(|(key, name)| view! { <option value=key.to_string()>{display::sanitized(&name)}</option> })
+        .collect_view();
+    view! {
+        <form method="post" action=format!("/scripts/{id}/revisions/{revision}/approvals/passkey")
+              id="webauthn" class="stack" data-options=approval.options>
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="approved_at" value=approval.approved_at.to_string()/>
+            <input type="hidden" name="client_data_json" value=""/>
+            <input type="hidden" name="credential_id" value=""/>
+            <input type="hidden" name="authenticator_data" value=""/>
+            <input type="hidden" name="signature" value=""/>
+            <label>"Passkey"<select name="passkey_id" required>{credentials}</select></label>
+            <p class="muted small">"Approval statement hash "<code id="webauthn-statement-hash"></code></p>
+            <button type="submit" disabled=true>"Approve with passkey"</button>
+            <p id="webauthn-status" class="muted" role="status"></p>
+        </form>
+        <noscript><p class="flash bad">"Passkeys need JavaScript in this browser."</p></noscript>
+    }
+}
+
+fn approvals_card(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    n: i32,
+    a: ApprovalsView,
+    can_edit: bool,
+    browser_eligible: bool,
+) -> impl IntoView {
     let request = format!("/scripts/{id}/revisions/{n}/approval-request.json");
     let action = format!("/scripts/{id}/revisions/{n}/approvals");
+    let valid = a.rows.iter().any(|row| row.valid);
+    let has_rows = !a.rows.is_empty();
     let rows = a
         .rows
         .into_iter()
@@ -3978,28 +4036,56 @@ fn approvals_card(ctx: &PageCtx, id: uuid::Uuid, n: i32, a: ApprovalsView) -> im
             }
         })
         .collect_view();
+    let browser = a
+        .browser
+        .filter(|step| browser_eligible && !matches!(step, BrowserApprovalStep::Ready(a) if a.credentials.is_empty()))
+        .map(|step| match step {
+            BrowserApprovalStep::Ready(approval) => browser_approval_form(ctx, id, n, approval).into_any(),
+            BrowserApprovalStep::RegisterPasskey => view! {
+                <p><a href="/account/passkeys/new">"Register a passkey"</a>" and ask a Script trust administrator to add it as a signer for this revision’s scope and risk class."</p>
+            }.into_any(),
+            BrowserApprovalStep::AskTrustAdmin => view! {
+                <p>"Download the public signer file from "<a href="/account#passkeys">"your passkeys"</a>" and ask a Script trust administrator to add it for this revision’s scope and risk class."</p>
+            }.into_any(),
+            BrowserApprovalStep::ConfirmSudo => view! {
+                <p><a href=format!("/sudo?next=/scripts/{id}/revisions/{n}")>"Confirm your identity for sudo mode"</a>" to return here and sign this revision."</p>
+            }.into_any(),
+        });
     let body = if a.trusted {
         view! {
+            {(!valid).then(|| view! { <p>"This revision needs a current approval before it can run."</p> })}
+            {valid.then(|| view! { <p>"This revision has a current approval. A device needs its own verified trust pin before it can run scripts."</p> })}
+            {has_rows.then(|| view! {
             <table class="list">
                 <thead><tr><th>"Approved by"</th><th>"Key"</th><th>"When"</th><th>"State"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
-            <p>"To approve with your offline key: download the "<a href=request>"approval request"</a>
-               ", review the script file itself, then run "<code>"flyw8t-sign approve --request approval-request.json --source <the file you reviewed> --out approval.json"</code>" and paste the result here."</p>
-            <form method="post" action=action>
-                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
-                <label>"Signed approval"<textarea name="approval" rows="6" maxlength="65536" required></textarea></label>
-                <button type="submit">"Store approval"</button>
-            </form>
+            })}
+            {browser}
+            {can_edit.then(|| view! {
+                <details>
+                    <summary>"Approve with an offline signing key"</summary>
+                    <p>"Download the "<a href=request>"approval request"</a>" and this revision’s source. Review the source on your signing workstation and sign the request with the key listed for you."</p>
+                    <p><code>"flyw8t-sign approve --key signer.key --request approval-request.json --source reviewed.ps1 --out approval.json"</code></p>
+                    <form method="post" action=action>
+                        <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                        <label>"Signed approval"<textarea name="approval" rows="6" maxlength="65536" required></textarea></label>
+                        <button type="submit">"Store approval"</button>
+                    </form>
+                </details>
+            })}
         }
         .into_any()
     } else {
-        view! { <p>"No trust list yet: an administrator sets one up on the "<a href="/admin/trust">"Trust page"</a>"."</p> }.into_any()
+        view! {
+            <p>"No trust list yet. An administrator must set up script trust before anyone can approve revisions."</p>
+            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Set up script trust"</a></p> })}
+        }.into_any()
     };
     view! {
         <section class="card">
             <h2>"Approvals"</h2>
-            <p class="muted">"An agent runs a revision only with a valid approval it checks itself. What this page shows is a convenience: the agent does not rely on it."</p>
+            <p class="muted">"The agent independently verifies approvals before running this revision."</p>
             {body}
         </section>
     }
@@ -4125,8 +4211,8 @@ pub fn run_script_page(
         </p>
         {empty.then(|| view! {
             <p class="empty">"No approved revisions are available for this device."</p>
-            <p>"Open the script library to create a revision or review its approvals."</p>
-            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Review script trust"</a></p> })}
+            <p>"Open the script library to review or approve a Windows revision. For the first run on a device, verify its trust pin locally."</p>
+            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Check script trust setup"</a></p> })}
         })}
         {(!empty).then(|| view! {
             <p>"Runs under the Windows agent’s account, typically LocalSystem when installed as a service. The result shows the account reported by the agent."</p>
@@ -4194,6 +4280,7 @@ pub fn trust_page(
     origin: String,
     passkeys: Vec<(uuid::Uuid, String)>,
 ) -> String {
+    let has_passkey = !passkeys.is_empty();
     let keys = passkeys
         .into_iter()
         .map(|(id, name)| {
@@ -4201,6 +4288,11 @@ pub fn trust_page(
             view! { <li><a href=href>{name}</a></li> }
         })
         .collect_view();
+    let draft = if has_passkey {
+        format!("flyw8t-sign draft-genesis --key root.key --person \"Your Name\" --rp-id {rp_id} --origin {origin} --signer passkey-signer.json --out draft.json")
+    } else {
+        format!("flyw8t-sign draft-genesis --key root.key --person \"Your Name\" --rp-id {rp_id} --origin {origin} --out draft.json")
+    };
     let upload = |label: &'static str| {
         view! {
             <form method="post" action="/admin/trust/versions">
@@ -4213,17 +4305,36 @@ pub fn trust_page(
     let body = match t {
         None => view! {
             <h1>"Script trust"</h1>
-            <p>"No trust list yet. Scripts cannot run until there is one, and agents are pinned to it."</p>
+            <p>"No trust list yet. Set it up once for this console, then pin it on each device before its first script run."</p>
             <section class="card">
-                <h2>"Set it up"</h2>
+                <h2>"Create the trust list"</h2>
                 <ol>
-                    <li>"On your own machine: "<code>"flyw8t-sign keygen --out root.key"</code>". Keep a second copy somewhere else."</li>
-                    <li>"Optionally, download a passkey of yours as a signer entry: "<ul>{keys}</ul></li>
-                    <li><code>{format!("flyw8t-sign draft-genesis --key root.key --person <you> --rp-id {rp_id} --origin {origin} [--signer passkey-signer.json] --out draft.json")}</code></li>
-                    <li><code>"flyw8t-sign genesis --key root.key --draft draft.json --out genesis.json"</code>". It prints the trust fingerprint: keep it in your own notes. Agents pin that copy, not this page."</li>
-                    <li>"Paste genesis.json here."</li>
+                    <li>
+                        {if has_passkey {
+                            view! { <p>"Download the public signer file for the passkey you want to use to approve C0 and C1 revisions."</p><ul>{keys}</ul> }.into_any()
+                        } else {
+                            view! { <p><a href="/account/passkeys/new">"Add a passkey"</a>" for browser approval and return here to download its public signer file. For offline-only approval, continue with the commands below."</p> }.into_any()
+                        }}
+                    </li>
+                    <li>
+                        <p>"Create the root key on your signing workstation. Keep the key and an independent backup under your control."</p>
+                        <p><code>"flyw8t-sign keygen --out root.key"</code></p>
+                    </li>
+                    <li>
+                        <p>"Draft the list and review the signers before signing it."</p>
+                        {has_passkey.then(|| view! {
+                            <p>"If you hold both keys, pass the "<code>"person_id"</code>" from the signer file with "<code>"--person-id"</code>" when drafting the root entry. Script trust then recognizes both keys as yours."</p>
+                        })}
+                        <p><code>{draft}</code></p>
+                        <p><code>"flyw8t-sign genesis --key root.key --draft draft.json --out genesis.json"</code></p>
+                    </li>
+                    <li>"Save the trust fingerprint printed by the signing tool in your own records. Paste the signed genesis.json below."</li>
                 </ol>
                 {upload("Signed first version")}
+            </section>
+            <section class="card">
+                <h2>"Before the first run"</h2>
+                <p>"Pin your independently recorded fingerprint and the expected organization on the device. Then open a saved script revision and approve it. A C0 or C1 revision is ready to run once it has a valid approval and the device has a verified pin."</p>
             </section>
         }
         .into_any(),
@@ -4246,7 +4357,7 @@ pub fn trust_page(
             };
             view! {
                 <h1>"Script trust"</h1>
-                <p class="muted">"Everything on this page comes from this server. Under a compromised server none of it is proof: compare the fingerprint with your own notes, and versions with "<code>"flyw8t-sign show"</code>" and "<code>"flyw8t-agent trust status"</code>"."</p>
+                <p class="muted">"Compare this server’s fingerprint with your independent records. Check which trust list a device holds with "<code>"flyw8t-agent trust status"</code>" before its first script run."</p>
                 <dl class="facts card">
                     <dt>"Fingerprint"</dt><dd class="mono">{t.fingerprint}</dd>
                     <dt>"Deployment"</dt><dd class="mono">{t.deployment}</dd>
@@ -4340,6 +4451,87 @@ mod tests {
             .contains("class=\"mono device-signing-key\""));
         assert!(run_script_page(&ctx(), job, "device", "key", vec![])
             .contains("class=\"mono device-signing-key\""));
+    }
+
+    #[test]
+    fn browser_approval_follows_the_complete_escaped_revision_review() {
+        let ready = || {
+            BrowserApprovalStep::Ready(BrowserApproval {
+                approved_at: 1234,
+                options: "{}".into(),
+                credentials: vec![(Uuid::nil(), "Lab key".into())],
+            })
+        };
+        let render = |risk: &str, trusted, can_edit, step| {
+            script_revision_page(
+                &ctx(),
+                ScriptView {
+                    id: Uuid::nil(),
+                    name: "Review fixture".into(),
+                    description: String::new(),
+                    organization: None,
+                    language: "powershell".into(),
+                    language_label: "PowerShell",
+                    extension: "ps1",
+                },
+                RevisionView {
+                    number: 1,
+                    source: "Write-Output first\nWrite-Output <script>\u{202e}last".into(),
+                    risk_class: risk.into(),
+                    parameters: "Label = ask \"check\u{200b}label\"".into(),
+                    hash: "revision-hash".into(),
+                    note: String::new(),
+                    author: "Author".into(),
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                    checker: None,
+                    unchecked: None,
+                },
+                vec![],
+                vec![],
+                None,
+                ApprovalsView {
+                    trusted,
+                    browser: Some(step),
+                    ..Default::default()
+                },
+                can_edit,
+            )
+        };
+        let html = render("C0", true, true, ready());
+        let button = html.find("Approve with passkey").unwrap();
+        assert!(html.find("1 | Write-Output first").unwrap() < button);
+        assert!(
+            html.find("Write-Output &lt;script&gt;\\u{202e}last")
+                .unwrap()
+                < button
+        );
+        assert!(html.find("check\\u{200b}label").unwrap() < button);
+        assert!(!html.contains(['\u{202e}', '\u{200b}']));
+        assert!(html.contains("name=\"approved_at\" value=\"1234\""));
+        assert!(html.contains("name=\"passkey_id\""));
+        assert!(html.contains("/approvals/passkey"));
+        assert!(html.contains("/static/passkey.js"));
+        assert!(html.contains("--key signer.key"));
+        assert!(render("C1", true, true, ready()).contains("Approve with passkey"));
+        for html in [
+            render("C2", true, true, ready()),
+            render("C3", true, true, ready()),
+            render("C0", false, true, ready()),
+            render("C0", true, false, ready()),
+        ] {
+            assert!(!html.contains("Approve with passkey"));
+            assert!(!html.contains("/static/passkey.js"));
+        }
+        let sudo = render("C0", true, true, BrowserApprovalStep::ConfirmSudo);
+        assert!(sudo.contains(&format!("/sudo?next=/scripts/{}/revisions/1", Uuid::nil())));
+        assert!(!sudo.contains("Approve with passkey"));
+        assert!(!sudo.contains("/static/passkey.js"));
+        assert!(
+            render("C0", true, true, BrowserApprovalStep::RegisterPasskey)
+                .contains("href=\"/account/passkeys/new\"")
+        );
+        assert!(render("C1", true, true, BrowserApprovalStep::AskTrustAdmin)
+            .contains("href=\"/account#passkeys\""));
     }
 
     fn first_page() -> JobsView {

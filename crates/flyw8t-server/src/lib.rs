@@ -295,6 +295,10 @@ pub fn router(state: Shared) -> Router {
             post(trust::upload_approval),
         )
         .route(
+            "/scripts/{id}/revisions/{number}/approvals/passkey",
+            post(trust::browser_approval::approve),
+        )
+        .route(
             "/devices/{id}/scripts",
             get(script_runs::run_page).post(script_runs::start),
         )
