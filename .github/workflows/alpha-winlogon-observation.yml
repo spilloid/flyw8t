@@ -11,6 +11,8 @@ jobs:
   fixture:
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static -C link-arg=/DEPENDENTLOADFLAG:0x800'
     steps:
       - uses: actions/checkout@v5
       - name: Build the dimensions-only worker and test its desktop refusal
@@ -40,6 +42,17 @@ jobs:
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item -LiteralPath $testBinary -Destination dist/flyw8t-winlogon-lab-tests.exe
           Copy-Item -LiteralPath "target/alpha-winlogon-worker/$target/release/flyw8t-windows-secure-desktop-probe.exe" -Destination dist
+          $readobj = (Get-Command llvm-readobj.exe -ErrorAction SilentlyContinue).Source
+          if (-not $readobj) { $readobj = Join-Path $env:ProgramFiles 'LLVM/bin/llvm-readobj.exe' }
+          foreach ($binary in (Get-ChildItem dist -Filter '*.exe')) {
+              $imports = & $readobj --coff-imports --coff-load-config $binary.FullName | Out-String
+              if ($LASTEXITCODE -ne 0 -or $imports -notmatch 'Format:\s*COFF-x86-64' -or $imports -notmatch 'DependentLoadFlags:\s*0x800\b') {
+                  throw "$($binary.Name) is not the expected Windows x64 image with System32 dependency loading."
+              }
+              if ($imports -match '(?im)^\s*Name:\s*(?:(?:vcruntime|msvcp|msvcr|concrt|vccorlib|vcomp)[0-9][^.]*|ucrtbased)\.dll\s*$') {
+                  throw "$($binary.Name) imports a separate VC redistributable."
+              }
+          }
           Set-Content -Encoding ascii -Path dist/COMMIT -Value $env:GITHUB_SHA
           Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
               $sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
