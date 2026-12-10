@@ -1,0 +1,54 @@
+name: Alpha Winlogon observation fixture
+
+on:
+  push:
+    branches: [alpha/winlogon-observation]
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build the dimensions-only worker and test its desktop refusal
+        shell: pwsh
+        run: |
+          $manifest = 'scripts/windows-secure-desktop-probe/Cargo.toml'
+          $target = 'x86_64-pc-windows-msvc'
+          cargo test --locked --manifest-path $manifest --target $target --target-dir target/alpha-winlogon-worker
+          if ($LASTEXITCODE -ne 0) { throw 'Worker tests failed.' }
+          cargo build --locked --release --manifest-path $manifest --target $target --target-dir target/alpha-winlogon-worker
+          if ($LASTEXITCODE -ne 0) { throw 'Worker build failed.' }
+      - name: Build and package the test-only supervisor
+        shell: pwsh
+        run: |
+          $target = 'x86_64-pc-windows-msvc'
+          $messages = cargo test --locked --release -p flyw8t-agent --lib --no-run --target $target --target-dir target/alpha-winlogon-supervisor --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw 'Supervisor build failed.' }
+          $tests = @($messages | ConvertFrom-Json | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'flyw8t_agent' -and $_.profile.test -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one agent library test executable.' }
+          $testBinary = $tests[0].executable
+          $testList = & $testBinary --list
+          if ($LASTEXITCODE -ne 0 -or $testList -notcontains 'winlogon_probe::arm_winlogon_frame_probe: test' -or $testList -notcontains 'winlogon_probe::observe_winlogon_frame: test') {
+              throw 'The packaged executable does not contain both lab tests.'
+          }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item -LiteralPath $testBinary -Destination dist/flyw8t-winlogon-lab-tests.exe
+          Copy-Item -LiteralPath "target/alpha-winlogon-worker/$target/release/flyw8t-windows-secure-desktop-probe.exe" -Destination dist
+          Set-Content -Encoding ascii -Path dist/COMMIT -Value $env:GITHUB_SHA
+          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
+              $sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$sha256  $($_.Name)"
+          } | Set-Content -Encoding ascii -Path dist/SHA256SUMS
+          Get-Content -LiteralPath dist/SHA256SUMS
+      - uses: actions/upload-artifact@v5
+        with:
+          name: unsigned-winlogon-observation-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
