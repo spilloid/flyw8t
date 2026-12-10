@@ -2,7 +2,6 @@
 
 use super::{locked_head, revision_for_in, store_approval};
 use crate::auth::{self, Principal, WebUser};
-use crate::error::AppResult;
 use crate::web::{check_csrf, page, to, Form};
 use crate::Shared;
 use axum::body::Bytes;
@@ -19,7 +18,7 @@ use serde_json::{json, Map};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-const CEREMONY_SECONDS: i64 = 5 * 60;
+const CEREMONY_SECONDS: u64 = 5 * 60;
 
 #[derive(sqlx::FromRow)]
 struct Credential {
@@ -135,8 +134,7 @@ pub(crate) async fn approve(
         check_csrf(&actor, &form)?;
         let org = crate::scripts::visible(&state, &actor, id).await?;
         let refusal = || back("approval-passkey-refused");
-        let Some(assertion) = Assertion::parse(&form, OffsetDateTime::now_utc().unix_timestamp())
-        else {
+        let Some(assertion) = Assertion::parse(&form).filter(|a| fresh(a.approved_at)) else {
             return refusal();
         };
 
@@ -183,7 +181,12 @@ pub(crate) async fn approve(
         let Ok(verified) = trust::verify_approval(&approval, &head.list) else {
             return refusal();
         };
-        store_approval(&mut tx, &actor, &rev, &approval, verified).await?;
+        // The database and trust head locks may have taken time to acquire.
+        auth::recheck_session(&mut tx, &actor, true).await?;
+        if !fresh(approval.approval.approved_at) {
+            return refusal();
+        }
+        store_approval(&mut tx, &actor, &rev, &approval, verified, &head.list).await?;
         tx.commit().await?;
         back("approval-stored")
     })
@@ -200,17 +203,13 @@ struct Assertion {
 }
 
 impl Assertion {
-    fn parse(form: &Form, now: i64) -> Option<Self> {
-        let approved_at = form.get("approved_at")?.parse::<i64>().ok()?;
-        if approved_at < now - CEREMONY_SECONDS || approved_at > now || approved_at < 0 {
-            return None;
-        }
+    fn parse(form: &Form) -> Option<Self> {
         let read = |name, limit| {
             let value = form.get(name)?;
             (value.len() <= limit).then(|| from_b64url(value)).flatten()
         };
         Some(Self {
-            approved_at: approved_at as u64,
+            approved_at: form.get("approved_at")?.parse().ok()?,
             passkey_id: form.get("passkey_id")?.parse().ok()?,
             credential_id: read("credential_id", 2048)?,
             authenticator_data: read("authenticator_data", 2048)?,
@@ -218,4 +217,9 @@ impl Assertion {
             signature: read("signature", 256)?,
         })
     }
+}
+
+fn fresh(approved_at: u64) -> bool {
+    u64::try_from(OffsetDateTime::now_utc().unix_timestamp())
+        .is_ok_and(|now| (now.saturating_sub(CEREMONY_SECONDS)..=now).contains(&approved_at))
 }

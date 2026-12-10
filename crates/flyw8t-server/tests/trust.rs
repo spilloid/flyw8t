@@ -362,6 +362,8 @@ async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_
     let signer: Signer = serde_json::from_value(exported.json()).unwrap();
     let mut list = genesis().list;
     list.signers.push(signer.clone());
+    let retired_origin = "http://localhost:8765";
+    list.origins.push(retired_origin.into());
     assert!(upload(&server, &admin, &signed(list.clone(), &root()))
         .await
         .contains("trust-stored"));
@@ -378,7 +380,8 @@ async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_
         )
         .await
         .location();
-    let revisions = format!("{script}/revisions");
+    let script = extract(&script, r"/scripts/([0-9a-f-]{36})").unwrap();
+    let revisions = format!("/scripts/{script}/revisions");
     for (base, source, risk) in [
         ("0", "Write-Output reviewed", "C1"),
         ("1", "Write-Output alternate", "C1"),
@@ -418,6 +421,7 @@ async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_
         signer.key_id(),
     );
     assert_eq!(challenge, statement.hash().0);
+    key.origin = retired_origin.into();
     let (auth, client, sig) = key.assert(&challenge);
     let credential = options["allowCredentials"][0]["id"].as_str().unwrap();
     let fields = [
@@ -453,7 +457,7 @@ async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_
         .location()
         .contains("/sudo"));
     assert!(post(route.clone()).await.contains("approval-stored"));
-    assert!(post(route).await.contains("approval-stored"));
+    assert!(post(route.clone()).await.contains("approval-stored"));
     let saved: (String,) = sqlx::query_as("SELECT body FROM script_approvals")
         .fetch_one(&server.state.db)
         .await
@@ -461,6 +465,41 @@ async fn browser_approval_is_bound_to_the_reviewed_revision_and_trusted_account_
     let stored: SignedApproval = serde_json::from_str(&saved.0).unwrap();
     assert_eq!(stored.approval, statement);
     flyw8t_protocol::trust::verify_approval(&stored, &list).unwrap();
+    assert!(admin.get(&server, &page).await.body.contains(">valid<"));
+
+    let mut updated = list.clone();
+    updated.version += 1;
+    updated.previous = Some(list.hash().unwrap());
+    updated.origins.retain(|origin| origin != retired_origin);
+    assert!(upload(&server, &admin, &signed(updated.clone(), &root()))
+        .await
+        .contains("trust-stored"));
+    assert!(admin
+        .get(&server, &page)
+        .await
+        .body
+        .contains("no longer valid"));
+    assert!(post(route.clone())
+        .await
+        .contains("approval-passkey-refused"));
+    key.origin = "http://localhost".into();
+    let (auth, client, sig) = key.assert(&challenge);
+    let (auth, client, sig) = (b64url(&auth), b64url(&client), b64url(&sig));
+    let mut fields = fields;
+    fields[3].1 = &auth;
+    fields[4].1 = &client;
+    fields[5].1 = &sig;
+    assert!(admin
+        .post(&server, &route, &fields)
+        .await
+        .location()
+        .contains("approval-stored"));
+    let saved: (String,) = sqlx::query_as("SELECT body FROM script_approvals")
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let stored: SignedApproval = serde_json::from_str(&saved.0).unwrap();
+    flyw8t_protocol::trust::verify_approval(&stored, &updated).unwrap();
     assert!(admin.get(&server, &page).await.body.contains(">valid<"));
     let stored: (i64,) = sqlx::query_as("SELECT count(*) FROM script_approvals")
         .fetch_one(&server.state.db)

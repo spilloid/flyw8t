@@ -210,7 +210,10 @@ async fn approve_script_with_passkey(cdp: &mut Cdp, tab: &str, server: &TestServ
         )
         .await;
     let page = format!("/scripts/{script}/revisions/1");
-    assert!(saved.location().starts_with(&page), "{}", saved.location());
+    assert_eq!(
+        saved.location(),
+        format!("/scripts/{script}?m=script-saved")
+    );
     let revision = flyw8t_server::trust::revision_for(&server.state, script, 1)
         .await
         .unwrap();
