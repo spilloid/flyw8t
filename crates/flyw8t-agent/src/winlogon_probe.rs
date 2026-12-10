@@ -4,7 +4,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use flyw8t_protocol::{script::WindowsExecutionAccount, PhysicalConsoleState};
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, c_void};
 use std::io::Read;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
@@ -20,10 +20,10 @@ use windows_sys::Win32::{
         GetLastError, ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
-        AdjustTokenPrivileges, DuplicateTokenEx, LookupPrivilegeValueW, SecurityImpersonation,
-        SetTokenInformation, TokenPrimary, TokenSessionId, LUID_AND_ATTRIBUTES,
-        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID,
-        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        AdjustTokenPrivileges, DuplicateTokenEx, GetTokenInformation, LookupPrivilegeValueW,
+        SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenType,
+        LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ADJUST_SESSIONID,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
     Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ},
     System::{
@@ -32,6 +32,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
             JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
         RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
         Threading::{
             CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess,
@@ -268,7 +269,7 @@ fn adjust_tcb(
     Ok(())
 }
 
-fn bind_console_session(current: &OwnedHandle, child: &OwnedHandle, session: u32) -> Result<()> {
+fn with_console_tcb<T>(current: &OwnedHandle, action: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut luid = LUID::default();
     let name = wide(OsStr::new("SeTcbPrivilege"));
     // SAFETY: the name is a live NUL-terminated string and Windows writes one LUID.
@@ -286,22 +287,7 @@ fn bind_console_session(current: &OwnedHandle, child: &OwnedHandle, session: u32
     adjust_tcb(current, &enabled, Some(&mut previous))
         .context("enabling the supervisor's already-held SeTcbPrivilege")?;
 
-    // SAFETY: the token is our private copy and the session ID is a live u32 for the call.
-    let assigned = unsafe {
-        SetTokenInformation(
-            child.as_raw_handle(),
-            TokenSessionId,
-            (&session as *const u32).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    let result = if assigned == 0 {
-        Err(winerror(
-            "binding the private token to the physical console",
-        ))
-    } else {
-        Ok(())
-    };
+    let result = action();
     if previous.PrivilegeCount != 0 {
         adjust_tcb(current, &previous, None)
             .context("restoring the supervisor's SeTcbPrivilege")?;
@@ -310,6 +296,70 @@ fn bind_console_session(current: &OwnedHandle, child: &OwnedHandle, session: u32
         println!("The supervisor already had SeTcbPrivilege enabled.");
     }
     result
+}
+
+fn token_value(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Result<u32> {
+    let mut value = 0u32;
+    let mut bytes = 0;
+    // SAFETY: the callers query either a token type or a session ID. Both are one DWORD.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            (&mut value as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut bytes,
+        )
+    } == 0
+    {
+        return Err(winerror("querying the private lab token"));
+    }
+    ensure!(
+        bytes as usize == size_of::<u32>(),
+        "unexpected token value size"
+    );
+    Ok(value)
+}
+
+fn granted_access(token: &OwnedHandle) -> Result<u32> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct ObjectBasicInformation {
+        attributes: u32,
+        granted_access: u32,
+        handle_count: u32,
+        pointer_count: u32,
+        reserved: [u32; 10],
+    }
+    type NtQueryObject = unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32;
+    let ntdll = wide(OsStr::new("ntdll.dll"));
+    // SAFETY: look up a system module already mapped into this lab process.
+    let module = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+    ensure!(
+        !module.is_null(),
+        "Windows object diagnostics are unavailable"
+    );
+    // SAFETY: the symbol name is NUL-terminated. The cast uses the documented NtQueryObject ABI.
+    let symbol = unsafe { GetProcAddress(module, c"NtQueryObject".as_ptr().cast()) }
+        .context("Windows object diagnostics are unavailable")?;
+    let query: NtQueryObject = unsafe { std::mem::transmute(symbol) };
+    let mut info = ObjectBasicInformation::default();
+    let mut bytes = 0;
+    // SAFETY: class zero requests the documented ObjectBasicInformation layout above.
+    let status = unsafe {
+        query(
+            token.as_raw_handle(),
+            0,
+            (&mut info as *mut ObjectBasicInformation).cast(),
+            size_of::<ObjectBasicInformation>() as u32,
+            &mut bytes,
+        )
+    };
+    ensure!(
+        status == 0 && bytes as usize == size_of::<ObjectBasicInformation>(),
+        "querying granted access on the lab token returned NTSTATUS {status:#010x} and {bytes} bytes"
+    );
+    Ok(info.granted_access)
 }
 
 fn console_token(session: u32) -> Result<OwnedHandle> {
@@ -328,26 +378,61 @@ fn console_token(session: u32) -> Result<OwnedHandle> {
     }
     // SAFETY: the successful call transferred ownership.
     let current = unsafe { OwnedHandle::from_raw_handle(current) };
-    let mut child = null_mut();
-    // SAFETY: duplicate our own token. No user or Winlogon process token is opened.
-    if unsafe {
-        DuplicateTokenEx(
-            current.as_raw_handle(),
-            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_SESSIONID,
-            null(),
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut child,
-        )
-    } == 0
-    {
-        return Err(winerror("duplicating the supervisor's LocalSystem token"));
-    }
-    // SAFETY: the successful call transferred ownership.
-    let child = unsafe { OwnedHandle::from_raw_handle(child) };
-    // Take the copy before temporarily enabling the privilege on the supervisor.
-    bind_console_session(&current, &child, session)?;
-    Ok(child)
+    // Windows checks the supervisor's enabled SeTcbPrivilege when granting the session-adjust right.
+    with_console_tcb(&current, || {
+        const REQUIRED: u32 =
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_SESSIONID;
+        let mut child = null_mut();
+        // SAFETY: duplicate only our own token using the access required by this lab.
+        if unsafe {
+            DuplicateTokenEx(
+                current.as_raw_handle(),
+                REQUIRED,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut child,
+            )
+        } == 0
+        {
+            return Err(winerror("duplicating the supervisor's LocalSystem token"));
+        }
+        // SAFETY: the successful call transferred ownership.
+        let child = unsafe { OwnedHandle::from_raw_handle(child) };
+        let granted = granted_access(&child)?;
+        ensure!(
+            granted & REQUIRED == REQUIRED,
+            "private lab token granted {granted:#06x}, needs {REQUIRED:#06x}"
+        );
+        ensure!(
+            token_value(&child, TokenType)? == TokenPrimary as u32,
+            "lab token is not primary"
+        );
+        ensure!(
+            token_value(&child, TokenSessionId)? == 0,
+            "private lab token did not start in Session 0"
+        );
+        println!(
+            "Lab token is primary in Session 0 with granted access {granted:#06x}. Binding to console {session}."
+        );
+        // SAFETY: only the private duplicate is changed. The session ID is a live DWORD.
+        if unsafe {
+            SetTokenInformation(
+                child.as_raw_handle(),
+                TokenSessionId,
+                (&session as *const u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(winerror("binding the private token to the physical console"));
+        }
+        ensure!(
+            token_value(&child, TokenSessionId)? == session,
+            "lab token did not bind to the selected console"
+        );
+        Ok(child)
+    })
 }
 
 fn one_worker_job() -> Result<OwnedHandle> {
