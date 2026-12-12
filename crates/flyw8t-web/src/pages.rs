@@ -2963,6 +2963,23 @@ fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -
     })
 }
 
+pub fn support_handoff_page(ctx: &PageCtx, handoff: uuid::Uuid) -> String {
+    shell(
+        "Ticket support",
+        ctx,
+        Nav::Support,
+        None,
+        view! {
+            <h1>"Ticket support"</h1>
+            <p>"Create an invitation and share it with the person you’re helping. They decide whether to share their screen."</p>
+            <form method="post" action=format!("/support/handoff/{handoff}")>
+                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                <button type="submit">"Create screen-view invitation"</button>
+            </form>
+        },
+    )
+}
+
 pub fn support_entry_page(error: Option<String>) -> String {
     let err = error.map(|e| view! { <p class="flash bad" role="alert">{e}</p> });
     participant_shell(
@@ -3963,11 +3980,7 @@ pub fn passkey_reauth_page() -> String {
     )
 }
 
-pub fn oidc_return_page(
-    href: &'static str,
-    label: &'static str,
-    missing_freshness: bool,
-) -> String {
+pub fn oidc_return_page(href: String, label: &'static str, missing_freshness: bool) -> String {
     card_page(
         "Sign-in complete",
         view! {<h1>"Sign-in complete"</h1><p>"Your organization has signed you in."</p>

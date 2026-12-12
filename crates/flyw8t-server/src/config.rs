@@ -13,6 +13,8 @@ pub struct Config {
     pub hosted_provisioning: Option<crate::hosted::ProvisioningCredential>,
     /// Optional OIDC identity provider; local break-glass sign-in stays available.
     pub oidc: Option<crate::oidc::OidcConfig>,
+    /// Optional explicit metadata location for a hosted issuer shared by several applications.
+    pub oidc_discovery_url: Option<String>,
     pub database_url: String,
     pub bind: SocketAddr,
     /// The URL technicians and agents use to reach this server.
@@ -187,6 +189,7 @@ impl Config {
         let cfg = Self {
             approved_agent_release,
             oidc,
+            oidc_discovery_url: var("FLYW8T_OIDC_DISCOVERY_URL"),
             hosted_provisioning: var("FLYW8T_HOSTED_PROVISIONING_TOKEN")
                 .map(|token| crate::hosted::ProvisioningCredential::parse(&token))
                 .transpose()?,
@@ -254,6 +257,7 @@ impl Config {
     pub fn defaults() -> Self {
         Self {
             oidc: None,
+            oidc_discovery_url: None,
             hosted_provisioning: None,
             database_url: String::new(),
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -284,6 +288,18 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         if self.hosted_provisioning.is_some() && self.oidc.is_none() {
             bail!("hosted workspace provisioning requires OIDC sign-in");
+        }
+        if let Some(url) = &self.oidc_discovery_url {
+            anyhow::ensure!(
+                self.hosted_provisioning.is_some(),
+                "FLYW8T_OIDC_DISCOVERY_URL is available on hosted instances"
+            );
+            let issuer = &self
+                .oidc
+                .as_ref()
+                .context("configure the OIDC issuer")?
+                .issuer;
+            crate::oidc::validate_discovery_url(issuer, url)?;
         }
         if let Some(oidc) = &self.oidc {
             oidc.validate()?;

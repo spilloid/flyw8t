@@ -79,10 +79,21 @@ pub fn validate_url(raw: &str) -> anyhow::Result<reqwest::Url> {
     Ok(url)
 }
 
+pub(crate) fn validate_discovery_url(issuer: &str, raw: &str) -> anyhow::Result<reqwest::Url> {
+    let issuer = validate_url(issuer)?;
+    let url = validate_url(raw)?;
+    anyhow::ensure!(
+        url.scheme() == "https" && url.origin() == issuer.origin() && url.query().is_none(),
+        "FLYW8T_OIDC_DISCOVERY_URL must be HTTPS on the issuer's origin, without a query"
+    );
+    Ok(url)
+}
+
 const TTL: Duration = Duration::from_secs(300);
 const MAX_RESPONSE: usize = 1024 * 1024;
 struct Flow {
     resume: Option<Resume>,
+    handoff: Option<Uuid>,
     browser_hash: Vec<u8>,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
@@ -126,6 +137,7 @@ fn provider_failed() -> AppError {
 struct Transport {
     client: reqwest::Client,
     origin: reqwest::Url,
+    discovery_rewrite: Option<(reqwest::Url, reqwest::Url)>,
 }
 impl Transport {
     fn client_builder() -> reqwest::ClientBuilder {
@@ -145,6 +157,7 @@ impl Transport {
         Ok(Self {
             client,
             origin: validate_url(&config.issuer).map_err(|_| provider_failed())?,
+            discovery_rewrite: None,
         })
     }
     fn allowed(&self, raw: &str) -> bool {
@@ -159,9 +172,18 @@ impl Transport {
             return Err(reject());
         }
         let (parts, body) = request.into_parts();
+        let uri = parts.uri.to_string();
+        let target = self
+            .discovery_rewrite
+            .as_ref()
+            .and_then(|(canonical, alternate)| {
+                (parts.method == openidconnect::http::Method::GET && uri == canonical.as_str())
+                    .then_some(alternate.as_str())
+            })
+            .unwrap_or(&uri);
         let mut response = self
             .client
-            .request(parts.method, parts.uri.to_string())
+            .request(parts.method, target)
             .headers(parts.headers)
             .body(body)
             .send()
@@ -190,13 +212,24 @@ impl Transport {
         *out.headers_mut() = headers;
         Ok(out)
     }
-    async fn discover(&self, cfg: &OidcConfig) -> AppResult<CoreProviderMetadata> {
-        let metadata = CoreProviderMetadata::discover_async(
-            IssuerUrl::new(cfg.issuer.clone()).map_err(|_| provider_failed())?,
-            self,
-        )
-        .await
-        .map_err(|_| provider_failed())?;
+    async fn discover(
+        &self,
+        cfg: &OidcConfig,
+        override_url: Option<&str>,
+    ) -> AppResult<CoreProviderMetadata> {
+        let issuer = IssuerUrl::new(cfg.issuer.clone()).map_err(|_| provider_failed())?;
+        let mut transport = self.clone();
+        if let Some(url) = override_url {
+            let canonical = issuer
+                .join(".well-known/openid-configuration")
+                .map_err(|_| provider_failed())?;
+            let alternate =
+                validate_discovery_url(&cfg.issuer, url).map_err(|_| provider_failed())?;
+            transport.discovery_rewrite = Some((canonical, alternate));
+        }
+        let metadata = CoreProviderMetadata::discover_async(issuer, &transport)
+            .await
+            .map_err(|_| provider_failed())?;
         if !self.allowed(metadata.authorization_endpoint().as_str())
             || !self.allowed(metadata.jwks_uri().as_str())
             || !metadata
@@ -233,6 +266,7 @@ pub enum Resume {
 #[derive(Deserialize)]
 pub struct StartQuery {
     resume: Option<Resume>,
+    handoff: Option<Uuid>,
 }
 
 pub async fn start(
@@ -242,11 +276,21 @@ pub async fn start(
 ) -> Response {
     let result: AppResult<Response> = async {
         let cfg = state.config.oidc.as_ref().ok_or(AppError::NotFound)?;
+        if query.handoff.is_some() && state.config.hosted_provisioning.is_none() {
+            return Err(AppError::NotFound);
+        }
+        if query.handoff.is_some() && query.resume.is_some() {
+            return Err(AppError::BadRequest(
+                "Choose one sign-in destination.".into(),
+            ));
+        }
         if !state.limiter.allow(&format!("oidc-start:{ip}"), 10, TTL) {
             return Err(AppError::RateLimited);
         }
         let transport = Transport::new(cfg)?;
-        let metadata = transport.discover(cfg).await?;
+        let metadata = transport
+            .discover(cfg, state.config.oidc_discovery_url.as_deref())
+            .await?;
         let client = CoreClient::from_provider_metadata(
             metadata,
             ClientId::new(cfg.client_id.clone()),
@@ -288,6 +332,7 @@ pub async fn start(
                 auth::digest(csrf.secret()),
                 Flow {
                     resume: query.resume,
+                    handoff: query.handoff,
                     browser_hash: auth::digest(&browser),
                     nonce,
                     verifier,
@@ -361,7 +406,9 @@ pub async fn callback(
             .filter(|c| !c.is_empty() && c.len() <= 4096)
             .ok_or(AppError::Unauthorized)?;
         let transport = Transport::new(cfg)?;
-        let metadata = transport.discover(cfg).await?;
+        let metadata = transport
+            .discover(cfg, state.config.oidc_discovery_url.as_deref())
+            .await?;
         let client = CoreClient::from_provider_metadata(
             metadata,
             ClientId::new(cfg.client_id.clone()),
@@ -416,6 +463,9 @@ pub async fn callback(
             }
         }
         let groups = &claims.additional_claims().groups;
+        let mfa_verified = claims
+            .auth_method_refs()
+            .is_some_and(|methods| methods.iter().any(|method| method.as_str() == "mfa"));
         if groups.len() > 1000
             || groups
                 .iter()
@@ -445,11 +495,13 @@ pub async fn callback(
             .execute(&mut *tx)
             .await?;
         let revoked = directory::reconcile(&mut tx, user).await?;
-        let (enabled,): (bool,) =
-            sqlx::query_as("SELECT disabled_at IS NULL FROM users WHERE id=$1")
-                .bind(user)
-                .fetch_one(&mut *tx)
-                .await?;
+        let enabled: bool = sqlx::query_scalar(
+            "SELECT disabled_at IS NULL AND (role <> 'hosted_viewer' OR $2) FROM users WHERE id=$1",
+        )
+        .bind(user)
+        .bind(mfa_verified)
+        .fetch_one(&mut *tx)
+        .await?;
         let cookie = if enabled {
             Some(
                 create_session(
@@ -461,7 +513,7 @@ pub async fn callback(
                         .get(header::USER_AGENT)
                         .and_then(|h| h.to_str().ok())
                         .unwrap_or(""),
-                    auth_at,
+                    (auth_at, mfa_verified),
                 )
                 .await?,
             )
@@ -483,10 +535,16 @@ pub async fn callback(
         let cookie = cookie.ok_or(AppError::Unauthorized)?;
         // Commit a same-origin document before navigation: a redirect chain originating
         // at a cross-site IdP suppresses Strict cookies even on the final same-origin hop.
-        let (href, label) = match flow.resume {
-            Some(Resume::Mcp) => ("/admin#mcp-client", "Continue to MCP setup"),
-            Some(Resume::Passkey) => ("/account/passkeys/new", "Continue to add a passkey"),
-            None => ("/", "Continue to flyw8t"),
+        let (href, label) = match (flow.resume, flow.handoff) {
+            (Some(Resume::Mcp), _) => ("/admin#mcp-client".into(), "Continue to MCP setup"),
+            (Some(Resume::Passkey), _) => {
+                ("/account/passkeys/new".into(), "Continue to add a passkey")
+            }
+            (None, Some(id)) => (
+                format!("/support/handoff/{id}"),
+                "Continue to support request",
+            ),
+            (None, None) => ("/".into(), "Continue to flyw8t"),
         };
         let mut response = Html(flyw8t_web::oidc_return_page(
             href,
@@ -516,11 +574,12 @@ async fn create_session(
     user: Uuid,
     ip: &str,
     ua: &str,
-    auth_at: Option<time::OffsetDateTime>,
+    assurance: (Option<time::OffsetDateTime>, bool),
 ) -> AppResult<String> {
     let secret = auth::random_secret(32);
-    sqlx::query("INSERT INTO sessions(user_id,token_hash,csrf_token,expires_at,client_ip,user_agent,stage,auth_method,provider_authenticated_at) VALUES($1,$2,$3,now()+make_interval(secs=>$4),$5,$6,'full','oidc',$7)")
-        .bind(user).bind(auth::digest(&secret)).bind(auth::random_secret(24)).bind(state.config.session_ttl.as_secs_f64()).bind(ip).bind(ua.chars().take(500).collect::<String>()).bind(auth_at).execute(tx).await?;
+    let (auth_at, mfa_verified) = assurance;
+    sqlx::query("INSERT INTO sessions(user_id,token_hash,csrf_token,expires_at,client_ip,user_agent,stage,auth_method,provider_authenticated_at,provider_mfa_verified) VALUES($1,$2,$3,now()+make_interval(secs=>$4),$5,$6,'full','oidc',$7,$8)")
+        .bind(user).bind(auth::digest(&secret)).bind(auth::random_secret(24)).bind(state.config.session_ttl.as_secs_f64()).bind(ip).bind(ua.chars().take(500).collect::<String>()).bind(auth_at).bind(mfa_verified).execute(tx).await?;
     Ok(auth::set_cookie(
         state,
         &secret,
@@ -592,6 +651,7 @@ mod flow_expiry_tests {
         state.oidc_flows.0.lock().unwrap().insert(
             auth::digest("state"),
             Flow {
+                handoff: None,
                 browser_hash: auth::digest("browser"),
                 resume: None,
                 nonce: Nonce::new("nonce".into()),
@@ -625,6 +685,89 @@ mod https_root_tests {
             client_id: "unused-read-only-test".into(),
             client_secret: "unused-read-only-test".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn hosted_discovery_override_validates_exact_issuer_and_endpoint_origin() {
+        let _ = Transport::client_builder();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let tls = axum_server::tls_rustls::RustlsConfig::from_pem(
+            pem.clone().into_bytes(),
+            cert.key_pair.serialize_pem().into_bytes(),
+        )
+        .await
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!(
+            "https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let issuer = format!("{origin}/shared/");
+        let metadata = |issuer: &str, jwks: &str| {
+            serde_json::json!({
+                "issuer": issuer, "jwks_uri": jwks, "authorization_endpoint": format!("{origin}/authorize"),
+                "token_endpoint": format!("{origin}/token"), "response_types_supported": ["code"],
+                "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["RS256"],
+            })
+        };
+        let good_metadata = metadata(&issuer, &format!("{origin}/keys"));
+        let wrong_issuer = metadata(&format!("{origin}/other-issuer"), &format!("{origin}/keys"));
+        let wrong_keys = metadata(&issuer, "https://other.example/keys");
+        let app = axum::Router::new()
+            .route(
+                "/application/metadata",
+                axum::routing::get(move || async move { axum::Json(good_metadata) }),
+            )
+            .route(
+                "/application/wrong-issuer",
+                axum::routing::get(move || async move { axum::Json(wrong_issuer) }),
+            )
+            .route(
+                "/application/wrong-keys",
+                axum::routing::get(move || async move { axum::Json(wrong_keys) }),
+            )
+            .route(
+                "/keys",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"keys": []})) }),
+            );
+        let server = tokio::spawn(
+            axum_server::from_tcp_rustls(listener, tls)
+                .unwrap()
+                .serve(app.into_make_service()),
+        );
+        let cfg = config(&issuer);
+        let mut transport = Transport::new(&cfg).unwrap();
+        transport.client = Transport::client_builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes()).unwrap())
+            .build()
+            .unwrap();
+        assert!(
+            transport.discover(&cfg, None).await.is_err(),
+            "canonical metadata path is absent"
+        );
+        let discovered = transport
+            .discover(&cfg, Some(&format!("{origin}/application/metadata")))
+            .await
+            .unwrap();
+        assert_eq!(discovered.issuer().as_str(), issuer);
+        for path in ["wrong-issuer", "wrong-keys"] {
+            assert!(
+                transport
+                    .discover(&cfg, Some(&format!("{origin}/application/{path}")))
+                    .await
+                    .is_err(),
+                "{path}"
+            );
+        }
+        for url in [
+            "https://different.example/.well-known/openid-configuration",
+            "http://localhost/metadata",
+        ] {
+            assert!(validate_discovery_url(&issuer, url).is_err());
+        }
+        server.abort();
     }
 
     // Public-CA trust cannot be proven by injecting a private test root: that would also
