@@ -56,8 +56,11 @@ jobs:
             exit 1
           fi
           docker push "$image"
-          digest_ref="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | rg "^ghcr\.io/${owner}/flyw8t-server@sha256:[0-9a-f]{64}$" | head -1)"
-          test -n "$digest_ref"
+          digest_ref="$(docker inspect --format '{{index .RepoDigests 0}}' "$image")"
+          if [[ ! "$digest_ref" =~ ^ghcr\.io/${owner}/flyw8t-server@sha256:[0-9a-f]{64}$ ]]; then
+            echo "unexpected image digest reference: $digest_ref" >&2
+            exit 1
+          fi
           {
             echo "image_tag=$image"
             echo "image_digest=$digest_ref"
