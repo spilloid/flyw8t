@@ -42,7 +42,7 @@ impl ProvisioningCredential {
     }
 }
 
-struct Provisioner;
+pub(crate) struct Provisioner;
 
 impl FromRequestParts<Shared> for Provisioner {
     type Rejection = AppError;
@@ -147,7 +147,10 @@ async fn provision(
     }))
 }
 
-async fn workspace_organization(tx: &mut PgConnection, workspace: Uuid) -> AppResult<Uuid> {
+pub(crate) async fn workspace_organization(
+    tx: &mut PgConnection,
+    workspace: Uuid,
+) -> AppResult<Uuid> {
     sqlx::query_scalar("SELECT id FROM organizations WHERE hosted_workspace_id = $1")
         .bind(workspace)
         .fetch_optional(tx)
@@ -233,7 +236,7 @@ pub(crate) async fn owner_organizations(
     .await
 }
 
-fn validate_identity(state: &Shared, issuer: &str, subject: &str) -> AppResult<()> {
+pub(crate) fn validate_identity(state: &Shared, issuer: &str, subject: &str) -> AppResult<()> {
     if directory::issuer(state)? != issuer
         || subject.is_empty()
         || subject.len() > 255

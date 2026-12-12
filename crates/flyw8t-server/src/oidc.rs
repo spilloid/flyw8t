@@ -83,6 +83,7 @@ const TTL: Duration = Duration::from_secs(300);
 const MAX_RESPONSE: usize = 1024 * 1024;
 struct Flow {
     resume: Option<Resume>,
+    handoff: Option<Uuid>,
     browser_hash: Vec<u8>,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
@@ -233,6 +234,7 @@ pub enum Resume {
 #[derive(Deserialize)]
 pub struct StartQuery {
     resume: Option<Resume>,
+    handoff: Option<Uuid>,
 }
 
 pub async fn start(
@@ -242,6 +244,14 @@ pub async fn start(
 ) -> Response {
     let result: AppResult<Response> = async {
         let cfg = state.config.oidc.as_ref().ok_or(AppError::NotFound)?;
+        if query.handoff.is_some() && state.config.hosted_provisioning.is_none() {
+            return Err(AppError::NotFound);
+        }
+        if query.handoff.is_some() && query.resume.is_some() {
+            return Err(AppError::BadRequest(
+                "Choose one sign-in destination.".into(),
+            ));
+        }
         if !state.limiter.allow(&format!("oidc-start:{ip}"), 10, TTL) {
             return Err(AppError::RateLimited);
         }
@@ -288,6 +298,7 @@ pub async fn start(
                 auth::digest(csrf.secret()),
                 Flow {
                     resume: query.resume,
+                    handoff: query.handoff,
                     browser_hash: auth::digest(&browser),
                     nonce,
                     verifier,
@@ -483,13 +494,19 @@ pub async fn callback(
         let cookie = cookie.ok_or(AppError::Unauthorized)?;
         // Commit a same-origin document before navigation: a redirect chain originating
         // at a cross-site IdP suppresses Strict cookies even on the final same-origin hop.
-        let (href, label) = match flow.resume {
-            Some(Resume::Mcp) => ("/admin#mcp-client", "Continue to MCP setup"),
-            Some(Resume::Passkey) => ("/account/passkeys/new", "Continue to add a passkey"),
-            None => ("/", "Continue to flyw8t"),
+        let (href, label) = match (flow.resume, flow.handoff) {
+            (Some(Resume::Mcp), _) => ("/admin#mcp-client".into(), "Continue to MCP setup"),
+            (Some(Resume::Passkey), _) => {
+                ("/account/passkeys/new".into(), "Continue to add a passkey")
+            }
+            (None, Some(id)) => (
+                format!("/support/handoff/{id}"),
+                "Continue to support request",
+            ),
+            (None, None) => ("/".into(), "Continue to flyw8t"),
         };
         let mut response = Html(flyw8t_web::oidc_return_page(
-            href,
+            &href,
             label,
             flow.resume.is_some() && auth_at.is_none(),
         ))
@@ -592,6 +609,7 @@ mod flow_expiry_tests {
         state.oidc_flows.0.lock().unwrap().insert(
             auth::digest("state"),
             Flow {
+                handoff: None,
                 browser_hash: auth::digest("browser"),
                 resume: None,
                 nonce: Nonce::new("nonce".into()),

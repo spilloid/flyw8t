@@ -23,6 +23,7 @@ pub mod error;
 pub mod fields;
 pub mod gateway;
 pub mod hosted;
+mod hosted_handoff;
 pub mod jobs;
 pub mod metrics;
 pub mod mfa;
@@ -159,6 +160,7 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .merge(scim::routes())
         .merge(hosted::routes())
+        .merge(hosted_handoff::routes())
         .route("/login/oidc", get(oidc::start))
         .route("/login/oidc/callback", get(oidc::callback))
         .route("/admin/directory", get(directory::admin_page))

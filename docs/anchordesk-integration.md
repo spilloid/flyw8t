@@ -78,4 +78,17 @@ The workspace routes accept the registry UUID. The returned organization UUID is
 
 Granted staff sign in with that OIDC identity and start a browser screen view from **Support**. An owner also needs an explicit screen-view grant. The participant must allow sharing and select a browser tab, window or screen. This role can use its own attended sessions in its assigned workspaces and manage its own sign-in. Fleet, diagnostics, native control, linked device sessions, scripts, terminal, integration credentials and API screenshots require other rights. Removing the grant revokes existing sign-ins and ends open hosted support sessions for that identity, including unspent invitations. A person who owns a workspace or still has a grant in another workspace can sign in again to use those permissions. The guest and technician browsers both stop when they receive the end notice.
 
-The registry worker owns workspace cancellation and the mapping between AnchorDesk staff and their verified OIDC subjects. Ticket launch and outcome correlation require the AnchorDesk integration. Before admitting public workspace registrations, verify two provisioned installations through the real identity provider, real browsers and full ticket lifecycle on the dedicated beta deployment.
+### Ticket handoff
+
+The registry worker installs a dedicated handoff credential for each AnchorDesk installation. Authenticate to `PUT /api/hosted/v1/workspaces/{workspace_uuid}/ticket-handoff-credential` with the registry credential and send `{"token":"fw8ad_…","revision":1}`. Generate the token from 32 cryptographically random bytes encoded as unpadded base64url. The same revision and token replay safely. A higher revision rotates it. A credential cannot belong to two workspaces.
+
+AnchorDesk sends `Authorization: Bearer fw8ad_…` over the private connector route. Only these methods and paths are needed by the tenant runtime.
+
+| Operation | Request | Response |
+|---|---|---|
+| Offer ticket handoff | `POST /api/hosted/v1/workspaces/{workspace_uuid}/ticket-handoffs` with `{"issuer":"https://idp.example/","subject":"stable-subject","ticket_ref":"anchordesk:184"}` | `201` with `{"handoff_id":"…","resume_url":"https://flyw8t-beta.example/support/handoff/…"}`. The offer lasts ten minutes and requires the identity's current screen-view grant. |
+| Read status | `GET /api/hosted/v1/workspaces/{workspace_uuid}/ticket-handoffs/{handoff_uuid}` | `200` with `{"handoff_id":"…","session_id":null,"state":"pending"}` before the viewer opens a session. Once created, `session_id` identifies the session and `state` follows the attended-support lifecycle. |
+
+Open the resume URL for the staff member who requested it. Flyw8t checks their own OIDC sign-in, identity and grant again before the staff member submits a protected form that creates one screen-view invitation. The participant still consents separately. AnchorDesk can store the handoff and session IDs and show the last observed state. The connector receives no participant invitation or enrollment credential. Keep invitation URLs out of durable ticket notes. An expired or revoked handoff needs a new request. `connected` records a live session. A session ID alone represents creation.
+
+The registry worker owns workspace cancellation and the mapping between AnchorDesk staff and their verified OIDC subjects. Before admitting public workspace registrations, verify two provisioned installations through the real identity provider, real browsers and full ticket lifecycle on the dedicated beta deployment.

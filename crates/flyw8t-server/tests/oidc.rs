@@ -218,6 +218,10 @@ async fn token(
         "bad_groups" => claims["groups"] = json!("operators"),
         "local_collision" => claims["email"] = json!(ADMIN_EMAIL),
         "renamed" => claims["email"] = json!("renamed@example.test"),
+        "other_staff" => {
+            claims["sub"] = json!("alternate-subject");
+            claims["email"] = json!("alternate@example.test");
+        }
         _ => {}
     }
     let alg = match mode {

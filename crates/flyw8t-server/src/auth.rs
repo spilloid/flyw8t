@@ -725,6 +725,7 @@ impl FromRequestParts<Shared> for WebUser {
                             | "/support"
                             | "/support/{id}"
                             | "/support/{id}/end"
+                            | "/support/handoff/{handoff}"
                     )
                     || route.starts_with("/account/")
                 {

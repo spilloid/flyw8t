@@ -6,6 +6,193 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs PostgreSQL"]
+async fn hosted_ticket_handoff_is_bound_to_workspace_staff_and_one_session() {
+    let fake = Fake::start().await;
+    let registry = format!("fw8h_{}", flyw8t_server::auth::random_secret(32));
+    let tenant = format!("fw8ad_{}", flyw8t_server::auth::random_secret(32));
+    let other_tenant = format!("fw8ad_{}", flyw8t_server::auth::random_secret(32));
+    let server = fake.server_with_provisioning(Some(&registry)).await;
+    let workspace = Uuid::new_v4();
+    let other_workspace = Uuid::new_v4();
+    provision(&server, &registry, workspace).await;
+    provision(&server, &registry, other_workspace).await;
+    for (target, token) in [(workspace, &tenant), (other_workspace, &other_tenant)] {
+        let installed = server
+            .api(
+                Method::PUT,
+                &format!("/api/hosted/v1/workspaces/{target}/ticket-handoff-credential"),
+                &registry,
+                Some(json!({"token": token, "revision": 1})),
+                None,
+            )
+            .await;
+        assert_eq!(
+            installed.status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            installed.body
+        );
+    }
+    let path = format!("/api/hosted/v1/workspaces/{workspace}/ticket-handoffs");
+    let request = json!({"issuer": fake.state.issuer, "subject": "immutable-subject", "ticket_ref": "anchordesk:184"});
+    assert_eq!(
+        server
+            .api(Method::POST, &path, &tenant, Some(request.clone()), None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    for subject in ["immutable-subject", "alternate-subject"] {
+        assert_eq!(
+            grant(
+                &server,
+                &registry,
+                workspace,
+                &fake.state.issuer,
+                subject,
+                true,
+                1
+            )
+            .await,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        server
+            .api(
+                Method::POST,
+                &path,
+                &other_tenant,
+                Some(request.clone()),
+                None
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let issued = server
+        .api(Method::POST, &path, &tenant, Some(request.clone()), None)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
+    let issued: Value = serde_json::from_str(&issued.body).unwrap();
+    let handoff: Uuid = serde_json::from_value(issued["handoff_id"].clone()).unwrap();
+    let resume = format!("/support/handoff/{handoff}");
+    assert_eq!(
+        issued["resume_url"],
+        format!("{}{resume}", server.state.config.public_url)
+    );
+    let detail = format!("{path}/{handoff}");
+    let status = || server.api(Method::GET, &detail, &tenant, None, None);
+    let pending: Value = serde_json::from_str(&status().await.body).unwrap();
+    assert_eq!(pending["state"], "pending");
+    assert!(pending["session_id"].is_null());
+    assert_eq!(
+        server
+            .api(Method::GET, &detail, &other_tenant, None, None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+
+    let anonymous = server
+        .request(Request::get(&resume).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(
+        anonymous.location(),
+        format!("/login/oidc?handoff={handoff}")
+    );
+    let (flow_cookie, state) = fake.start_flow(&server, &anonymous.location(), "300").await;
+    let signed_in = callback(&server, &flow_cookie, &state, "valid").await;
+    assert!(signed_in.body.contains(&resume));
+    let requester = server
+        .browser_at(signed_in.cookie().unwrap(), &resume)
+        .await;
+    let wrong_staff = fake.finish(&server, "other_staff").await;
+    let other = server
+        .browser_at(wrong_staff.cookie().unwrap(), "/support")
+        .await;
+    assert_eq!(
+        other.get(&server, &resume).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        other.post(&server, &resume, &[]).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    let (first, second) = tokio::join!(
+        requester.post(&server, &resume, &[]),
+        requester.post(&server, &resume, &[])
+    );
+    let invite = match (first.status, second.status) {
+        (StatusCode::OK, StatusCode::NOT_FOUND) => first,
+        (StatusCode::NOT_FOUND, StatusCode::OK) => second,
+        _ => panic!(
+            "handoff did not yield exactly one invitation: {}, {}",
+            first.status, second.status
+        ),
+    };
+    assert!(extract(&invite.body, r"/s/([A-Za-z0-9_-]{43})").is_some());
+    let session: Value = serde_json::from_str(&status().await.body).unwrap();
+    let linked: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
+    assert_eq!(session["state"], "waiting");
+    assert!(invite.body.contains(&format!("/support/{linked}")));
+
+    let another = server
+        .api(Method::POST, &path, &tenant, Some(request), None)
+        .await;
+    let pending: Value = serde_json::from_str(&another.body).unwrap();
+    let pending: Uuid = serde_json::from_value(pending["handoff_id"].clone()).unwrap();
+    assert_eq!(
+        grant(
+            &server,
+            &registry,
+            workspace,
+            &fake.state.issuer,
+            "immutable-subject",
+            false,
+            2
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let closed: Value = serde_json::from_str(&status().await.body).unwrap();
+    assert_eq!(closed["state"], "revoked");
+    assert_eq!(
+        grant(
+            &server,
+            &registry,
+            workspace,
+            &fake.state.issuer,
+            "immutable-subject",
+            true,
+            3
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let reopened: Value = serde_json::from_str(
+        &server
+            .api(
+                Method::GET,
+                &format!("{path}/{pending}"),
+                &tenant,
+                None,
+                None,
+            )
+            .await
+            .body,
+    )
+    .unwrap();
+    assert_eq!(
+        reopened["state"], "revoked",
+        "a later grant cannot revive the previous handoff"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs PostgreSQL"]
 async fn hosted_owner_enrolls_and_retires_only_owned_devices_without_implicit_support() {
     let fake = Fake::start().await;
     let credential = format!("fw8h_{}", flyw8t_server::auth::random_secret(32));

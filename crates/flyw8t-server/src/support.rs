@@ -814,6 +814,18 @@ pub async fn create(
     note: Option<String>,
     device: Option<Uuid>,
 ) -> AppResult<Created> {
+    create_with_handoff(state, p, organization, control, note, device, None).await
+}
+
+async fn create_with_handoff(
+    state: &Shared,
+    p: &Principal,
+    organization: Uuid,
+    control: bool,
+    note: Option<String>,
+    device: Option<Uuid>,
+    handoff: Option<Uuid>,
+) -> AppResult<Created> {
     p.require(Permission::RunSupportSessions)?;
     if control && device.is_some() {
         return Err(AppError::BadRequest(
@@ -844,6 +856,11 @@ pub async fn create(
     // the same role and this organization, and be signed in with the session that asked. An administrator's change
     // to them holds the same row, so a session cannot be created after that change has ended the ones they had.
     auth::recheck_actor(&mut tx, p, Some(organization), false).await?;
+    if let Some(handoff) = handoff {
+        if crate::hosted_handoff::pending_organization(&mut tx, p, handoff).await? != organization {
+            return Err(AppError::NotFound);
+        }
+    }
     let hosted: bool = sqlx::query_scalar(
         "SELECT hosted_workspace_id IS NOT NULL FROM organizations WHERE id = $1",
     )
@@ -911,10 +928,13 @@ pub async fn create(
         "",
     )
     .await?;
+    if let Some(handoff) = handoff {
+        crate::hosted_handoff::attach_session(&mut tx, handoff, id).await?;
+    }
     Audit::user(p, "support.create")
         .org(organization)
         .target("support_session", id)
-        .detail(json!({ "capabilities": capabilities, "linked_device_id": device }))
+        .detail(json!({ "capabilities": capabilities, "linked_device_id": device, "ticket_handoff_id": handoff }))
         .record(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -1213,13 +1233,7 @@ pub async fn create_handler(
         let form = Form::parse(&body);
         check_csrf(&p, &form)?;
         p.require(Permission::RunSupportSessions)?;
-        if !state.limiter.allow(
-            &format!("support-create:{}", p.user_id),
-            20,
-            Duration::from_secs(3600),
-        ) {
-            return Err(AppError::RateLimited);
-        }
+        check_creation_rate(&state, &p)?;
         let org = form
             .get("organization")
             .and_then(|o| o.parse::<Uuid>().ok())
@@ -1258,6 +1272,78 @@ pub async fn create_handler(
         )
         .await?;
         list(&state, &p, Some((c.id, c.code, c.invite)), device).await
+    }
+    .await;
+    result.unwrap_or_else(|e| error_response(Some(&crate::web::ctx(&p, None)), e))
+}
+
+fn check_creation_rate(state: &Shared, p: &Principal) -> AppResult<()> {
+    if state.limiter.allow(
+        &format!("support-create:{}", p.user_id),
+        20,
+        Duration::from_secs(3600),
+    ) {
+        return Ok(());
+    }
+    Err(AppError::RateLimited)
+}
+
+pub(crate) async fn handoff_page(
+    State(state): State<Shared>,
+    Path(handoff): Path<Uuid>,
+    headers: HeaderMap,
+) -> Response {
+    let result: AppResult<Response> = async {
+        if state.config.hosted_provisioning.is_none() {
+            return Err(AppError::NotFound);
+        }
+        let Some(p) = auth::session_principal(&state, &headers).await? else {
+            return Ok(Redirect::to(&format!("/login/oidc?handoff={handoff}")).into_response());
+        };
+        p.require(Permission::RunSupportSessions)?;
+        crate::hosted_handoff::pending_organization(&mut *state.db.acquire().await?, &p, handoff)
+            .await?;
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Html(flyw8t_web::support_handoff_page(
+                &crate::web::ctx(&p, None),
+                handoff,
+            )),
+        )
+            .into_response())
+    }
+    .await;
+    result.unwrap_or_else(|e| error_response(None, e))
+}
+
+pub(crate) async fn resume_handoff(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Path(handoff): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        if state.config.hosted_provisioning.is_none() {
+            return Err(AppError::NotFound);
+        }
+        check_csrf(&p, &Form::parse(&body))?;
+        p.require(Permission::RunSupportSessions)?;
+        check_creation_rate(&state, &p)?;
+        let organization = crate::hosted_handoff::pending_organization(
+            &mut *state.db.acquire().await?,
+            &p,
+            handoff,
+        )
+        .await?;
+        let session =
+            create_with_handoff(&state, &p, organization, false, None, None, Some(handoff)).await?;
+        list(
+            &state,
+            &p,
+            Some((session.id, session.code, session.invite)),
+            None,
+        )
+        .await
     }
     .await;
     result.unwrap_or_else(|e| error_response(Some(&crate::web::ctx(&p, None)), e))
