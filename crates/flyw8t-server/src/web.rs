@@ -388,6 +388,9 @@ pub async fn logout(State(state): State<Shared>, WebUser(p): WebUser, body: Byte
 
 pub async fn overview(State(state): State<Shared>, WebUser(p): WebUser) -> Response {
     page(&p, async {
+        if p.role == Role::HostedViewer {
+            return to("/support");
+        }
         html(flyw8t_web::overview_page(
             &ctx(&p, None),
             queries::overview(&state, &p).await?,
@@ -1498,7 +1501,7 @@ pub async fn create_user(
         if password.chars().count() < auth::MIN_PASSWORD_LEN {
             return Err(AppError::BadRequest(format!("Passwords must be at least {} characters.", auth::MIN_PASSWORD_LEN)));
         }
-        let role = form.get("role").and_then(Role::parse).ok_or_else(|| AppError::BadRequest("Unknown role.".into()))?;
+        let role = form.get("role").and_then(Role::parse_manual).ok_or_else(|| AppError::BadRequest("Unknown role.".into()))?;
         let orgs: Vec<Uuid> = form.all("org").into_iter().filter_map(|o| o.parse().ok()).collect();
         let hash = auth::hash_password(password)?;
         let mut tx = state.db.begin().await?;

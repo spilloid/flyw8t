@@ -197,12 +197,16 @@ impl TestServer {
 
     /// A browser holding `cookie`, which must be a full session: the console must load.
     pub async fn browser(&self, cookie: String) -> Browser {
+        self.browser_at(cookie, "/").await
+    }
+
+    pub async fn browser_at(&self, cookie: String, path: &str) -> Browser {
         let mut b = Browser {
             server_state: self.state.clone(),
             cookie,
             csrf: String::new(),
         };
-        let home = b.get(self, "/").await;
+        let home = b.get(self, path).await;
         assert_eq!(
             home.status,
             StatusCode::OK,

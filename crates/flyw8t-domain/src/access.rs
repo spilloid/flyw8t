@@ -2,7 +2,7 @@
 //!
 //! A role says what kinds of things a user may do. Which organizations they may do them in is
 //! a separate check (the server's organization scope): `admin` spans every organization;
-//! `technician` and `readonly` see only organizations they are assigned to. Both checks must
+//! other roles are limited to the organizations they are assigned to. Both checks must
 //! pass, and an API token's scopes can only narrow the result further.
 
 use serde::Serialize;
@@ -13,6 +13,7 @@ pub enum Role {
     Admin,
     Technician,
     ReadOnly,
+    HostedViewer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl Role {
             Role::Admin => "admin",
             Role::Technician => "technician",
             Role::ReadOnly => "readonly",
+            Role::HostedViewer => "hosted_viewer",
         }
     }
 
@@ -61,8 +63,14 @@ impl Role {
             "admin" => Some(Role::Admin),
             "technician" => Some(Role::Technician),
             "readonly" => Some(Role::ReadOnly),
+            "hosted_viewer" => Some(Role::HostedViewer),
             _ => None,
         }
+    }
+
+    /// Hosted viewers are assigned only by the hosted workspace registry.
+    pub fn parse_manual(s: &str) -> Option<Self> {
+        Self::parse(s).filter(|role| *role != Self::HostedViewer)
     }
 
     /// Whether this role spans every organization without explicit assignment.
@@ -90,6 +98,7 @@ impl Role {
                     | RunScripts
             ),
             Role::ReadOnly => matches!(p, ViewDevices),
+            Role::HostedViewer => matches!(p, RunSupportSessions),
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Real code/PKCE exchange against an in-process provider, and directory revocation races.
 mod common;
+#[path = "oidc/hosted.rs"]
+mod hosted;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, Request, StatusCode};
@@ -69,6 +71,9 @@ impl Fake {
         Self { state, task }
     }
     async fn server(&self) -> TestServer {
+        self.server_with_provisioning(None).await
+    }
+    async fn server_with_provisioning(&self, token: Option<&str>) -> TestServer {
         let mut cfg = test_config(&fresh_database().await);
         let port_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         cfg.bind = port_probe.local_addr().unwrap();
@@ -81,6 +86,8 @@ impl Fake {
             client_id: "flyw8t".into(),
             client_secret: "test-client-secret".into(),
         });
+        cfg.hosted_provisioning =
+            token.map(|value| flyw8t_server::hosted::ProvisioningCredential::parse(value).unwrap());
         start(cfg).await
     }
     async fn flow(&self, server: &TestServer) -> (String, String) {

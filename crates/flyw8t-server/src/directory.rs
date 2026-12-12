@@ -118,9 +118,10 @@ pub async fn ensure_identity(
 
 fn rank(role: Role) -> u8 {
     match role {
-        Role::Admin => 2,
-        Role::Technician => 1,
-        Role::ReadOnly => 0,
+        Role::Admin => 3,
+        Role::Technician => 2,
+        Role::ReadOnly => 1,
+        Role::HostedViewer => 0,
     }
 }
 
@@ -131,13 +132,37 @@ pub async fn reconcile(tx: &mut PgConnection, user: Uuid) -> AppResult<bool> {
         .bind(user).fetch_one(&mut *tx).await?;
     let mappings: Vec<(String,Vec<Uuid>)> = sqlx::query_as("SELECT role,organization_ids FROM directory_mappings WHERE issuer=$1 AND group_key=ANY($2)")
         .bind(issuer).bind(groups).fetch_all(&mut *tx).await?;
-    let mapped = !mappings.is_empty();
-    let role = mappings
-        .iter()
-        .filter_map(|(r, _)| Role::parse(r))
-        .max_by_key(|r| rank(*r))
-        .unwrap_or(Role::ReadOnly);
-    let mut organizations: Vec<Uuid> = mappings.into_iter().flat_map(|(_, o)| o).collect();
+    let hosted: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT o.id, g.enabled FROM directory_users d
+         JOIN hosted_screen_view_grants g USING (issuer, subject)
+         JOIN organizations o ON o.hosted_workspace_id = g.workspace_id
+         WHERE d.user_id = $1",
+    )
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    // A hosted identity's organization scope comes from grants, including after the last
+    // grant is removed. Provider group mappings cannot expand this account's authority.
+    let (role, mut organizations, mapped) = if hosted.is_empty() {
+        let role = mappings
+            .iter()
+            .filter_map(|(r, _)| Role::parse_manual(r))
+            .max_by_key(|r| rank(*r))
+            .unwrap_or(Role::ReadOnly);
+        let mapped = !mappings.is_empty();
+        (
+            role,
+            mappings.into_iter().flat_map(|(_, o)| o).collect(),
+            mapped,
+        )
+    } else {
+        let granted: Vec<Uuid> = hosted
+            .into_iter()
+            .filter_map(|(org, enabled)| enabled.then_some(org))
+            .collect();
+        let mapped = !granted.is_empty();
+        (Role::HostedViewer, granted, mapped)
+    };
     organizations.sort();
     organizations.dedup();
     if role == Role::Admin {
@@ -294,7 +319,7 @@ pub async fn map_group(State(state): State<Shared>, WebUser(p): WebUser, body: B
         p.require(Permission::ManageUsers)?; p.require_sudo("/admin/directory")?;
         let issuer=issuer(&state)?;
         let key=clean_name(form.get("group_key"))?;
-        let role=form.get("role").and_then(Role::parse).ok_or_else(||AppError::BadRequest("Unknown role.".into()))?;
+        let role=form.get("role").and_then(Role::parse_manual).ok_or_else(||AppError::BadRequest("Unknown role.".into()))?;
         let mut orgs=Vec::new();
         for o in form.all("org") { orgs.push(o.parse::<Uuid>().map_err(|_|AppError::BadRequest("Unknown organization.".into()))?); }
         orgs.sort();orgs.dedup(); if role==Role::Admin {orgs.clear();}

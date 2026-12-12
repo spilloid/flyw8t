@@ -271,6 +271,11 @@ pub struct SupportHub {
 }
 
 impl SupportHub {
+    pub(crate) fn publish_hosted_revocations(&self, ended: Vec<Uuid>) {
+        for id in ended {
+            self.publish(id, SupportState::Revoked);
+        }
+    }
     /// Attach a socket; returns whether it replaced one already attached for that side.
     fn attach(&self, session: Uuid, side: Side, control: bool, peer: Peer) -> bool {
         let mut s = self.sessions.lock().unwrap();
@@ -512,6 +517,49 @@ async fn apply(
         .execute(tx)
         .await?;
     Ok(())
+}
+
+/// Commit the revocation of hosted invitations and participant cookies with the grant change.
+/// The caller holds the user's row, which support creation also locks before inserting.
+pub(crate) async fn revoke_hosted_views(
+    state: &Shared,
+    tx: &mut PgConnection,
+    user: Uuid,
+) -> anyhow::Result<Vec<Uuid>> {
+    let sessions: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT s.id, s.organization_id, s.state FROM support_sessions s
+         JOIN organizations o ON o.id = s.organization_id
+         WHERE s.created_by = $1 AND o.hosted_workspace_id IS NOT NULL
+          AND s.state IN ('created', 'waiting', 'authorizing', 'connecting', 'connected')
+         ORDER BY s.id FOR UPDATE OF s",
+    )
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut ended = Vec::with_capacity(sessions.len());
+    let reason = "hosted screen-view grant revoked";
+    for (id, organization, current) in sessions {
+        let current = SupportState::parse(&current).context("invalid support state")?;
+        apply(
+            tx,
+            id,
+            current,
+            SupportState::Revoked,
+            "system",
+            "ended",
+            reason,
+        )
+        .await?;
+        Audit::system("support.end")
+            .org(organization)
+            .target("support_session", id)
+            .detail(json!({ "state": "revoked", "reason": reason }))
+            .record(&mut *tx)
+            .await?;
+        state.support.seal(id);
+        ended.push(id);
+    }
+    Ok(ended)
 }
 
 /// Move a session from one of `from` to `to` (via `disconnecting` when ending a connected
@@ -795,6 +843,16 @@ pub async fn create(
     // the same role and this organization, and be signed in with the session that asked. An administrator's change
     // to them holds the same row, so a session cannot be created after that change has ended the ones they had.
     auth::recheck_actor(&mut tx, p, Some(organization), false).await?;
+    let hosted: bool = sqlx::query_scalar(
+        "SELECT hosted_workspace_id IS NOT NULL FROM organizations WHERE id = $1",
+    )
+    .bind(organization)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    if hosted && (control || device.is_some()) {
+        return Err(AppError::Forbidden);
+    }
     if let Some(device) = device {
         sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM devices WHERE id = $1 AND organization_id = $2 AND retired_at IS NULL FOR SHARE",
@@ -1069,6 +1127,7 @@ async fn linked_support_device(
     device: Uuid,
 ) -> AppResult<SupportDevice> {
     p.require(Permission::RunSupportSessions)?;
+    p.require(Permission::ViewDevices)?;
     let row = crate::queries::device_summary(state, p, device)
         .await?
         .filter(|d| !d.retired)

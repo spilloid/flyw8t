@@ -9,6 +9,8 @@ pub use flyw8t_web::model::FamilyLink;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Service credential for the registry on a dedicated hosted instance.
+    pub hosted_provisioning: Option<crate::hosted::ProvisioningCredential>,
     /// Optional OIDC identity provider; local break-glass sign-in stays available.
     pub oidc: Option<crate::oidc::OidcConfig>,
     pub database_url: String,
@@ -185,6 +187,9 @@ impl Config {
         let cfg = Self {
             approved_agent_release,
             oidc,
+            hosted_provisioning: var("FLYW8T_HOSTED_PROVISIONING_TOKEN")
+                .map(|token| crate::hosted::ProvisioningCredential::parse(&token))
+                .transpose()?,
             database_url,
             bind,
             public_url: public_url.trim_end_matches('/').to_string(),
@@ -249,6 +254,7 @@ impl Config {
     pub fn defaults() -> Self {
         Self {
             oidc: None,
+            hosted_provisioning: None,
             database_url: String::new(),
             bind: "127.0.0.1:0".parse().unwrap(),
             public_url: "http://127.0.0.1".into(),
@@ -276,6 +282,9 @@ impl Config {
     /// Plaintext is allowed only when the public URL is loopback. A deployment reachable
     /// from anywhere else must present HTTPS, natively or through a proxy.
     pub fn validate(&self) -> Result<()> {
+        if self.hosted_provisioning.is_some() && self.oidc.is_none() {
+            bail!("hosted workspace provisioning requires OIDC sign-in");
+        }
         if let Some(oidc) = &self.oidc {
             oidc.validate()?;
         }

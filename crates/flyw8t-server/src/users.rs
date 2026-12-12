@@ -71,6 +71,7 @@ fn rank(role: Role) -> u8 {
         Role::Admin => 2,
         Role::Technician => 1,
         Role::ReadOnly => 0,
+        Role::HostedViewer => 0,
     }
 }
 
@@ -213,7 +214,7 @@ pub async fn edit(
         let name = clean_name(form.get("display_name"))?;
         let role = form
             .get("role")
-            .and_then(Role::parse)
+            .and_then(Role::parse_manual)
             .ok_or_else(|| AppError::BadRequest("Unknown role.".into()))?;
         let mut wanted: Vec<Uuid> = Vec::new();
         for o in form.all("org") {

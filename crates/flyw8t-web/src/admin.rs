@@ -10,6 +10,7 @@ fn role_label(role: &str) -> &'static str {
         "admin" => "Administrator",
         "technician" => "Technician",
         "readonly" => "Read-only",
+        "hosted_viewer" => "Hosted screen viewer",
         _ => "Unknown role",
     }
 }

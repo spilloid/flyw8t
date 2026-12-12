@@ -582,6 +582,9 @@ async fn enroll(
         if !usable {
             return Ok(Err("token expired, revoked or used up".into()));
         }
+        if !crate::hosted::endpoint_seat_available(&mut tx, org_id).await? {
+            return Ok(Err("hosted organization has no endpoint seats available".into()));
+        }
         let key_in_use: (bool,) = sqlx::query_as("SELECT EXISTS (SELECT 1 FROM device_credentials WHERE public_key = $1)")
             .bind(&public_key)
             .fetch_one(&mut *tx)

@@ -22,6 +22,7 @@ pub mod directory;
 pub mod error;
 pub mod fields;
 pub mod gateway;
+pub mod hosted;
 pub mod jobs;
 pub mod metrics;
 pub mod mfa;
@@ -157,6 +158,7 @@ async fn bootstrap_admin(state: &Shared) -> anyhow::Result<()> {
 pub fn router(state: Shared) -> Router {
     Router::new()
         .merge(scim::routes())
+        .merge(hosted::routes())
         .route("/login/oidc", get(oidc::start))
         .route("/login/oidc/callback", get(oidc::callback))
         .route("/admin/directory", get(directory::admin_page))

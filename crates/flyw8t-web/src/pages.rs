@@ -97,6 +97,9 @@ fn shell_with(
         ),
         ("Work", work),
     ];
+    if ctx.role == flyw8t_domain::Role::HostedViewer.as_str() {
+        groups = vec![("Work", vec![(Nav::Support, "/support", "Support")])];
+    }
     if ctx.is_admin {
         groups.push((
             "Control",
