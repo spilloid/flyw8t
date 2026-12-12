@@ -506,7 +506,7 @@ pub async fn callback(
             (None, None) => ("/".into(), "Continue to flyw8t"),
         };
         let mut response = Html(flyw8t_web::oidc_return_page(
-            &href,
+            href,
             label,
             flow.resume.is_some() && auth_at.is_none(),
         ))

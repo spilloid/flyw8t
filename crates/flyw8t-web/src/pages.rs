@@ -3980,11 +3980,7 @@ pub fn passkey_reauth_page() -> String {
     )
 }
 
-pub fn oidc_return_page(
-    href: &'static str,
-    label: &'static str,
-    missing_freshness: bool,
-) -> String {
+pub fn oidc_return_page(href: String, label: &'static str, missing_freshness: bool) -> String {
     card_page(
         "Sign-in complete",
         view! {<h1>"Sign-in complete"</h1><p>"Your organization has signed you in."</p>
