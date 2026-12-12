@@ -59,3 +59,20 @@ Base: `https://<flyw8t>/api/v1`. Auth: `Authorization: Bearer fw8_…` (create i
 3. Ticket linkage: flyw8t does not store ticket references yet. The planned field is `jobs.external_ref` (free text, e.g. `anchordesk:ticket:1234`), set via an optional `external_ref` in the create body and shown on the job page.
 
 Nothing in this document has been run against a live AnchorDesk instance; the provider and runner do not exist yet (integration workflows are now in roadmap 0.7).
+
+## Hosted freelancer workspaces
+
+Run the hosted beta on a dedicated Flyw8t instance with its own database and OIDC client. The hosted workspace registry verifies workspaces and membership and counts the owner within its twenty named staff seats. People working AnchorDesk tickets use their own sign-in. The workspace owner can assign screen-view access to an eligible staff member through the registry. Configure the hosted OIDC client for the identity provider's verification and MFA policy. If it uses pairwise subjects, use the subject issued to the Flyw8t client.
+
+Set `FLYW8T_HOSTED_PROVISIONING_TOKEN` in the dedicated service and its registry worker. Use `fw8h_` followed by 32 cryptographically random bytes encoded as unpadded base64url. Expose `/api/hosted/v1/` only to the registry worker through internal ingress or equivalent network controls. Send the credential in `Authorization: Bearer <token>`. Keep the credential outside tenant applications. Endpoints return `404` when the credential is unconfigured.
+
+| Registry operation | Request | Response |
+|---|---|---|
+| Provision a workspace | `PUT /api/hosted/v1/workspaces/{workspace_uuid}` with `{"name":"Workspace name"}` | `200` with `{"organization_id":"…","endpoint_limit":5}`. Retries return the original organization. Separate workspaces with the same name receive separate organizations. The original name is kept on retries. |
+| Apply or remove a screen-view grant | `PUT /api/hosted/v1/workspaces/{workspace_uuid}/screen-view-grant` with `{"issuer":"https://idp.example/","subject":"stable-subject","enabled":true,"revision":1}` | `204` after the desired grant is applied. Replaying the same revision and state is safe. `409` means the revision is stale or reused for a different state. Order revisions per workspace and identity. |
+
+The workspace routes accept the registry UUID. The returned organization UUID is used for Flyw8t enrollment and support. The bootstrap administrator issues disposable enrollment tokens for this organization. Five active device records take seats across all its enrollment tokens and sites. A disconnected device keeps its seat. Reconnection with the existing credential keeps the same device. Retirement revokes its credential and releases its seat. An enrollment denied for capacity leaves the token's remaining uses intact. Attended guests use the normal single-use invitation and consume zero device or staff seats.
+
+Granted staff sign in with that OIDC identity and start a browser screen view from **Support**. The participant must allow sharing and select a browser tab, window or screen. This role can use its own attended sessions in its assigned workspaces and manage its own sign-in. Fleet, diagnostics, native control, linked device sessions, scripts, terminal, integration credentials and API screenshots require other rights. Removing the grant revokes existing sign-ins and ends open hosted support sessions for that identity, including unspent invitations. A person still granted access to another workspace can sign in again to use it. The guest and technician browsers both stop when they receive the end notice.
+
+The registry worker owns workspace cancellation and the mapping between AnchorDesk staff and their verified OIDC subjects. Ticket launch and outcome correlation require the AnchorDesk integration. Before admitting public workspace registrations, verify two provisioned installations through the real identity provider, real browsers and full ticket lifecycle on the dedicated beta deployment.

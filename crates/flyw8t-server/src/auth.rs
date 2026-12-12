@@ -336,6 +336,9 @@ pub async fn token_principal(state: &Shared, headers: &HeaderMap) -> AppResult<O
     let Some((tid, prefix, scopes, token_name, uid, email, name, role, orgs)) = row else {
         return Err(AppError::Unauthorized);
     };
+    if role == Role::HostedViewer.as_str() {
+        return Err(AppError::Unauthorized);
+    }
     sqlx::query("UPDATE api_tokens SET last_used_at = now() WHERE id = $1")
         .bind(tid)
         .execute(&state.db)
@@ -651,6 +654,28 @@ impl FromRequestParts<Shared> for WebUser {
         state: &Shared,
     ) -> Result<Self, Self::Rejection> {
         match session_principal(state, &parts.headers).await {
+            Ok(Some(p)) if p.role == Role::HostedViewer => {
+                // Fleet pages are a separate surface. Keep hosted support staff confined to
+                // their account and the attended support console, including for new routes.
+                let route = parts
+                    .extensions
+                    .get::<axum::extract::MatchedPath>()
+                    .map(axum::extract::MatchedPath::as_str)
+                    .unwrap_or_default();
+                if matches!(
+                    route,
+                    "/" | "/logout"
+                        | "/account"
+                        | "/support"
+                        | "/support/{id}"
+                        | "/support/{id}/end"
+                ) || route.starts_with("/account/")
+                {
+                    Ok(WebUser(p))
+                } else {
+                    Err(crate::web::error_response(None, AppError::Forbidden))
+                }
+            }
             Ok(Some(p)) => Ok(WebUser(p)),
             Ok(None) => Err(Redirect::to("/login").into_response()),
             Err(e) => Err(crate::web::error_response(None, e)),
