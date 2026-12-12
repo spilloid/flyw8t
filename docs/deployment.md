@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 6209)
+Total output lines: 235
+
 # Deployment
 
 > **Status (2026-11-12):** packaged Compose startup, password/TOTP sign-in, record creation and dump/restore into an empty database passed at `a48f7e6` in [CI run 43171178365](https://github.com/spilloid/flyw8t/actions/runs/43171178365). Docker is unavailable on this Windows host. The automated same-host database round-trip leaves off-host recovery, key recovery and physical Windows-agent deployment gates open. Native server/database suites run separately against PostgreSQL.
@@ -43,6 +46,8 @@ static list to participants, so expiring client credentials require rotation.
 
 Each tagged release publishes the server as `ghcr.io/spilloid/flyw8t-server:<version>` (for example `:0.1.3`), built from `deploy/compose/Dockerfile`. The release notes give its digest; the image is not signed, so pin the digest (`ghcr.io/spilloid/flyw8t-server:0.1.2@sha256:…`) wherever a registry or a tag you do not control could otherwise change what runs. It listens on `0.0.0.0:8080`, runs as UID 10001, keeps nothing on disk, and needs only the variables below and a PostgreSQL database (18 is what the tests and the Compose file use). `flyw8t-server healthcheck` exits 0 when this server is ready, `flyw8t-server --version` prints the version, and `/readyz` answers 200 once the database is reachable and migrated.
 
+After each push to `main`, the candidate-image workflow builds and publishes `ghcr.io/spilloid/flyw8t-server:sha-<commit>`. It checks the server version before publishing, refuses to move an existing SHA tag, and uploads a receipt containing the source commit and registry digest. Candidate tags are separate from version tags and are never deployment approval; pin the receipt's digest explicitly when staging a reviewed candidate.
+
 Of the script syntax checkers, only `bash` is in the image (it comes with the Debian base); `pwsh` and `python3` are not, so PowerShell and Python revisions say "not checked" while Bash ones are checked. Set `FLYW8T_SCRIPT_CHECKS=off` to check none.
 
 ### Behind a proxy that signs people in
@@ -75,54 +80,7 @@ Everything else is the console and may sit behind the proxy. Keep `/metrics` off
 | `FLYW8T_FIELD_KEY` | no | (none) | 32 random bytes, base64 (`openssl rand -base64 32`), encrypting secret custom-field values at rest (AES-256-GCM). Without it, secret fields can be defined but no secret value can be stored. **Back it up with the database**: a lost key makes stored secrets unreadable. There is no rotation yet |
 | `FLYW8T_SCRIPT_CHECKS` | no | `on` | check script syntax on save with the languages' own parsers, found on `PATH`: `pwsh` (PowerShell 7; on Windows also Windows PowerShell), `bash`, `python3`. Each that is missing is reported on the script page as "not checked". None of them runs the script. `off` turns all of them off. The checkers do not yet run without network access or as a separate identity. PowerShell's parser can look up modules, assemblies and types while parsing; scripts that look like they might make it do so are not given to it, but that screen is a heuristic. If the server runs under an identity with network credentials (a domain account on Windows), run it where it has no outbound access, or set this to `off` |
 | `FLYW8T_TRUSTED_PROXIES` | no | (none) | comma-separated addresses or `addr/prefix` ranges of reverse proxies whose forwarded client address is believed (the Compose tunnel is `172.29.0.10`). Empty: the socket address is used and forwarding headers are ignored, so a client cannot choose its own address |
-| `FLYW8T_FAMILY_LINKS` | no | (none) | links to your other products, shown in the console's navigation under **Products**: `Label=https://url`, comma-separated, at most 8 (for example `AnchorDesk=https://desk.example.com,PortGlass=https://portglass.example.com`). Links only: nothing is fetched from them, no sign-in is shared and no context is passed. The server refuses to start on an entry that is not `http(s)://host[:port]` with an optional path (the host and port are checked; the rest only for characters that cannot appear in an address) |
-| `FLYW8T_CLIENT_IP_HEADER` | no | `cf-connecting-ip` | the header a trusted proxy puts the client address in (`x-forwarded-for` for most others; its last entry is used) |
-| `RUST_LOG` | no | `info,sqlx=warn` | log filter |
-
-Migrations are embedded in the binary and applied at startup.
-
-## Windows agent
-
-For a beta endpoint, open **Devices → Enroll a Windows device** and choose its
-organization. Download the signed Windows x64 agent and `SHA256SUMS` into the same
-folder. Create the enrollment token and follow the PowerShell instructions shown
-in the console. The setup commands verify the binary and prompt separately for
-the token. A successful first check-in is labeled **Connected · live**.
-The trial guide also covers installing the technician app and running a verified
-diagnostic. [Windows beta trial](beta-trial.md)
-
-### Silent deployment from a site enrollment package
-
-In the organization's enrollment form, choose the site, device count and validity and download **Flyw8t-Setup-x64.exe**. The package contains the enrollment credential. Distribute it through your managed deployment system and size the rollout to the credential's expiry and use limit.
-
-Run the downloaded package from a process that already has Windows administrator rights:
-
-```text
-Flyw8t-Setup-x64.exe --quiet
-```
-
-`/quiet` is equivalent. Setup enrolls the device, copies the original agent executable to Program Files, and starts the `flyw8t-agent` service. Quiet setup runs without dialogs, an elevation prompt, or a restart. It writes status to stdout and errors to stderr and waits for Windows to report that the service is running. Confirm check-in in the console. Retrying with the same package preserves the existing device identity and site. Setup can resume a stopped or missing service without consuming another enrollment use.
-
-If quiet setup finds a running service already enrolled with the same console, it returns success with the installed executable still in place. Apply the signed agent upgrade to an existing installation before relying on the new bundle's minimum version. On the upgraded agent's first authenticated check-in with a 0.3.0 or newer console, the console can supply the scope of the original enrollment token. Verify the recovered scope with `flyw8t-agent status --json`, then confirm the result in Intune. If the console no longer has that token record, the scope stays unknown and Intune leaves the device undetected.
-
-| Exit code | Meaning |
-|---|---|
-| `0` | Windows reports that the agent service is running, including an existing enrollment for the same console. |
-| `1` | Enrollment or service setup failed. The error output identifies the failed step. |
-| `87` | The executable is missing a usable enrollment package. |
-| `740` | Setup needs a process that already has administrator rights. |
-
-- For **Intune**, select the site, validity, and device count, then choose **Download Intune bundle**. Extract the ZIP, upload **Flyw8t-Setup-x64.intunewin** as a Windows app (Win32), and use the commands and settings in **README.txt**. Use the included **Detect-Flyw8t.ps1** as the custom detection rule and run it in the 64-bit context. The script verifies the standard LocalSystem service registration, timestamped agent signature, minimum version, and the enrollment scope selected for the package. It can detect a stopped service with a valid local installation. Uninstall removes the service and retains the endpoint identity for recovery. Treat the bundle as an enrollment credential. Download a fresh bundle when enrolling new devices after the token expires or runs out of uses. [Microsoft Intune Win32 apps](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
-- For **Group Policy**, run the EXE and its quiet argument from a computer startup script with access to the package. Capture its exit code in the deployment log.
-
-The site-specific download is an unsigned package containing the original signed agent and the enrollment credential. Use the copy issued by your console. If endpoint policy requires a signed installer, use the signed agent with the separate enrollment commands below.
-
-`flyw8t-agent status --json` reports the binary version, device ID, console URL, and the organization and site IDs recorded at enrollment. It reads local state and can run while the service is active. A null `enrollment_scope` means the agent has no enrollment scope on record. A recorded scope with a null `site_id` means the console enrolled the PC without a site. For site assignments that change after enrollment, check the current assignment in the console.
-
-For a development build:
-
-```powershell
-cargo build --release -p flyw8t-agent      # target\x86_64-pc-windows-msvc\release\flyw8t-agent.exe
+| `FLYW8T_FAMILY_LINKS` | no | (none) | links to your other products, shown in the console's navigation under **Products**: `Label=https://url`, comma-separated, at most 8 (for example `AnchorDesk=https://desk.example.com,PortGlass=https://portglass.example.com`). Links only: nothing is fetched from them, no sign-in is shared and no context is passed. The server refuses to start on an entry that is not…1209 tokens truncated…8t-agent      # target\x86_64-pc-windows-msvc\release\flyw8t-agent.exe
 ```
 
 To enroll a development build manually, open an elevated PowerShell on the endpoint:
