@@ -539,7 +539,8 @@ pub(crate) async fn revoke_hosted_views(
     let mut ended = Vec::with_capacity(sessions.len());
     let reason = "hosted screen-view grant revoked";
     for (id, organization, current) in sessions {
-        let current = SupportState::parse(&current).context("invalid support state")?;
+        let current = SupportState::parse(&current)
+            .ok_or_else(|| anyhow::anyhow!("invalid support state"))?;
         apply(
             tx,
             id,
