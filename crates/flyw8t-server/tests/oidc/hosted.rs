@@ -102,7 +102,7 @@ async fn hosted_ticket_handoff_is_bound_to_workspace_staff_and_one_session() {
         format!("/login/oidc?handoff={handoff}")
     );
     let (flow_cookie, state) = fake.start_flow(&server, &anonymous.location(), "300").await;
-    let signed_in = callback(&server, &flow_cookie, &state, "valid").await;
+    let signed_in = callback(&server, &flow_cookie, &state, "hosted_mfa").await;
     assert!(signed_in.body.contains(&resume));
     let requester = server
         .browser_at(signed_in.cookie().unwrap(), &resume)
@@ -223,7 +223,15 @@ async fn hosted_owner_enrolls_and_retires_only_owned_devices_without_implicit_su
         StatusCode::NO_CONTENT
     );
     assert_eq!(bind("different-subject").await.status, StatusCode::CONFLICT);
-    let sign_in = fake.finish(&server, "valid").await;
+    assert_eq!(
+        fake.finish(&server, "valid").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fake.finish(&server, "totp").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let sign_in = fake.finish(&server, "hosted_mfa").await;
     assert_eq!(sign_in.status, StatusCode::OK, "{}", sign_in.body);
     let owner = server
         .browser_at(sign_in.cookie().unwrap(), "/workspace-devices")
@@ -298,6 +306,20 @@ async fn hosted_owner_enrolls_and_retires_only_owned_devices_without_implicit_su
         .await
         .body
         .contains("0 of 5 endpoint seats used"));
+    // Simulate an OIDC session issued before the assurance migration. Its valid cookie and
+    // workspace ownership are insufficient to issue another enrollment credential.
+    sqlx::query("UPDATE sessions SET provider_mfa_verified = false WHERE auth_method = 'oidc'")
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let stale = owner
+        .post(
+            &server,
+            &format!("/organizations/{org}/enrollment-tokens"),
+            &[],
+        )
+        .await;
+    assert_eq!(stale.location(), "/login");
     server.stop().await;
 }
 
@@ -523,13 +545,17 @@ async fn hosted_oidc_grant_allows_only_consented_screen_view_and_removal_ends_it
         )
     };
     assert_eq!(
-        fake.finish(&server, "valid").await.status,
+        fake.finish(&server, "hosted_mfa").await.status,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(set(true, 1).await, StatusCode::NO_CONTENT);
     assert_eq!(set(true, 1).await, StatusCode::NO_CONTENT);
 
-    let sign_in = fake.finish(&server, "valid").await;
+    assert_eq!(
+        fake.finish(&server, "valid").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let sign_in = fake.finish(&server, "hosted_mfa").await;
     assert_eq!(sign_in.status, StatusCode::OK, "{}", sign_in.body);
     let viewer = server
         .browser_at(sign_in.cookie().unwrap(), "/support")
@@ -650,7 +676,7 @@ async fn hosted_oidc_grant_allows_only_consented_screen_view_and_removal_ends_it
     assert_eq!(set(true, 1).await, StatusCode::CONFLICT);
     assert_eq!(set(true, 2).await, StatusCode::CONFLICT);
     assert_eq!(
-        fake.finish(&server, "valid").await.status,
+        fake.finish(&server, "hosted_mfa").await.status,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(set(false, 2).await, StatusCode::NO_CONTENT);

@@ -64,6 +64,8 @@ Nothing in this document has been run against a live AnchorDesk instance; the pr
 
 Run the hosted beta on a dedicated Flyw8t instance with its own database and OIDC client. The hosted workspace registry verifies workspaces and membership and counts the owner within its twenty named staff seats. People working AnchorDesk tickets use their own sign-in. The workspace owner can assign screen-view access to an eligible staff member through the registry. Configure the hosted OIDC client for the identity provider's verification and MFA policy. If it uses pairwise subjects, use the subject issued to the Flyw8t client.
 
+Hosted staff sessions require the signed OIDC `amr` claim to include `mfa`, as reported by the dedicated Authentik authentication flow after a second factor. Existing sessions without that assurance require a new sign-in. Set `FLYW8T_OIDC_DISCOVERY_URL` on the hosted service if the provider serves app-specific metadata for a shared issuer. The metadata URL must be HTTPS on the issuer's origin. The configured issuer still has to match the metadata and signed ID token exactly. Authorization, token and JWKS endpoints must also share that origin.
+
 Set `FLYW8T_HOSTED_PROVISIONING_TOKEN` in the dedicated service and its registry worker. Use `fw8h_` followed by 32 cryptographically random bytes encoded as unpadded base64url. Expose `/api/hosted/v1/` only to the registry worker through internal ingress or equivalent network controls. Send the credential in `Authorization: Bearer <token>`. Keep the credential outside tenant applications. Endpoints return `404` when the credential is unconfigured.
 
 | Registry operation | Request | Response |

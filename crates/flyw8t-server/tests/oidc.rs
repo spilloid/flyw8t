@@ -218,9 +218,11 @@ async fn token(
         "bad_groups" => claims["groups"] = json!("operators"),
         "local_collision" => claims["email"] = json!(ADMIN_EMAIL),
         "renamed" => claims["email"] = json!("renamed@example.test"),
+        "hosted_mfa" => claims["amr"] = json!(["pwd", "mfa"]),
         "other_staff" => {
             claims["sub"] = json!("alternate-subject");
             claims["email"] = json!("alternate@example.test");
+            claims["amr"] = json!(["pwd", "mfa"]);
         }
         _ => {}
     }

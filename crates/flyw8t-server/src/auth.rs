@@ -296,6 +296,7 @@ pub async fn session_principal(
            LEFT JOIN user_organizations uo ON uo.user_id = u.id
           WHERE s.token_hash = $1 AND s.stage = 'full' AND s.revoked_at IS NULL AND s.expires_at > now()
             AND u.disabled_at IS NULL
+            AND (u.role <> 'hosted_viewer' OR (s.auth_method = 'oidc' AND s.provider_mfa_verified))
           GROUP BY s.id, u.id"
     ))
     .bind(digest(raw))
@@ -336,7 +337,8 @@ pub async fn session_still_valid(state: &Shared, session_id: Uuid, token: &[u8])
         // enabled: anything that would refuse the next page load refuses the socket too.
         "SELECT EXISTS (SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id
                          WHERE s.id = $1 AND s.token_hash = $2 AND s.stage = 'full'
-                           AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL)",
+                           AND s.revoked_at IS NULL AND s.expires_at > now() AND u.disabled_at IS NULL
+                           AND (u.role <> 'hosted_viewer' OR (s.auth_method = 'oidc' AND s.provider_mfa_verified)))",
     )
     .bind(session_id)
     .bind(token)
@@ -545,6 +547,17 @@ pub async fn recheck_session(
 ) -> AppResult<()> {
     let session = p.session_id.ok_or(AppError::Unauthorized)?;
     lock_session(exec, session, p.session_token.as_deref(), &[Stage::Full]).await?;
+    if p.role == Role::HostedViewer {
+        let verified: bool = sqlx::query_scalar(
+            "SELECT auth_method = 'oidc' AND provider_mfa_verified FROM sessions WHERE id = $1",
+        )
+        .bind(session)
+        .fetch_one(&mut *exec)
+        .await?;
+        if !verified {
+            return Err(AppError::Unauthorized);
+        }
+    }
     if need_sudo {
         let (sudo,): (bool,) = sqlx::query_as(
             "SELECT coalesce(sudo_until > clock_timestamp(), false) FROM sessions WHERE id = $1",
