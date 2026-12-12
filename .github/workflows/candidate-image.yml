@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: candidate-image-${{ github.sha }}
+  group: candidate-image-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
