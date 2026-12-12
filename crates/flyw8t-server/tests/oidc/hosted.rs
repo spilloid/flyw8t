@@ -4,6 +4,116 @@ use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs PostgreSQL"]
+async fn hosted_owner_enrolls_and_retires_only_owned_devices_without_implicit_support() {
+    let fake = Fake::start().await;
+    let credential = format!("fw8h_{}", flyw8t_server::auth::random_secret(32));
+    let server = fake.server_with_provisioning(Some(&credential)).await;
+    let ready = server
+        .request(Request::get("/readyz/hosted").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(ready.status, StatusCode::OK);
+    let workspace = Uuid::new_v4();
+    let org = provision(&server, &credential, workspace).await;
+    let other_org = provision(&server, &credential, Uuid::new_v4()).await;
+    let owner_path = format!("/api/hosted/v1/workspaces/{workspace}/owner");
+    let bind = |subject| {
+        server.api(
+            Method::PUT,
+            &owner_path,
+            &credential,
+            Some(json!({"issuer": fake.state.issuer, "subject": subject, "revision": 1})),
+            None,
+        )
+    };
+    assert_eq!(
+        bind("immutable-subject").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        bind("immutable-subject").await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(bind("different-subject").await.status, StatusCode::CONFLICT);
+    let sign_in = fake.finish(&server, "valid").await;
+    assert_eq!(sign_in.status, StatusCode::OK, "{}", sign_in.body);
+    let owner = server
+        .browser_at(sign_in.cookie().unwrap(), "/workspace-devices")
+        .await;
+    assert_eq!(
+        owner.get(&server, "/").await.location(),
+        "/workspace-devices"
+    );
+    assert_eq!(
+        owner.get(&server, "/support").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        owner.get(&server, "/devices").await.status,
+        StatusCode::FORBIDDEN
+    );
+    let admin = server.admin().await;
+    let other_token = admin.enrollment_token(&server, other_org, "60", "1").await;
+    let other_device = TestAgent::enroll(&server.url(), &other_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner
+            .post(
+                &server,
+                &format!("/organizations/{other_org}/enrollment-tokens"),
+                &[]
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        owner
+            .post(
+                &server,
+                &format!("/devices/{}/retire", other_device.device_id),
+                &[("confirm", "yes")]
+            )
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        owner
+            .post(
+                &server,
+                &format!("/organizations/{org}/enrollment-tokens"),
+                &[("max_uses", "2")]
+            )
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let token = owner.enrollment_token(&server, org, "60", "1").await;
+    let managed = TestAgent::enroll(&server.url(), &token).await.unwrap();
+    let dashboard = owner.get(&server, "/workspace-devices").await;
+    assert!(dashboard.body.contains("1 of 5 endpoint seats used"));
+    assert_eq!(
+        owner
+            .post(
+                &server,
+                &format!("/devices/{}/retire", managed.device_id),
+                &[("confirm", "yes")]
+            )
+            .await
+            .location(),
+        "/workspace-devices?m=device-retired"
+    );
+    assert!(owner
+        .get(&server, "/workspace-devices")
+        .await
+        .body
+        .contains("0 of 5 endpoint seats used"));
+    server.stop().await;
+}
+
 async fn provision(server: &TestServer, token: &str, workspace: Uuid) -> Uuid {
     let response = server
         .api(

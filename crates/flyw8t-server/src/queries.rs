@@ -1096,13 +1096,16 @@ pub async fn organizations(
 pub async fn enrollment_tokens(
     state: &Shared,
     org: Uuid,
+    created_by: Option<Uuid>,
 ) -> sqlx::Result<Vec<EnrollmentTokenView>> {
     let rows: Vec<(Uuid, Option<String>, String, OffsetDateTime, OffsetDateTime, i32, i32, bool)> = sqlx::query_as(
         "SELECT t.id, s.name, u.email, t.created_at, t.expires_at, t.uses, t.max_uses, t.revoked_at IS NOT NULL
            FROM enrollment_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN sites s ON s.id = t.site_id
-          WHERE t.organization_id = $1 ORDER BY t.created_at DESC LIMIT 50",
+          WHERE t.organization_id = $1 AND ($2::uuid IS NULL OR t.created_by = $2)
+          ORDER BY t.created_at DESC LIMIT 50",
     )
     .bind(org)
+    .bind(created_by)
     .fetch_all(&state.db)
     .await?;
     Ok(rows

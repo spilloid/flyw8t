@@ -5,6 +5,7 @@ All notable changes to flyw8t. Dates are UTC.
 ## Unreleased
 
 - Add private registry provisioning for hosted AnchorDesk workspaces. Each mapped organization has five active endpoint seats. Hosted OIDC grants authorize attended browser screen view with fresh participant consent and revoke existing sessions and invitations when removed.
+- Let the verified founding owner issue single-device enrollment credentials and retire their workspace devices. Attended support still requires an explicit grant.
 
 ## 0.3.1 — 2026-12-05 (native desktop audit prerelease)
 

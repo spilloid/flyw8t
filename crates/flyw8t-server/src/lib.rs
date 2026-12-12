@@ -198,6 +198,7 @@ pub fn router(state: Shared) -> Router {
         .route("/sudo", get(passkeys::sudo_form).post(passkeys::sudo))
         .route("/", get(web::overview))
         .route("/devices", get(web::devices))
+        .route("/workspace-devices", get(web::workspace_devices))
         .route("/network", get(network::workspace))
         .route("/network/assets/{id}", get(network::detail))
         .route("/network/assets/{id}/open", post(network::open_interface))
@@ -395,6 +396,7 @@ pub fn router(state: Shared) -> Router {
         .route("/favicon.ico", get(icon))
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
+        .route("/readyz/hosted", get(hosted_readyz))
         .route("/metrics", get(metrics_handler))
         .route("/api/agent/ws", get(gateway::agent_ws))
         .route("/api/v1/catalog", get(api::catalog))
@@ -552,6 +554,21 @@ async fn readyz(State(state): State<Shared>) -> Response {
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
         }
     }
+}
+
+async fn hosted_readyz(State(state): State<Shared>) -> Response {
+    if state.config.hosted_provisioning.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !state
+        .config
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.validate().is_ok())
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    readyz(State(state)).await
 }
 
 async fn metrics_handler(State(state): State<Shared>) -> Response {

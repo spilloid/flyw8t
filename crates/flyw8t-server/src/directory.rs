@@ -141,9 +141,12 @@ pub async fn reconcile(tx: &mut PgConnection, user: Uuid) -> AppResult<bool> {
     .bind(user)
     .fetch_all(&mut *tx)
     .await?;
+    let owns_workspace = !crate::hosted::owner_organizations(tx, user)
+        .await?
+        .is_empty();
     // A hosted identity's organization scope comes from grants, including after the last
     // grant is removed. Provider group mappings cannot expand this account's authority.
-    let (role, mut organizations, mapped) = if hosted.is_empty() {
+    let (role, mut organizations, mapped) = if hosted.is_empty() && !owns_workspace {
         let role = mappings
             .iter()
             .filter_map(|(r, _)| Role::parse_manual(r))
@@ -160,7 +163,7 @@ pub async fn reconcile(tx: &mut PgConnection, user: Uuid) -> AppResult<bool> {
             .into_iter()
             .filter_map(|(org, enabled)| enabled.then_some(org))
             .collect();
-        let mapped = !granted.is_empty();
+        let mapped = !granted.is_empty() || owns_workspace;
         (Role::HostedViewer, granted, mapped)
     };
     organizations.sort();

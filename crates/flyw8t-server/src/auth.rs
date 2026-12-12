@@ -89,6 +89,8 @@ pub struct Principal {
     pub role: Role,
     /// Organizations assigned to a non-admin user. Ignored for admins.
     pub orgs: Vec<Uuid>,
+    /// Organizations this hosted identity owns. Separate from attended support grants.
+    pub(crate) hosted_owner_orgs: Vec<Uuid>,
     pub channel: Channel,
     /// Credential identifier for audit: `session:<id>` or `token:<prefix>`. Never the secret.
     pub credential: String,
@@ -111,6 +113,9 @@ impl Principal {
         if !self.role.allows(p) {
             return false;
         }
+        if self.role == Role::HostedViewer && self.orgs.is_empty() {
+            return false;
+        }
         match &self.scopes {
             None => true,
             Some(scopes) => {
@@ -123,6 +128,43 @@ impl Principal {
                 }
             }
         }
+    }
+
+    pub(crate) fn enrollment_scope(&self) -> Self {
+        let mut owner = self.clone();
+        if owner.role == Role::HostedViewer {
+            owner.orgs.clone_from(&self.hosted_owner_orgs);
+        }
+        owner
+    }
+
+    pub(crate) fn require_enrollment(&self, organization: Option<Uuid>) -> AppResult<()> {
+        if self.role != Role::HostedViewer {
+            return self.require(Permission::ManageEnrollment);
+        }
+        match organization {
+            Some(org) if !self.hosted_owner_orgs.contains(&org) => Err(AppError::NotFound),
+            None if self.hosted_owner_orgs.is_empty() => Err(AppError::Forbidden),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) async fn recheck_enrollment(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        organization: Uuid,
+    ) -> AppResult<()> {
+        if self.role != Role::HostedViewer {
+            return recheck_actor(tx, self, Some(organization), false).await;
+        }
+        recheck_actor(tx, self, None, false).await?;
+        if !crate::hosted::owner_organizations(tx, self.user_id)
+            .await?
+            .contains(&organization)
+        {
+            return Err(AppError::NotFound);
+        }
+        Ok(())
     }
 
     pub fn require(&self, p: Permission) -> AppResult<()> {
@@ -177,6 +219,7 @@ fn principal(
         display_name,
         role: Role::parse(&role).ok_or_else(|| anyhow::anyhow!("bad role {role:?} in database"))?,
         orgs,
+        hosted_owner_orgs: Vec::new(),
         channel,
         credential,
         scopes,
@@ -268,19 +311,21 @@ pub async fn session_principal(
     .bind(sid)
     .execute(&state.db)
     .await?;
-    principal(
+    let mut p = principal(
         (uid, email, name, role, orgs),
         Channel::Web,
         format!("session:{}", &sid.to_string()[..8]),
         None,
         csrf,
         Some(sid),
-    )
-    .map(|mut p| {
-        p.session_token = Some(digest(raw));
-        p.sudo = sudo;
-        Some(p)
-    })
+    )?;
+    p.session_token = Some(digest(raw));
+    p.sudo = sudo;
+    if p.role == Role::HostedViewer {
+        p.hosted_owner_orgs =
+            crate::hosted::owner_organizations(&mut *state.db.acquire().await?, uid).await?;
+    }
+    Ok(Some(p))
 }
 
 /// Whether a browser session is still live and full, with this exact secret. Long-lived
@@ -662,14 +707,26 @@ impl FromRequestParts<Shared> for WebUser {
                     .get::<axum::extract::MatchedPath>()
                     .map(axum::extract::MatchedPath::as_str)
                     .unwrap_or_default();
-                if matches!(
-                    route,
-                    "/" | "/logout"
-                        | "/account"
-                        | "/support"
-                        | "/support/{id}"
-                        | "/support/{id}/end"
-                ) || route.starts_with("/account/")
+                let enrollment = !p.hosted_owner_orgs.is_empty()
+                    && matches!(
+                        route,
+                        "/workspace-devices"
+                            | "/organizations/{id}"
+                            | "/organizations/{id}/enrollment-tokens"
+                            | "/organizations/{id}/enrollment-tokens/{token}/revoke"
+                            | "/devices/{id}/retire"
+                            | "/downloads/Install-Flyw8t.ps1"
+                    );
+                if enrollment
+                    || matches!(
+                        route,
+                        "/" | "/logout"
+                            | "/account"
+                            | "/support"
+                            | "/support/{id}"
+                            | "/support/{id}/end"
+                    )
+                    || route.starts_with("/account/")
                 {
                     Ok(WebUser(p))
                 } else {
@@ -729,6 +786,7 @@ mod tests {
             display_name: String::new(),
             role,
             orgs: vec![],
+            hosted_owner_orgs: Vec::new(),
             channel: Channel::Api,
             api_token: None,
             credential: String::new(),
