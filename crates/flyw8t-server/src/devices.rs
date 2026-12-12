@@ -189,14 +189,24 @@ pub async fn retire(
     page(&p, async {
         let form = Form::parse(&body);
         check_csrf(&p, &form)?;
-        p.require(Permission::RetireDevices)?;
+        if p.role != flyw8t_domain::Role::HostedViewer {
+            p.require(Permission::RetireDevices)?;
+        }
         if form.get("confirm") != Some("yes") {
             return Err(AppError::BadRequest("Confirm the retirement first.".into()));
         }
         let mut tx = state.db.begin().await?;
-        retire_one(&mut tx, &p, id).await?;
+        let mut scope = p.enrollment_scope();
+        if p.role == flyw8t_domain::Role::HostedViewer {
+            crate::auth::recheck_actor(&mut tx, &p, None, false).await?;
+            scope.orgs = crate::hosted::owner_organizations(&mut tx, p.user_id).await?;
+        }
+        retire_one(&mut tx, &scope, id).await?;
         tx.commit().await?;
         state.registry.kick(id);
+        if p.role == flyw8t_domain::Role::HostedViewer {
+            return to("/workspace-devices?m=device-retired");
+        }
         to(format!("/devices/{id}?m=device-retired"))
     })
     .await

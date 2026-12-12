@@ -98,7 +98,14 @@ fn shell_with(
         ("Work", work),
     ];
     if ctx.role == flyw8t_domain::Role::HostedViewer.as_str() {
-        groups = vec![("Work", vec![(Nav::Support, "/support", "Support")])];
+        let mut hosted = Vec::new();
+        if ctx.can_enroll {
+            hosted.push((Nav::Devices, "/workspace-devices", "Workspace devices"));
+        }
+        if ctx.can_support {
+            hosted.push((Nav::Support, "/support", "Support"));
+        }
+        groups = vec![("Work", hosted)];
     }
     if ctx.is_admin {
         groups.push((
@@ -2285,6 +2292,7 @@ pub fn organization_page(
 ) -> String {
     let now = ctx.now;
     let id = org.id;
+    let hosted = ctx.role == flyw8t_domain::Role::HostedViewer.as_str();
     let add_site = ctx.is_admin.then(|| {
         let url = format!("/organizations/{id}/sites");
         view! {
@@ -2297,6 +2305,20 @@ pub fn organization_page(
     });
     let enroll_form = ctx.can_enroll.then(|| {
         let url = format!("/organizations/{id}/enrollment-tokens");
+        if hosted {
+            return view! {
+                <p>"Download a one-device installer and open it on the Windows PC. Setup asks for administrator approval on that PC."</p>
+                <form method="post" action=url class="inline-form">
+                    <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                    <label>"Valid for"<select name="ttl_minutes">
+                        <option value="15">"15 minutes"</option>
+                        <option value="60" selected=true>"1 hour"</option>
+                    </select></label>
+                    <button type="submit" name="download" value="windows">"Download Windows installer"</button>
+                    <button type="submit" class="secondary">"Create manual token"</button>
+                </form>
+            }.into_any();
+        }
         let return_to_setup = revealed.as_ref().and_then(|r| r.commands.as_ref()).map(|_| {
             view! { <p><a href="#enrollment-ready">"Return to your setup commands"</a></p> }
         });
@@ -2336,7 +2358,7 @@ pub fn organization_page(
                 <summary>"Manual setup downloads"</summary>
                 {windows_downloads("agent", "Download signed Windows agent (x64)")}
             </details>
-        }
+        }.into_any()
     });
     let token_rows = tokens
         .into_iter()
@@ -2369,6 +2391,25 @@ pub fn organization_page(
             }
         })
         .collect_view();
+    if hosted {
+        let body = view! {
+            <p class="crumbs"><a href="/workspace-devices">"Workspace devices"</a></p>
+            <h1>{org.name.clone()}</h1>
+            {revealed.map(revealed_box)}
+            <section class="card" id="enroll-device">
+                <h2>"Enroll a Windows device"</h2>
+                {enroll_form}
+            </section>
+            <section>
+                <h2>"Enrollment tokens"</h2>
+                <table class="list">
+                    <thead><tr><th scope="col">"Created"</th><th scope="col">"Site"</th><th scope="col">"Uses"</th><th scope="col">"Status"</th></tr></thead>
+                    <tbody>{token_rows}</tbody>
+                </table>
+            </section>
+        };
+        return shell(&org.name, ctx, Nav::Devices, None, body);
+    }
     let sites = org
         .sites
         .iter()
@@ -2435,6 +2476,54 @@ pub fn organization_page(
         </section>
     };
     shell(&org.name, ctx, Nav::Organizations, None, body)
+}
+
+pub fn workspace_devices_page(
+    ctx: &PageCtx,
+    organizations: Vec<OrgRef>,
+    devices: Vec<DeviceRow>,
+    endpoint_limit: i64,
+) -> String {
+    let sections = organizations.into_iter().map(|org| {
+        let devices: Vec<_> = devices.iter().filter(|device| device.organization.id == org.id).collect();
+        let occupied = devices.len();
+        let rows = devices.into_iter().map(|device| {
+            let retire = format!("/devices/{}/retire", device.id);
+            view! {
+                <tr>
+                    <td data-label="Device">{device.name().to_owned()}</td>
+                    <td data-label="Retire">
+                        <form method="post" action=retire class="inline-form">
+                            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                            <label><input type="checkbox" name="confirm" value="yes" required=true/>"Release this device's seat"</label>
+                            <button type="submit" class="secondary">"Retire device"</button>
+                        </form>
+                    </td>
+                </tr>
+            }
+        }).collect_view();
+        view! {
+            <section class="card">
+                <h2>{org.name}</h2>
+                <p>{format!("{occupied} of {endpoint_limit} endpoint seats used")}</p>
+                <a class="button" href=format!("/organizations/{}#enroll-device", org.id)>"Enroll a Windows device"</a>
+                <table class="list">
+                    <thead><tr><th scope="col">"Device"</th><th scope="col">"Retire"</th></tr></thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </section>
+        }
+    }).collect_view();
+    shell(
+        "Workspace devices",
+        ctx,
+        Nav::Devices,
+        None,
+        view! {
+            <h1>"Workspace devices"</h1>
+            {sections}
+        },
+    )
 }
 
 pub fn site_page(ctx: &PageCtx, site: SitePage, fields: Vec<ResolvedField>) -> String {

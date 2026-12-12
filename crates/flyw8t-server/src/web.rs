@@ -99,7 +99,7 @@ pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
         can_run: p.can(Permission::RunDiagnostics),
         is_admin: p.role == Role::Admin,
         can_view_device_activity: p.can(Permission::ViewDeviceActivity),
-        can_enroll: p.can(Permission::ManageEnrollment),
+        can_enroll: p.require_enrollment(None).is_ok(),
         can_support: p.can(Permission::RunSupportSessions),
         can_control: p.can(Permission::RunControlSessions),
         can_manage_devices: p.can(Permission::ManageDevices),
@@ -389,11 +389,37 @@ pub async fn logout(State(state): State<Shared>, WebUser(p): WebUser, body: Byte
 pub async fn overview(State(state): State<Shared>, WebUser(p): WebUser) -> Response {
     page(&p, async {
         if p.role == Role::HostedViewer {
-            return to("/support");
+            return if p.hosted_owner_orgs.is_empty() {
+                to("/support")
+            } else {
+                to("/workspace-devices")
+            };
         }
         html(flyw8t_web::overview_page(
             &ctx(&p, None),
             queries::overview(&state, &p).await?,
+        ))
+    })
+    .await
+}
+
+pub async fn workspace_devices(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Query(m): Query<MsgQuery>,
+) -> Response {
+    page(&p, async {
+        if p.role != Role::HostedViewer || p.hosted_owner_orgs.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        let scope = p.enrollment_scope();
+        let devices = queries::devices(&state, &scope, &DeviceFilter::default()).await?;
+        let organizations = queries::org_refs(&state, &scope).await?;
+        html(flyw8t_web::workspace_devices_page(
+            &ctx(&p, flash(m.m.as_deref())),
+            organizations,
+            devices,
+            crate::hosted::ENDPOINT_LIMIT,
         ))
     })
     .await
@@ -862,9 +888,17 @@ pub async fn organization(
     Query(m): Query<MsgQuery>,
 ) -> Response {
     page(&p, async {
-        let org = visible_org(&state, &p, id).await?;
-        let tokens = queries::enrollment_tokens(&state, id).await?;
-        let fields = crate::fields::resolve(&state, &p, id, None, None).await?;
+        if p.role == Role::HostedViewer {
+            p.require_enrollment(Some(id))?;
+        }
+        let org = visible_org(&state, &p.enrollment_scope(), id).await?;
+        let tokens = queries::enrollment_tokens(
+            &state,
+            id,
+            (p.role == Role::HostedViewer).then_some(p.user_id),
+        )
+        .await?;
+        let fields = organization_fields(&state, &p, id).await?;
         html(flyw8t_web::organization_page(
             &ctx(&p, flash(m.m.as_deref())),
             org,
@@ -1063,12 +1097,23 @@ fn enrollment_setup(public_url: &str) -> String {
         .replace("__SERVER_URL__", &powershell_literal(public_url))
 }
 
+async fn organization_fields(
+    state: &Shared,
+    p: &Principal,
+    organization: Uuid,
+) -> AppResult<Vec<flyw8t_web::model::ResolvedField>> {
+    if p.role == Role::HostedViewer {
+        return Ok(Vec::new());
+    }
+    Ok(crate::fields::resolve(state, p, organization, None, None).await?)
+}
+
 pub async fn download_enrollment_setup(
     State(state): State<Shared>,
     WebUser(p): WebUser,
 ) -> Response {
     page(&p, async {
-        p.require(Permission::ManageEnrollment)?;
+        p.require_enrollment(None)?;
         // Windows PowerShell 5.1 uses the BOM to recognize UTF-8, including the URL.
         let body = format!("\u{feff}{}", enrollment_setup(&state.config.public_url));
         Ok((
@@ -1096,14 +1141,18 @@ pub async fn create_enrollment_token(
     page(&p, async {
         let form = Form::parse(&body);
         check_csrf(&p, &form)?;
-        p.require(Permission::ManageEnrollment)?;
-        let org = visible_org(&state, &p, id).await?;
+        p.require_enrollment(Some(id))?;
+        let org = visible_org(&state, &p.enrollment_scope(), id).await?;
         let site: Option<Uuid> = form.get("site").filter(|s| !s.is_empty()).map(|s| s.parse()).transpose().map_err(|_| AppError::BadRequest("Unknown site.".into()))?;
         let site_name = site.map(|id| {
             org.sites.iter().find(|view| view.id == id).map(|view| view.name.clone())
                 .ok_or_else(|| AppError::BadRequest("Unknown site.".into()))
         }).transpose()?;
         let download = form.get("download");
+        let hosted_owner = p.role == Role::HostedViewer;
+        if hosted_owner && (site.is_some() || !matches!(download, None | Some("windows"))) {
+            return Err(AppError::Forbidden);
+        }
         if download == Some("intune-detection") {
             let script = crate::windows_installer::intune_detection_script(
                 &state.config.public_url, id, site,
@@ -1119,6 +1168,9 @@ pub async fn create_enrollment_token(
             return Err(AppError::BadRequest("Validity must be between 5 minutes and 24 hours.".into()));
         }
         let max_uses: i32 = form.get("max_uses").and_then(|v| v.parse().ok()).unwrap_or(1);
+        if hosted_owner && (max_uses != 1 || ttl_minutes > 60) {
+            return Err(AppError::BadRequest("Free workspace installers enroll one device and remain valid for up to an hour.".into()));
+        }
         if !(1..=100).contains(&max_uses) {
             return Err(AppError::BadRequest("Devices must be between 1 and 100.".into()));
         }
@@ -1144,7 +1196,7 @@ pub async fn create_enrollment_token(
             None
         };
         let mut tx = state.db.begin().await?;
-        auth::recheck_actor(&mut tx, &p, Some(id), false).await?;
+        p.recheck_enrollment(&mut tx, id).await?;
         let (token_id,): (Uuid,) = sqlx::query_as(
             "INSERT INTO enrollment_tokens (organization_id, site_id, token_hash, created_by, expires_at, max_uses)
              VALUES ($1, $2, $3, $4, now() + make_interval(mins => $5), $6) RETURNING id",
@@ -1180,8 +1232,8 @@ pub async fn create_enrollment_token(
             commands: Some(enrollment_setup(&state.config.public_url)),
             secret,
         };
-        let tokens = queries::enrollment_tokens(&state, id).await?;
-        let fields = crate::fields::resolve(&state, &p, id, None, None).await?;
+        let tokens = queries::enrollment_tokens(&state, id, hosted_owner.then_some(p.user_id)).await?;
+        let fields = organization_fields(&state, &p, id).await?;
         let mut resp =
             Html(flyw8t_web::organization_page(&ctx(&p, None), org, tokens, Some(revealed), fields)).into_response();
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -1199,18 +1251,24 @@ pub async fn revoke_enrollment_token(
 ) -> Response {
     page(&p, async {
         check_csrf(&p, &Form::parse(&body))?;
-        p.require(Permission::ManageEnrollment)?;
-        visible_org(&state, &p, org).await?;
-        let n = sqlx::query("UPDATE enrollment_tokens SET revoked_at = now() WHERE id = $1 AND organization_id = $2 AND revoked_at IS NULL")
+        p.require_enrollment(Some(org))?;
+        visible_org(&state, &p.enrollment_scope(), org).await?;
+        let mut tx = state.db.begin().await?;
+        if p.role == Role::HostedViewer {
+            p.recheck_enrollment(&mut tx, org).await?;
+        }
+        let n = sqlx::query("UPDATE enrollment_tokens SET revoked_at = now() WHERE id = $1 AND organization_id = $2 AND revoked_at IS NULL AND ($3::uuid IS NULL OR created_by = $3)")
             .bind(token)
             .bind(org)
-            .execute(&state.db)
+            .bind((p.role == Role::HostedViewer).then_some(p.user_id))
+            .execute(&mut *tx)
             .await?
             .rows_affected();
         if n == 0 {
             return Err(AppError::NotFound);
         }
-        Audit::user(&p, "enrollment_token.revoke").org(org).target("enrollment_token", token).record(&state.db).await?;
+        Audit::user(&p, "enrollment_token.revoke").org(org).target("enrollment_token", token).record(&mut *tx).await?;
+        tx.commit().await?;
         to(format!("/organizations/{org}?m=token-revoked"))
     })
     .await
