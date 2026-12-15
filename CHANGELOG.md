@@ -4,6 +4,11 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-15 (hosted workspace handoff prerelease)
+
+This prerelease includes the native session receipts described in 0.3.1 and adds the following hosted workspace features. Keep public onboarding disabled until deployment-specific identity, grant revocation and device testing are complete.
+
+
 - Add private registry provisioning for hosted AnchorDesk workspaces. Each mapped organization has five active endpoint seats. Hosted OIDC grants authorize attended browser screen view with fresh participant consent and revoke existing sessions and invitations when removed.
 - Let the verified founding owner issue single-device enrollment credentials and retire their workspace devices. Attended support still requires an explicit grant.
 - Let a workspace-scoped AnchorDesk connector request a ticket handoff. The invited staff member signs in to Flyw8t and creates a screen-view invitation after a fresh grant check. The connector can check session status using the handoff ID.
