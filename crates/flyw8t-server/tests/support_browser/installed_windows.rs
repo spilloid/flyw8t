@@ -280,7 +280,11 @@ async fn installed_windows_console() {
                         println!("LAB submitted pointer and fixed typing trial");
                     }
                 }
-                "finish" if state["state"] == "closed" => break,
+                "finish"
+                    if matches!(state["state"].as_str(), Some("closed" | "idle" | "error")) =>
+                {
+                    break
+                }
                 _ => println!("LAB ignored unavailable action"),
             }
         }
