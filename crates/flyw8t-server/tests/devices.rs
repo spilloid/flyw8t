@@ -223,20 +223,15 @@ async fn device_changes_respect_organization_scope_and_role() {
     assert_eq!(run.status, StatusCode::OK);
     assert!(run.body.contains("No approved revisions are available"));
     assert!(run.body.contains("Browse script library"));
-    for text in [
-        "Join Session",
-        "RDP</button>",
-        "Terminal</button>",
-        "Run Script",
-        "Direct Windows tools",
-    ] {
-        assert!(allowed.body.contains(text), "missing {text}");
-    }
     let positions = [
-        "Join Session",
-        "RDP</button>",
+        "Request control",
+        "View only",
         "Terminal</button>",
-        "Run Script",
+        "Run script",
+        "More device actions",
+        "RDP signs in to Windows and may lock the local screen.",
+        "Browser RDP</button>",
+        "Join Session (attended support)",
     ]
     .map(|label| allowed.body.find(label).unwrap());
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));

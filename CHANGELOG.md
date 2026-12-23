@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- The [technician console](docs/console.md) separates live agent status from report age and adds scoped device search, favorites and recent activity. Browser RDP and attended support are in the Windows device overflow menu.
+
 - Review and approve routine PowerShell revisions in the browser with a passkey listed in the console's signed script trust list.
 - Allow independent Windows service installations keyed to their console hostnames, with independent enrollment, state, and update paths. Preserve the existing service for its enrolled console.
 - Enable Background Terminal by default for enrolled Windows services. Store explicit local disable independently for each console installation.

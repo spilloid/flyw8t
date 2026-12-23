@@ -38,6 +38,95 @@ async fn seed(server: &TestServer, sql: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn palette_searches_latest_addresses_and_rechecks_favorite_scope() {
+    let server = start_fresh().await;
+    let admin = server.admin_sudo().await;
+    let visible = admin.create_org(&server, "Visible").await;
+    let hidden = admin.create_org(&server, "Hidden").await;
+    let email = "palette-tech@example.test";
+    let tech = technician(&server, &admin, email, visible).await;
+    let mut devices = Vec::new();
+    for org in [visible, hidden] {
+        let device: Uuid = sqlx::query_scalar(
+            "INSERT INTO devices (organization_id, hostname, display_name, os_family)
+             VALUES ($1, 'desk-01', 'Reception', 'windows') RETURNING id",
+        )
+        .bind(org)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inventory_snapshots (device_id, collected_at, received_at, source, data)
+             VALUES ($1, now(), now() - interval '1 minute', 'periodic', $2),
+                    ($1, now(), now(), 'periodic', $3)",
+        )
+        .bind(device)
+        .bind(serde_json::json!({"network": [{"addresses": ["192.0.2.1/24"]}]}))
+        .bind(serde_json::json!({"network": [{"addresses": ["2001:db8::a/64"]}]}))
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+        devices.push(device);
+    }
+
+    let unauthenticated = server
+        .request(
+            axum::http::Request::get("/console/devices?q=Reception")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(unauthenticated.location(), "/login");
+    for q in ["Reception", "DESK-01", "2001%3Adb8%3A%3Aa"] {
+        let response = tech.get(&server, &format!("/console/devices?q={q}")).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers["cache-control"], "no-store");
+        assert_eq!(
+            response.json(),
+            serde_json::json!([{
+                "id": devices[0],
+                "name": "Reception",
+                "hostname": "desk-01",
+                "organization": {"id": visible, "name": "Visible"}
+            }])
+        );
+    }
+    for path in [
+        "/console/devices?q=192.0.2.1".to_owned(),
+        "/console/devices?q=%25".to_owned(),
+        format!("/console/devices?q=Reception&org={hidden}"),
+    ] {
+        assert_eq!(tech.get(&server, &path).await.json(), serde_json::json!([]));
+    }
+
+    let favorite = format!("/console/devices?ids={},{}", devices[0], devices[1]);
+    let favorites = tech.get(&server, &favorite).await.json();
+    assert_eq!(favorites.as_array().unwrap().len(), 1);
+    assert_eq!(favorites[0]["id"], devices[0].to_string());
+    let oversized = vec![devices[0].to_string(); 51].join(",");
+    assert_eq!(
+        tech.get(&server, &format!("/console/devices?ids={oversized}"))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    sqlx::query(
+        "DELETE FROM user_organizations
+         WHERE organization_id = $1 AND user_id = (SELECT id FROM users WHERE email = $2)",
+    )
+    .bind(visible)
+    .bind(email)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        tech.get(&server, &favorite).await.json(),
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
 async fn fleet_update_preferences_respect_the_organization_pause_and_audit_changes() {
     let server = start_fresh().await;
     let admin = server.admin_sudo().await;

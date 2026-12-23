@@ -50,7 +50,10 @@ pub(crate) fn allow_form_redirect(state: &Shared, response: &mut Response) -> an
         );
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&csp)?,
+            HeaderValue::from_str(&format!(
+                "{csp}; connect-src 'self'; script-src '{}'",
+                *flyw8t_web::CONSOLE_INTEGRITY
+            ))?,
         );
     }
     Ok(())

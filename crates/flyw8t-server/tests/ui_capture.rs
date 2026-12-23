@@ -355,34 +355,7 @@ async fn console_renders_cleanly_everywhere() {
     .fetch_one(&server.state.db)
     .await
     .unwrap();
-    for (index, (memory, disk)) in [
-        (45, 70),
-        (57, 71),
-        (52, 71),
-        (65, 74),
-        (60, 75),
-        (72, 77),
-        (68, 78),
-        (74, 80),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let at = time::OffsetDateTime::now_utc() - time::Duration::hours((7 - index as i64) * 6);
-        let snapshot = json!({
-            "collected_at": at.format(&time::format_description::well_known::Rfc3339).unwrap(),
-            "hostname": "workstation.example.test",
-            "os": {"family": "windows", "name": "Windows 11 Pro", "arch": "x86_64"},
-            "hardware": {"cpu_model": "Example CPU", "cpu_logical_cores": 8,
-                         "memory_total_bytes": 100u64 << 28, "memory_available_bytes": (100u64 - memory) << 28},
-            "disks": [{"mount_point": "C:\\", "file_system": "NTFS", "total_bytes": 100u64 << 32,
-                       "available_bytes": (100u64 - disk) << 32, "removable": false}],
-            "network": [{"name": "Ethernet", "addresses": ["192.0.2.12/24"]}],
-            "uptime_secs": index as u64 * 21600 + 3600, "agent_version": "0.1.8",
-        });
-        sqlx::query("INSERT INTO inventory_snapshots (device_id, collected_at, received_at, source, data) VALUES ($1, $2, $2, 'periodic', $3)")
-            .bind(windows_device).bind(at).bind(snapshot).execute(&server.state.db).await.unwrap();
-    }
+    seed_console_inventory(&server, windows_device).await;
     let pages: Vec<(String, &str)> = vec![
         ("/".into(), "overview"),
         ("/devices".into(), "devices"),
@@ -557,6 +530,123 @@ async fn console_renders_cleanly_everywhere() {
 
     cdp.call("Network.setCookie", json!({"name": "flyw8t_session", "value": session_value, "url": base, "httpOnly": true, "sameSite": "Strict"})).await;
 
+    // Only the synthetic workstation is safe to share. Exercise narrow layouts and
+    // the effective CSS viewport of a 1366px display at 200% zoom.
+    for (width, height, scale) in [
+        (320, 740, 1),
+        (390, 844, 1),
+        (683, 490, 2),
+        (820, 1100, 1),
+        (1366, 980, 1),
+        (1780, 1050, 1),
+    ] {
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width":width, "height":height, "deviceScaleFactor":scale, "mobile":width<600
+            }),
+        )
+        .await;
+        cdp.call(
+            "Emulation.setEmulatedMedia",
+            json!({"features":[
+                {"name":"prefers-reduced-motion","value":"reduce"},
+                {"name":"prefers-color-scheme","value":"dark"}
+            ]}),
+        )
+        .await;
+        cdp.call(
+            "Page.navigate",
+            json!({"url": format!("{base}/devices/{windows_device}")}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let fits = cdp.eval(r##"document.fonts.ready.then(() => {
+            const tabs = document.querySelector(".device-tabs");
+            const header = document.querySelector(".device-action-group");
+            if (!tabs || !header || !document.body.hasAttribute("data-console-ready")) return false;
+            if (document.documentElement.scrollWidth > innerWidth ||
+                [...tabs.children].some(tab => tab.scrollWidth > tab.clientWidth + 1) ||
+                getComputedStyle(document.querySelector(".device-scenery > div"), "::after").animationName !== "none")
+                return false;
+            return [...header.children].every(el => el.getBoundingClientRect().right <= innerWidth);
+        })"##).await;
+        let png = cdp
+            .call(
+                "Page.captureScreenshot",
+                json!({"format":"png", "captureBeyondViewport":true}),
+            )
+            .await;
+        let (saved, issues) = save(
+            std::mem::take(&mut cdp.errors),
+            format!("console-{width}"),
+            json!(fits != true),
+            png,
+        );
+        assert!(
+            saved && issues.is_empty(),
+            "console at {width}px: {issues:?}"
+        );
+
+        let layout = cdp
+            .eval(
+                r##"(() => {
+            const overflow = document.querySelector(".device-overflow");
+            overflow.open = true;
+            const box = overflow.querySelector(".device-overflow-menu").getBoundingClientRect();
+            overflow.open = false;
+            if (box.left < 0 || box.right > innerWidth) return false;
+            for (const tab of document.querySelectorAll(".device-tabs [data-device-tab]")) {
+                tab.click();
+                if (document.querySelector(tab.hash).hidden || !tab.matches("[aria-current]") ||
+                    document.documentElement.scrollWidth > innerWidth) return tab.hash;
+            }
+            return true;
+        })()"##,
+            )
+            .await;
+        assert_eq!(layout, true, "device sections at {width}px");
+    }
+    let tested = cdp.eval(r##"(async () => {
+        const wait = async fn => {
+            for(let i=0; i<80; i++) {
+                if(fn()) return true;
+                await new Promise(resolve => setTimeout(resolve,50));
+            }
+            return false;
+        };
+        const button = document.querySelector("[data-console-search]");
+        const dialog = document.querySelector("#console-palette");
+        const input = dialog.querySelector("input");
+        const press = (node,key,opts={}) => node.dispatchEvent(new KeyboardEvent("keydown",
+            {key, bubbles:true, cancelable:true, ...opts}));
+        button.focus();
+        press(button, "k", {ctrlKey:true});
+        if(!dialog.open || document.activeElement!==input) return "palette focus";
+        input.value="192.0.2.12";
+        input.dispatchEvent(new Event("input"));
+        if(!await wait(()=>dialog.textContent.includes("workstation.example.test"))) return "address lookup";
+        press(input,"r");
+        if(!dialog.open) return "editable shortcut";
+        dialog.querySelector("button").click();
+        if(!await wait(()=>document.activeElement===button)) return "focus restoration";
+        const star = document.querySelector("[data-favorite-device]");
+        star.click();
+        if(!await wait(()=>document.querySelector("[data-console-favorites] a"))) return "favorite";
+        star.click();
+        if(!await wait(()=>!document.querySelector("[data-console-favorites] a"))) return "unfavorite";
+        const art = document.querySelector("[data-console-hide-artwork]");
+        art.click();
+        if(getComputedStyle(document.querySelector(".device-scenery")).display!=="none") return "artwork";
+        art.click();
+        history.back();
+        if(!await wait(()=>location.hash==="#device-jobs" && !document.querySelector("#device-jobs").hidden)) return "back";
+        return "checked";
+    })()"##).await;
+    assert_eq!(tested, "checked");
+    cdp.call("Emulation.setEmulatedMedia", json!({"features":[]}))
+        .await;
+
     // Follow the normal library entry point in the authenticated browser.
     cdp.call("Page.navigate", json!({"url": format!("{base}/scripts")}))
         .await;
@@ -630,7 +720,7 @@ async fn console_renders_cleanly_everywhere() {
                 }
                 let script_entry = match *name {
                     "windows-device" => {
-                        Some((format!("/devices/{windows_device}/scripts"), "Run Script"))
+                        Some((format!("/devices/{windows_device}/scripts"), "Run script"))
                     }
                     "scripts" => Some(("/scripts/devices".into(), "Run on a device")),
                     "script-devices" => Some((

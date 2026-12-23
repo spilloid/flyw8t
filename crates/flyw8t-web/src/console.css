@@ -1,0 +1,311 @@
+@font-face {
+  font-family: Inter;
+  src: url("/static/console/inter.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+body.console-shell {
+  color-scheme: dark;
+  --bg: #0d0e13;
+  --rail: #121319;
+  --surface: #16171f;
+  --raised: #1c1e27;
+  --line: #2a2b36;
+  --softline: #242630;
+  --text: #f4f4fa;
+  --muted: #aaaebb;
+  --dim: #9195a6;
+  --accent: #b59bff;
+  --primary: #8460ee;
+  --mint: #50dfad;
+  --cyan: #52d6d4;
+  --orange: #ffb078;
+  --coral: #ff858e;
+  --good-bg: #184033;
+  --good-fg: var(--mint);
+  --bad-bg: #3a161e;
+  --bad-fg: #ffa2a8;
+  --unk-bg: #3c2d1d;
+  --unk-fg: #ffca98;
+  --busy-bg: #2a2145;
+  --busy-fg: #cfbcff;
+  --neutral-bg: #252631;
+  --neutral-fg: #c3c4d1;
+  --btn-bg: #262334;
+  --btn-hover: #372e4b;
+  --btn-fg: var(--text);
+  --danger-bg: #9c303f;
+  --danger-hover: #a93b49;
+  --shadow: none;
+  --gutter: clamp(24px, 2.75vw, 56px);
+  --sidebar: 228px;
+  --radius: 14px;
+  --bar: 66px;
+  --gap: 18px;
+  --md-sys-shape-corner-large: var(--radius);
+  display: block;
+  min-height: 100vh;
+  font: 400 15px/1.45 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+.console-shell .skip { z-index: 13; }
+.console-shell :is(.ghost, .console-profile-panel button, .console-backdrop)[hidden] { display: none; }
+.console-shell[data-console-artwork="hidden"] .scenery { display: none; }
+.console-shell .console-icon { flex: none; vertical-align: middle; }
+.console-shell .ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-height: 0;
+  padding: 0;
+  flex: none;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+}
+.console-shell .ghost:hover { background: #ffffff0b; color: var(--text); }
+
+.console-sidebar {
+  position: fixed;
+  inset: 0 auto 0 0;
+  display: flex;
+  flex-direction: column;
+  z-index: 10;
+  width: var(--sidebar);
+  background: var(--rail);
+  border-right: 1px solid var(--line);
+}
+.console-shell .console-brand {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: var(--bar);
+  padding: 0 23px;
+  gap: 8px;
+  font-size: 1.56rem;
+  font-weight: 740;
+  letter-spacing: -0.05em;
+}
+.console-shell .console-brand img { width: 34px; height: 34px; margin-left: -3px; }
+.console-routes { flex: 1; overflow: auto; padding: 0 14px 16px; scrollbar-width: thin; }
+.console-nav-group { margin-top: 26px; }
+.console-nav-group:first-child { margin-top: 20px; }
+.console-nav-label {
+  display: block;
+  margin: 0 12px 9px;
+  color: #969aab;
+  font-size: .75rem;
+  font-weight: 620;
+  letter-spacing: .095em;
+  text-transform: uppercase;
+}
+.console-routes .side-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 40px;
+  margin: 3px 0;
+  padding: 6px 13px;
+  gap: 13px;
+  border-radius: 8px;
+  color: #b4b6c6;
+  font-weight: 485;
+  letter-spacing: -.012em;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.console-routes .side-item .console-icon { color: #999cad; }
+.console-routes .side-item:hover { background: #ffffff07; color: var(--text); }
+.console-routes .side-item[aria-current="page"] { background: #a47eff21; color: #c5abff; font-weight: 600; }
+.console-routes .side-item[aria-current="page"] .console-icon { color: #ba9bff; }
+.console-pins { border-top: 1px solid var(--line); padding-top: 23px; }
+.console-pins:has([data-console-favorites]:empty) { display: none; }
+.console-pins .side-item { font-size: .8125rem; min-height: 32px; }
+
+.console-profile { flex: none; position: relative; border-top: 1px solid var(--line); }
+.console-profile summary {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 17px 18px;
+  list-style: none;
+  cursor: pointer;
+}
+.console-profile summary::-webkit-details-marker { display: none; }
+.console-profile summary:hover, .console-profile[open] summary { background: #ffffff07; }
+.console-avatar {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 35px;
+  height: 35px;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #55437c, #342857);
+  box-shadow: inset 0 0 0 1px #b393ff44;
+  color: #e0ceff;
+  font-size: .875rem;
+  font-weight: 620;
+}
+.console-profile-name { display: grid; gap: 3px; flex: 1; min-width: 0; }
+.console-profile-name strong { font-size: .875rem; font-weight: 570; }
+.console-profile-name small { color: var(--dim); font-size: .8125rem; }
+.console-profile-name > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.console-profile summary .console-icon { color: var(--dim); width: 16px; }
+.console-profile-panel {
+  position: absolute;
+  inset: auto auto calc(100% + 8px) 12px;
+  width: min(214px, calc(100vw - 24px));
+  padding: 6px;
+  border: 1px solid #353746;
+  border-radius: 12px;
+  background: #191a23;
+  box-shadow: 0 16px 42px #0008;
+}
+.console-profile-panel a, .console-profile-panel button {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #d6d7e2;
+  text-align: left;
+  text-decoration: none;
+  font-weight: 450;
+}
+.console-profile-panel a:hover, .console-profile-panel button:hover { background: #9b79f322; color: #e1d5ff; }
+.console-version { margin: 6px 10px; color: var(--dim); font-size: .75rem; }
+
+.console-space { margin-left: var(--sidebar); min-width: 0; }
+.console-space > main { width: 100%; max-width: 1760px; padding: 1.5rem var(--gutter) 3rem; }
+.console-flash { margin: 1rem var(--gutter); }
+.console-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: var(--bar);
+  padding: 0 var(--gutter);
+  background: #101116;
+  border-bottom: 1px solid var(--line);
+}
+.console-location, .console-tools { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.console-tools { flex: none; }
+.console-location .ghost { margin-inline-start: -7px; }
+.console-parent { flex: none; text-decoration: none; color: var(--muted); }
+a.console-parent:hover { color: var(--text); }
+.console-parent .console-icon { width: 15px; color: #767a8c; }
+.console-location-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: .875rem;
+  font-weight: 530;
+  color: #dedfe9;
+}
+.console-shell .console-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: clamp(245px, 22vw, 360px);
+  height: 35px;
+  min-height: 0;
+  padding: 0 8px 0 11px;
+  border: 1px solid #2b2d38;
+  border-radius: 8px;
+  background: #191a22;
+  color: #a7a9b7;
+  font-size: .875rem;
+  font-weight: 430;
+}
+.console-shell .console-search:hover { border-color: #655c77; color: var(--text); }
+.console-search .console-icon { width: 16px; }
+.console-shell kbd {
+  padding: 2px 6px;
+  border: 1px solid #393b47;
+  border-radius: 5px;
+  background: #ffffff04;
+  color: #b5b6c5;
+  font: 500 .75rem/1.3 Inter, sans-serif;
+  letter-spacing: .025em;
+  white-space: nowrap;
+}
+.console-search kbd { margin-left: auto; }
+
+.console-dialog {
+  width: min(482px, calc(100% - 28px));
+  max-height: 92dvh;
+  padding: 0;
+  border: 1px solid #353746;
+  border-radius: 16px;
+  background: #191a23;
+  color: var(--text);
+  box-shadow: 0 16px 64px #0008;
+}
+.console-dialog::backdrop { background: #04050bbd; backdrop-filter: blur(5px); }
+.console-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 18px 14px 23px;
+  border-bottom: 1px solid var(--line);
+}
+.console-dialog header h2 { margin: 0; }
+.console-dialog-body { margin: 0; padding: 20px 24px; }
+.console-dialog-body label { font-size: .9375rem; }
+.console-dialog-body div { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.console-dialog-body div + div { margin-top: 12px; }
+.console-dialog-body dd { margin: 0; }
+.console-shell :is(a, button, summary, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (min-width: 1001px) {
+  .console-shell[data-console-folded] { --sidebar: 72px; }
+  [data-console-folded] :is(.console-collapse, .console-nav-label, .console-pins) { display: none; }
+  .console-shell[data-console-folded] .console-brand,
+  [data-console-folded] .console-profile summary,
+  [data-console-folded] .console-routes .side-item { justify-content: center; padding-inline: 0; }
+  [data-console-folded] .console-brand img { margin: 0; }
+  [data-console-folded] .console-nav-group + .console-nav-group { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 17px; }
+}
+@media (max-width: 1000px) {
+  .console-space { margin-left: 0; }
+  .console-sidebar { position: static; width: 100%; }
+  .console-shell[data-console-ready] .console-sidebar { position: fixed; width: 232px; }
+  .console-shell[data-console-ready]:not([data-console-open-rail]) .console-sidebar { visibility: hidden; }
+  .console-shell[data-console-open-rail] { overflow: hidden; }
+  .console-backdrop { position: fixed; inset: 0; background: #05060ab0; z-index: 9; }
+}
+@media (max-width: 800px) {
+  .console-shell .console-search { width: 34px; justify-content: center; padding: 0; border: 0; background: none; }
+  .console-search span, .console-search kbd { display: none; }
+  .console-search .console-icon { width: 18px; }
+}
+@media (max-width: 660px) {
+  body.console-shell { --bar: 55px; --gutter: 18px; --gap: 12px; --radius: 12px; }
+  .console-location, .console-tools { gap: 5px; }
+  .console-parent { display: none; }
+}
+@media (max-width: 374px) {
+  body.console-shell { --gutter: 12px; }
+}
+body.console-shell .console-brand { padding: 0 23px; font-size: 1.56rem; }
+body.console-shell[data-console-folded] .console-brand { padding-inline: 0; }
+.top.console-bar { flex-wrap: nowrap; }
+body.console-shell .console-brand:has(.alpha-marker) { padding-inline: 16px; gap: 6px; }
+@media (min-width: 1001px) {
+  body.console-shell[data-console-folded] .console-brand .alpha-marker { display: none; }
+}

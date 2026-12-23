@@ -10,6 +10,7 @@ use uuid::Uuid;
 /// Who is looking, and what the page chrome needs.
 #[derive(Debug, Clone)]
 pub struct PageCtx {
+    pub user_id: Uuid,
     pub user_name: String,
     pub role: &'static str,
     pub csrf: String,
@@ -317,6 +318,9 @@ pub struct DeviceDetail {
     pub inventory: Option<InventoryView>,
     pub credential: Option<CredentialView>,
     pub recent_jobs: Vec<JobRow>,
+    /// Populated only by the console after the activity permission check.
+    #[serde(skip)]
+    pub recent_activity: Vec<DeviceActivityEvent>,
     /// Remote-access provider status for this device (see docs/decisions/ADR-0006).
     pub remote_access: String,
     pub notes: String,
@@ -348,6 +352,7 @@ pub struct InventorySample {
     pub disk_used: Vec<(String, u8)>,
 }
 
+#[derive(Debug, Clone)]
 pub struct DeviceActivityEvent {
     pub at: OffsetDateTime,
     pub action: String,
@@ -359,7 +364,7 @@ pub struct DeviceActivityEvent {
     pub version_report: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct NativeDesktopActivity {
     pub attempt_id: Uuid,
     pub desktop: flyw8t_domain::desktop::PhysicalDesktop,

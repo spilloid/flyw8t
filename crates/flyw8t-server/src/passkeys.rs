@@ -34,7 +34,7 @@ const CEREMONY: Duration = Duration::from_secs(5 * 60);
 /// Credentials one user may register.
 const MAX_PER_USER: i64 = 10;
 /// CSP for the ceremony pages: the console's policy plus same-origin script (the WebAuthn calls).
-const CEREMONY_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; \
+const CEREMONY_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; manifest-src 'self'; \
      form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 fn rp(state: &Shared) -> AppResult<(String, String)> {
