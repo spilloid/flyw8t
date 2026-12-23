@@ -332,6 +332,48 @@ pub struct DeviceDetail {
     pub fields: Vec<ResolvedField>,
     #[serde(skip)]
     pub agent_update_policy: AgentUpdatePolicy,
+    #[serde(skip)]
+    pub desktop_policy: Option<DesktopPolicyView>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopPolicySource {
+    Company,
+    Default,
+    Workstation,
+}
+
+impl DesktopPolicySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Company => "Company policy",
+            Self::Default => "Default policy",
+            Self::Workstation => "Workstation preference",
+        }
+    }
+
+    pub fn mode_label(self) -> &'static str {
+        match self {
+            Self::Company | Self::Default => "Ask first",
+            Self::Workstation => "Notify with Stop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopPolicyView {
+    pub source: DesktopPolicySource,
+    pub revision: i64,
+    pub applied: bool,
+    pub endpoint_opted_in: bool,
+    pub can_edit: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OrganizationDesktopPolicy {
+    pub approval_required: bool,
+    pub revision: i64,
+    pub can_edit: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

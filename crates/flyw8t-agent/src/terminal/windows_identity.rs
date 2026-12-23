@@ -21,8 +21,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-#[derive(PartialEq, Eq)]
-pub(super) struct Identity {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Identity {
     sid: String,
     logon: (i32, u32),
     pub logon_sid: String,
@@ -38,7 +38,7 @@ impl Drop for LocalAllocation {
     }
 }
 
-pub(super) fn active_console() -> Result<(OwnedHandle, Identity)> {
+pub(crate) fn active_console() -> Result<(OwnedHandle, Identity)> {
     // SAFETY: WTSGetActiveConsoleSessionId takes no arguments.
     let session = unsafe { WTSGetActiveConsoleSessionId() };
     require_unlocked_console(session)?;
@@ -88,7 +88,7 @@ pub(super) fn console_logon_lost(expected: &Identity) -> bool {
     false
 }
 
-pub(super) fn require_unlocked_console(session: u32) -> Result<()> {
+pub(crate) fn require_unlocked_console(session: u32) -> Result<()> {
     ensure!(
         session != 0
             && session != u32::MAX
@@ -145,7 +145,7 @@ fn wts_value<T: Copy>(session: u32, class: WTS_INFO_CLASS) -> Result<T> {
     Ok(unsafe { read_unaligned(buffer.0.cast::<T>()) })
 }
 
-pub(super) fn current_identity() -> Result<Identity> {
+pub(crate) fn current_identity() -> Result<Identity> {
     // SAFETY: the current-process pseudo-handle remains valid for the call.
     process_identity(unsafe { GetCurrentProcess() })
 }

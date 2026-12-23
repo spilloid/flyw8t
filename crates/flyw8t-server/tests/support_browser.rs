@@ -16,6 +16,8 @@ mod alpha_acceptance;
 #[path = "support_browser/alpha_provider.rs"]
 mod alpha_provider;
 mod common;
+#[path = "support_browser/desktop_admission.rs"]
+mod desktop_admission;
 #[cfg(feature = "desktop-pilot")]
 #[path = "support_browser/desktop_pilot.rs"]
 mod desktop_pilot;
@@ -35,6 +37,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
+
+// One 64×48 solid-blue H.264 keyframe generated with FFmpeg's color source and libx264,
+// baseline level 3.1, with SEI removed. Contains no captured screen data.
+#[cfg(any(target_os = "linux", feature = "native-media-test"))]
+const BLUE_FRAME: &str = "000000016742c01fda11ec0440000003004000000423c60ca80000000168ce0fc80000016588843a118a00023171c00043ca38000805c9c9c9d75d75d75d75e0";
 
 struct Cdp {
     ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
@@ -140,7 +147,15 @@ impl Cdp {
                 return;
             }
             if tokio::time::Instant::now() > deadline {
-                let state = self.eval(session, "JSON.stringify({url: location.href, state: document.getElementById('state')?.textContent, error: document.getElementById('error')?.textContent, data: document.getElementById('support')?.dataset.state, body: document.body?.innerText.slice(0, 300)})").await;
+                let state = self.eval(session, r#"
+                    JSON.stringify({
+                        page: location.pathname.split('/')[1],
+                        errorVisible: Boolean(document.querySelector('.flash.bad, #error:not(:empty)')),
+                        support: document.getElementById('support')?.dataset.state,
+                        passkeyForm: Boolean(document.getElementById('webauthn')),
+                        desktop: document.getElementById('desktop-alpha')?.dataset.state,
+                    })
+                "#).await;
                 panic!("timed out waiting for {what}: {state}");
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

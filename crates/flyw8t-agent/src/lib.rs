@@ -7,6 +7,11 @@
 pub mod collect;
 pub mod config;
 pub mod connection;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod desktop_live;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod desktop_media;
+pub mod desktop_policy;
 pub mod desktop_receipts;
 pub mod executor;
 pub mod identity;

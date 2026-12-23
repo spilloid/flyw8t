@@ -1,6 +1,7 @@
 //! Wire identity and lifecycle evidence for an already approved desktop session.
 //! No receipt grants access or identifies the sending endpoint.
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const CAP_DESKTOP_RECEIPTS: &str = "desktop.receipts.v1";
@@ -30,6 +31,36 @@ pub struct Binding {
     pub desktop_incarnation: Uuid,
     pub capability: Capability,
     pub peer_sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentMode {
+    AskFirst,
+    NotifyWithStop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppliedPolicy {
+    pub revision: i64,
+    pub mode: ConsentMode,
+}
+
+/// Issued for one attempt on its authenticated enrollment connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsentGrant {
+    pub organization_id: Uuid,
+    pub device_id: Uuid,
+    pub binding: Binding,
+    pub policy: AppliedPolicy,
+    /// Deadline for admitting the attempt and establishing local permission.
+    #[serde(with = "time::serde::rfc3339")]
+    pub start_before: OffsetDateTime,
+    /// Deadline for ongoing media and input, including an already admitted attempt.
+    #[serde(with = "time::serde::rfc3339")]
+    pub active_until: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,5 +147,49 @@ pub struct PilotFrame {
 impl std::fmt::Debug for PilotFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PilotFrame([redacted])")
+    }
+}
+
+/// Negotiated on the authenticated device socket. Older agents receive no new commands.
+pub const CAP_DESKTOP_LIVE: &str = "desktop.signed_in.v1";
+pub const MAX_DESKTOP_FRAME: usize = 700 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopStatus {
+    pub policy: AppliedPolicy,
+    pub opted_in: bool,
+    /// Opaque active session incarnations. No user names or Windows identifiers.
+    pub targets: Vec<Uuid>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopInput {
+    Key { code: String, down: bool },
+    Pointer { x: u16, y: u16, buttons: u8 },
+    Wheel { delta: i16 },
+    Release,
+    Stop,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DesktopEvent {
+    Declined,
+    Unavailable,
+    Timeout,
+    Frame { annex_b: String },
+}
+
+// Protocol envelopes implement Debug. Never include keyboard or picture data.
+impl std::fmt::Debug for DesktopInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DesktopInput(redacted)")
+    }
+}
+impl std::fmt::Debug for DesktopEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DesktopEvent(redacted)")
     }
 }

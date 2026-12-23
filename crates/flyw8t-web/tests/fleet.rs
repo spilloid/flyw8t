@@ -3,8 +3,8 @@
 
 use flyw8t_web::model::*;
 use flyw8t_web::{
-    device_page, devices_page, organization_page, overview_page, physical_console_result,
-    PhysicalConsoleCheck,
+    device_page, device_page_with_desktop_status, devices_page, organization_page, overview_page,
+    physical_console_result, PhysicalConsoleCheck,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -101,6 +101,7 @@ fn windows_device(connection: Connection) -> DeviceDetail {
             organization_enabled: true,
             device_opted_out: false,
         },
+        desktop_policy: None,
     }
 }
 
@@ -207,7 +208,10 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
         true,
     );
     assert!(live_html.contains("Connected · live") && live_html.contains("24 min ago"));
-    assert!(live_html.contains("Refresh pending") && live_html.contains("content=\"3\""));
+    assert!(
+        live_html.contains("Refresh pending")
+            && live_html.contains(r#"data-refresh-pending="true""#)
+    );
     assert!(live_html.contains("Disk D:") && !live_html.contains("metric-history"));
     assert_eq!(live_html.matches("class=\"device-event\"").count(), 5);
     let feed = live_html
@@ -647,14 +651,14 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
     };
     let version = env!("CARGO_PKG_VERSION");
     let release = format!("https://github.com/spilloid/flyw8t/releases/download/v{version}/");
-    let normal = organization_page(&ctx(), org.clone(), vec![], None, vec![]);
+    let normal = organization_page(&ctx(), org.clone(), vec![], None, vec![], None);
     assert!(normal.contains(&format!(
         "{release}flyw8t-agent-v{version}-x86_64-pc-windows-msvc.exe"
     )));
     assert!(normal.contains(&format!("{release}SHA256SUMS")));
     assert!(normal.contains("/static/console.js"));
     assert!(!normal.contains(flyw8t_web::ENROLLMENT_COPY_JS));
-    let html = organization_page(&ctx(), org, vec![], Some(revealed), vec![]);
+    let html = organization_page(&ctx(), org, vec![], Some(revealed), vec![], None);
     assert!(html.contains("Write-Output 'before &lt;/textarea>&lt;b> after'"));
     assert!(!html.contains("</textarea><b>"));
     assert!(html.contains(r#"value="fw8e_abc""#));
@@ -669,38 +673,48 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
     assert!(html.contains(r".\Install-Flyw8t.ps1"));
 }
 
-#[cfg(feature = "desktop-pilot")]
 #[test]
-fn flywat_only_exposes_the_viewer_during_a_lab_window() {
+fn enrolled_desktop_header_reports_permissions_policy_and_agent_availability() {
+    let mut d = windows_device(connected());
+    d.desktop_policy = Some(DesktopPolicyView {
+        source: DesktopPolicySource::Company,
+        applied: true,
+        endpoint_opted_in: false,
+        can_edit: true,
+        revision: 0,
+    });
     let mut context = ctx();
     context.is_alpha = true;
-    let device = windows_device(connected());
-    let idle = device_page(&context, device.clone(), &[], false);
-    assert!(idle.contains("No active lab window"));
-    assert!(idle.contains("ALPHA"));
-    assert!(!idle.contains("/static/desktop-alpha.js"));
-    assert!(!idle.contains("data-endpoint="));
-    for control in [false, true] {
-        let html = flyw8t_web::device_page_with_desktop_alpha(
-            &context,
-            device.clone(),
-            &[],
-            false,
-            control,
-        );
-        assert!(html.contains("/static/desktop-alpha.js"));
-        assert!(html.contains("Confirm with your passkey"));
-        assert_eq!(html.matches(r#"id="desktop-alpha-view""#).count(), 1);
-        let marker = r#"id="desktop-alpha-control""#;
-        assert_eq!(html.matches(marker).count(), 1);
-        let button = html
-            .split_once(marker)
-            .unwrap()
-            .1
-            .split_once('>')
-            .unwrap()
-            .0;
-        assert_eq!(button.contains("hidden"), !control);
-        assert!(button.contains("disabled"));
-    }
+    context.can_control = false;
+    let device = d.row.id;
+    let html = device_page(&context, d.clone(), &[], false);
+    let (_, body) = html
+        .split_once(r#"id="device-connection-options""#)
+        .unwrap();
+    let (header, _) = body.split_once("</header>").unwrap();
+    assert!(html.contains("ALPHA"));
+    assert!(header.contains("Ask first"));
+    assert!(header.contains("Applied by the agent"));
+    assert!(header.contains("Control permission is required to request control"));
+    assert!(header.contains("Request control</button>"));
+    assert!(header.contains("View only</button>"));
+    assert!(html.contains(&format!(r#"data-endpoint="/api/devices/{device}/desktop""#)));
+    assert!(html.contains(r#"data-available="true""#));
+    assert!(html.contains(r#"data-can-control="false""#));
+
+    let unavailable = "The Windows agent does not support browser desktop access.";
+    let html = device_page_with_desktop_status(&context, d.clone(), &[], false, Some(unavailable));
+    assert!(html.contains(unavailable));
+    assert!(html.contains(r#"data-available="false""#));
+
+    let policy = d.desktop_policy.as_mut().unwrap();
+    policy.source = DesktopPolicySource::Workstation;
+    policy.endpoint_opted_in = true;
+    let html = device_page(&context, d.clone(), &[], false);
+    assert!(html.contains("Notify with Stop · Workstation preference"));
+    context.is_admin = false;
+    let html = device_page(&context, d, &[], false);
+    assert!(
+        html.contains("Ask first · This workstation allows unattended access for administrators")
+    );
 }

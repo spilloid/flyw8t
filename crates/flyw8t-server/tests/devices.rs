@@ -235,6 +235,9 @@ async fn device_changes_respect_organization_scope_and_role() {
     ]
     .map(|label| allowed.body.find(label).unwrap());
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(allowed
+        .body
+        .contains("Windows desktop is unavailable while this device is offline"));
     let hidden = tech.get(&server, &format!("/devices/{}", b[0])).await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);
     assert!(!hidden.body.contains("flyw8t://"));

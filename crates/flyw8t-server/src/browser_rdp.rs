@@ -43,17 +43,22 @@ pub(crate) fn allow_form_redirect(state: &Shared, response: &mut Response) -> an
         // Chromium applies form-action to the destination of a POST redirect.
         // Only the device detail with an RDP action needs this gateway origin.
         let destination = gateway.origin().ascii_serialization();
-        let csp = crate::CONSOLE_CSP.replacen(
+        let base = match response.headers().get(header::CONTENT_SECURITY_POLICY) {
+            Some(policy) => policy.to_str()?.to_owned(),
+            None => format!(
+                "{}; connect-src 'self'; script-src '{}'",
+                crate::CONSOLE_CSP,
+                *flyw8t_web::CONSOLE_INTEGRITY
+            ),
+        };
+        let csp = base.replacen(
             "form-action 'self'",
             &format!("form-action 'self' {destination}"),
             1,
         );
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_str(&format!(
-                "{csp}; connect-src 'self'; script-src '{}'",
-                *flyw8t_web::CONSOLE_INTEGRITY
-            ))?,
+            HeaderValue::from_str(&csp)?,
         );
     }
     Ok(())

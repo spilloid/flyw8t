@@ -109,7 +109,7 @@ async fn logoff_evidence_is_fresh_and_matches_the_attended_session() {
 const PARTICIPANT_FAILURE: u32 = 0x3d00_0000;
 
 #[repr(u8)]
-enum ParticipantStage {
+pub(crate) enum ParticipantStage {
     Runtime = 1,
     Desktop,
     OpenPipe,
@@ -362,13 +362,13 @@ impl Drop for AttendedConsole {
     }
 }
 
-struct Child {
+pub(crate) struct Child {
     handle: OwnedHandle,
     pid: u32,
 }
 
 impl Child {
-    fn exited(&self) -> bool {
+    pub(crate) fn exited(&self) -> bool {
         // SAFETY: this is the live handle to the specific launched participant.
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
@@ -424,18 +424,21 @@ impl Processes {
     }
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
 }
 
 pub(crate) fn signed_in_available() -> bool {
+    installed_participant_available() && super::windows_console::supported()
+}
+
+pub(crate) fn installed_participant_available() -> bool {
     use flyw8t_protocol::script::WindowsExecutionAccount;
 
     crate::runner::current_windows_execution_account() == Some(WindowsExecutionAccount::LocalSystem)
         && windows_identity::process_session(std::process::id()).is_ok_and(|session| session == 0)
-        && super::windows_console::supported()
         && installed_image().is_ok()
 }
 
@@ -445,14 +448,14 @@ fn installed_image() -> Result<std::path::PathBuf> {
     let path = instance.install_path()?;
     ensure!(
         std::env::current_exe()?.canonicalize()? == path.canonicalize()?,
-        "attended PowerShell requires the installed agent image"
+        "the participant requires the installed agent image"
     );
     Ok(path)
 }
 
 type Pipe<T> = Framed<T, LengthDelimitedCodec>;
 
-fn frame<T: AsyncRead + AsyncWrite>(pipe: T) -> Pipe<T> {
+pub(crate) fn frame<T: AsyncRead + AsyncWrite>(pipe: T) -> Pipe<T> {
     Framed::new(
         pipe,
         LengthDelimitedCodec::builder()
@@ -461,7 +464,7 @@ fn frame<T: AsyncRead + AsyncWrite>(pipe: T) -> Pipe<T> {
     )
 }
 
-async fn send<T: AsyncRead + AsyncWrite + Unpin, V: Serialize>(
+pub(crate) async fn send<T: AsyncRead + AsyncWrite + Unpin, V: Serialize>(
     pipe: &mut Pipe<T>,
     message: &V,
 ) -> Result<()> {
@@ -474,7 +477,7 @@ async fn send<T: AsyncRead + AsyncWrite + Unpin, V: Serialize>(
     Ok(())
 }
 
-async fn recv<T: AsyncRead + AsyncWrite + Unpin, V: DeserializeOwned>(
+pub(crate) async fn recv<T: AsyncRead + AsyncWrite + Unpin, V: DeserializeOwned>(
     pipe: &mut Pipe<T>,
 ) -> Result<V> {
     let value = pipe.next().await.ok_or_else(|| {
@@ -500,8 +503,12 @@ async fn serve_participant(
         return Ok(End::Closed);
     }
     let channel = Uuid::new_v4();
-    let pipe = service_pipe(channel, &identity)?;
-    processes.participant = Some(launch_participant(channel, &token)?);
+    let pipe = service_pipe(ParticipantKind::Terminal, channel, &identity)?;
+    processes.participant = Some(launch_participant(
+        ParticipantKind::Terminal,
+        channel,
+        &token,
+    )?);
     drop(token);
     tokio::select! {
         biased;
@@ -705,8 +712,30 @@ fn same_console(identity: &Identity) -> bool {
     active_console().is_ok_and(|(_, active)| active == *identity)
 }
 
-fn pipe_name(channel: Uuid) -> String {
-    format!(r"\\.\pipe\flyw8t-terminal-{channel}")
+#[derive(Clone, Copy)]
+pub(crate) enum ParticipantKind {
+    Terminal,
+    #[cfg(target_arch = "x86_64")]
+    Desktop,
+}
+
+impl ParticipantKind {
+    fn pipe_name(self, channel: Uuid) -> String {
+        let purpose = match self {
+            Self::Terminal => "terminal",
+            #[cfg(target_arch = "x86_64")]
+            Self::Desktop => "desktop",
+        };
+        format!(r"\\.\pipe\flyw8t-{purpose}-{channel}")
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Terminal => "--terminal-participant",
+            #[cfg(target_arch = "x86_64")]
+            Self::Desktop => "--desktop-participant",
+        }
+    }
 }
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -739,7 +768,11 @@ fn attributes(descriptor: &LocalAllocation) -> SECURITY_ATTRIBUTES {
     }
 }
 
-fn service_pipe(channel: Uuid, identity: &Identity) -> Result<NamedPipeServer> {
+pub(crate) fn service_pipe(
+    kind: ParticipantKind,
+    channel: Uuid,
+    identity: &Identity,
+) -> Result<NamedPipeServer> {
     let access =
         READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA;
     let sd = descriptor(&format!(
@@ -754,14 +787,18 @@ fn service_pipe(channel: Uuid, identity: &Identity) -> Result<NamedPipeServer> {
             .max_instances(1)
             .reject_remote_clients(true)
             .create_with_security_attributes_raw(
-                pipe_name(channel),
+                kind.pipe_name(channel),
                 (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
             )?
     };
     Ok(pipe)
 }
 
-fn launch_participant(channel: Uuid, token: &OwnedHandle) -> Result<Child> {
+pub(crate) fn launch_participant(
+    kind: ParticipantKind,
+    channel: Uuid,
+    token: &OwnedHandle,
+) -> Result<Child> {
     let installed = installed_image()?;
     let image_folder = installed
         .parent()
@@ -769,8 +806,9 @@ fn launch_participant(channel: Uuid, token: &OwnedHandle) -> Result<Child> {
     crate::winsec::check_tree(image_folder, true)?;
     let application = wide(installed.as_os_str());
     let mut arguments = wide(format!(
-        "\"{}\" --terminal-participant {channel} {}",
+        "\"{}\" {} {channel} {}",
         installed.display(),
+        kind.flag(),
         std::process::id(),
     ));
     let cwd = wide(image_folder);
@@ -824,7 +862,11 @@ fn launch_participant(channel: Uuid, token: &OwnedHandle) -> Result<Child> {
     })
 }
 
-fn verify_pipe_client(pipe: &NamedPipeServer, child: &Child, expected: &Identity) -> Result<()> {
+pub(crate) fn verify_pipe_client(
+    pipe: &NamedPipeServer,
+    child: &Child,
+    expected: &Identity,
+) -> Result<()> {
     let mut pid = 0;
     // SAFETY: valid connected pipe and a writable output slot.
     ensure!(
@@ -860,7 +902,8 @@ fn verify_shell(pid: u32, expected: &Identity) -> Result<OwnedHandle> {
     Ok(process)
 }
 
-fn connect_participant(
+pub(crate) fn connect_participant(
+    kind: ParticipantKind,
     channel: Uuid,
     service_pid: u32,
     stage: &mut ParticipantStage,
@@ -870,7 +913,7 @@ fn connect_participant(
         !channel.is_nil() && service_pid != 0,
         "invalid participant link"
     );
-    let name = wide(pipe_name(channel));
+    let name = wide(kind.pipe_name(channel));
     // SAFETY: name is NUL-terminated. Request only data and ownership-query access, with
     // identification-only QoS. The employee's process cannot create pipe instances.
     let pipe = unsafe {
@@ -966,7 +1009,12 @@ async fn participant(channel: Uuid, service_pid: u32, stage: &mut ParticipantSta
     *stage = ParticipantStage::Desktop;
     let expected = current_identity()?;
     require_unlocked_console(expected.session)?;
-    let mut pipe = frame(connect_participant(channel, service_pid, stage)?);
+    let mut pipe = frame(connect_participant(
+        ParticipantKind::Terminal,
+        channel,
+        service_pid,
+        stage,
+    )?);
     *stage = ParticipantStage::ReceiveOffer;
     let Instruction::Offer { requested_by } = time::timeout(IO_TIMEOUT, recv(&mut pipe)).await??
     else {

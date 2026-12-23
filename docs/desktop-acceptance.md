@@ -1,6 +1,20 @@
 # Windows console acceptance ledger
 
-[Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The pilot uses a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. No published or installed product has this lab capability enabled.
+[Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The pilot uses a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The old hypervisor adapter is excluded from the native Flywat image.
+
+## VM 107 signed-in native desktop, 2026-12-23
+
+**Passed on the isolated test server.** Chromium on 10t7 used the device page and a software passkey. A second enrolled Windows service on FLYWAT-ALPHA used an unsigned x64 development build with SHA-256 `e0152f66627d8be7ae43a9b062a0282a154d4615b430304ce1c2137b9fb7a4df`. The Windows session was already signed in. The test had a separate database, enrollment and TLS listener. The operator added a shared LAN adapter. The Proxmox console bridge stayed disconnected. The Windows agent supplied display and input.
+
+| Check | Evidence |
+| --- | --- |
+| Workstation policy | Endpoint opt-in plus an administrator policy change allowed a visible notice with Stop and no local approval prompt. The test reverted its policy to Ask first. Both changes were audited. |
+| Separate browser | First visible frames arrived after 1,866 ms in view-only, 2,641 ms on control and 2,433 ms on reconnect. These are launch times including authentication, not input latency. |
+| Expired sudo | The browser prompted before opening the control socket, verified the software passkey, returned to the device and resumed control once. |
+| Interaction | The browser clicked the editor and typed “The factory is still running.” at 35 ms per key event. The operator confirmed the exact sentence and period in Notepad and its survival after reconnect. One paced trial does not establish burst reliability. |
+| Local Stop | The operator pressed Stop. The viewer closed, cleared frames and disabled control. The fixture verified start and end receipts including `local_stop`, no unknown outcomes and zero support invitations. |
+
+This trial does not establish hosted passkey acceptance, native pre-login, lock recovery, UAC, physical Windows support or release readiness. Simulated media and the VM 104 hypervisor run are separate evidence.
 
 ## Evidence by environment
 

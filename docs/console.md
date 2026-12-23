@@ -4,7 +4,9 @@ Open **Devices** and choose a workstation. Its badge shows whether the agent is 
 
 ## Work from the device page
 
-- **Request control** and **View only** are limited to the selected lab PC during an operator-approved Flywat window. Follow the passkey link before opening the viewer. When the window closes, reload to see the current status. **Join Session** in the overflow menu opens attended support separately.
+- Choose **Request control** or **View only** for the signed-in Windows desktop. If elevated access expires, confirm your passkey to resume the requested action. Each connection lasts up to five minutes. **Reconnect** checks permission again. The Windows user can choose **Stop** at any time.
+- **Ask first** is the default. For an approved workstation, an administrator can select **Manage → Remote desktop → Allow unattended access → Save policy**. The endpoint must also opt in locally for that enrollment. An organization requirement for approval takes precedence. Only authorized administrators can skip the local prompt. The connection notice stays visible. Clear the checkbox and save to restore **Ask first**.
+- **Join Session** in the overflow menu opens attended support separately.
 - **Terminal** checks the endpoint policy. **Run script** opens the script selection and preview flow. RDP has a separate warning in the overflow menu because it can lock the local screen.
 - Open a memory or disk chart to inspect its individual readings. A single reading has no trend. Uptime reflects the report time. The current inventory does not supply CPU utilization, a signed-in user or a dedicated Windows build number.
 - Use **Inventory** for reported device details, **Jobs** for individual outcomes and **Activity** for the full timeline when permitted. **Manage** contains device settings and the separate revocation and retirement confirmations.

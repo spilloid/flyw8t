@@ -769,3 +769,55 @@ mod tests {
         ));
     }
 }
+
+#[cfg(all(windows, feature = "h264"))]
+mod encoder_formats;
+#[cfg(all(windows, feature = "h264"))]
+mod windows_encoder;
+#[cfg(all(windows, feature = "h264"))]
+/// Bounded Media Foundation encoder. The caller owns consent, capture and transport.
+pub struct H264(windows_encoder::Encoder);
+
+#[cfg(all(windows, feature = "h264"))]
+impl H264 {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        Ok(Self(windows_encoder::Encoder::new(
+            encoder_formats::Nv12Layout::new(width, height)?,
+        )?))
+    }
+    pub fn encode(&mut self, bgra: &[u8]) -> Result<Vec<(bool, Vec<u8>)>> {
+        Ok(self
+            .0
+            .encode_bgra(bgra)?
+            .into_iter()
+            .map(|unit| (unit.keyframe, unit.bytes))
+            .collect())
+    }
+}
+
+#[cfg(all(windows, test, feature = "h264"))]
+#[test]
+#[ignore = "requires Microsoft Media Foundation on a Windows workstation"]
+fn continuous_desktop_encoder_starts_each_stream_with_parameters() -> Result<()> {
+    let mut pixels = [32_u8, 64, 128, 255].repeat(1280 * 720);
+    for _ in 0..2 {
+        let mut encoder = H264::new(1280, 720)?;
+        let mut receiver = encoder_formats::AnnexBOutput::default();
+        let mut frames = 0;
+        for i in 0..24 {
+            pixels[(i * 4096)..((i + 1) * 4096)].fill(i as u8 * 10);
+            for (key, unit) in encoder.encode(&pixels)? {
+                assert!(frames != 0 || key);
+                assert!(unit.len() <= 512 * 1024);
+                let decoded = receiver.access_unit(&unit)?.expect("expected picture");
+                assert_eq!(decoded.keyframe, key);
+                frames += 1;
+            }
+        }
+        assert!(
+            frames >= 16,
+            "encoder stalled or buffered too many pictures"
+        );
+    }
+    Ok(())
+}

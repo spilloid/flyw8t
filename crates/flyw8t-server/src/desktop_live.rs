@@ -1,0 +1,272 @@
+//! Browser relay for an enrolled, signed-in console. The authenticated gateway owns
+//! the route. A browser can neither supply an endpoint grant nor report its outcome.
+use crate::auth::Principal;
+use crate::desktop_admission::{recheck, Request};
+use crate::{desktop_receipts, Shared};
+use axum::extract::ws::{Message, WebSocket};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use flyw8t_domain::desktop::{Attempt, Endpoint, State};
+use flyw8t_protocol::desktop::{
+    Binding, Capability, ConsentGrant, DesktopEvent, DesktopInput, EndReason, PhysicalDesktop,
+    Technician, MAX_DESKTOP_FRAME,
+};
+use flyw8t_protocol::ServerMsg;
+use serde_json::json;
+use std::time::Duration;
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{timeout, Instant, MissedTickBehavior};
+use uuid::Uuid;
+
+const IO: Duration = Duration::from_secs(2);
+const START: Duration = Duration::from_secs(60);
+const ACTIVE: Duration = Duration::from_secs(300);
+
+async fn send(ws: &mut WebSocket, message: Message) -> bool {
+    matches!(timeout(IO, ws.send(message)).await, Ok(Ok(())))
+}
+pub(crate) async fn ended(ws: &mut WebSocket, reason: &str) {
+    send(
+        ws,
+        Message::Text(json!({"type":"ended","reason":reason}).to_string().into()),
+    )
+    .await;
+    send(ws, Message::Close(None)).await;
+}
+
+struct Live {
+    state: Shared,
+    viewer: Principal,
+    request: Request,
+    binding: Binding,
+    start: Instant,
+    stop_sent: bool,
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        if !self.stop_sent {
+            self.input(DesktopInput::Stop);
+        }
+    }
+}
+
+pub(crate) async fn run(
+    mut ws: WebSocket,
+    state: Shared,
+    viewer: Principal,
+    r: Request,
+    ticket: Uuid,
+) {
+    let now = OffsetDateTime::now_utc();
+    let binding = Binding {
+        attempt_id: Uuid::new_v4(),
+        technician: Technician {
+            user_id: viewer.user_id,
+            browser_session_id: r.session,
+        },
+        desktop: PhysicalDesktop::SignedIn,
+        desktop_incarnation: r.target,
+        capability: if r.control {
+            Capability::ControlInput
+        } else {
+            Capability::ViewScreen
+        },
+        // The peer for this relay is the authenticated browser which spent this ticket.
+        peer_sha256: crate::auth::digest(&ticket.to_string())
+            .try_into()
+            .expect("SHA-256"),
+    };
+    let attempt = Attempt {
+        endpoint: Endpoint {
+            organization_id: r.organization,
+            device_id: r.device,
+            connection_id: r.connection,
+        },
+        binding,
+        start_before: now + START,
+    };
+    let mut policy = r.policy.applied();
+    if viewer.role != flyw8t_domain::Role::Admin {
+        policy.mode = flyw8t_protocol::desktop::ConsentMode::AskFirst;
+    }
+    let grant = ConsentGrant {
+        organization_id: r.organization,
+        device_id: r.device,
+        binding,
+        policy,
+        start_before: attempt.start_before,
+        active_until: now + ACTIVE,
+    };
+    let mut live = Live {
+        state,
+        viewer,
+        request: r,
+        binding,
+        start: Instant::now(),
+        stop_sent: false,
+    };
+    let Ok(Ok(mut evidence)) = timeout(
+        IO,
+        desktop_receipts::reserve_live(&live.state, attempt, &live.viewer),
+    )
+    .await
+    else {
+        ended(&mut ws, "unavailable").await;
+        return;
+    };
+    let Some(mut rx) = live
+        .state
+        .registry
+        .desktop_stream(r.device, r.connection, binding)
+    else {
+        ended(&mut ws, "unavailable").await;
+        return;
+    };
+    if let Err(reason) = recheck(&live.state, &live.viewer, r, true).await {
+        ended(&mut ws, reason).await;
+        return;
+    }
+    let open = ServerMsg::DesktopOpen {
+        grant: Box::new(grant),
+        technician: live.viewer.email.clone(),
+    };
+    if !live.state.registry.send_on(r.device, r.connection, open) {
+        ended(&mut ws, "unavailable").await;
+        return;
+    }
+    let reason = live.relay(&mut ws, &mut rx, &mut evidence).await;
+    live.stop_sent = live.input(DesktopInput::Stop);
+    ended(&mut ws, reason).await;
+    // A Stop request is not evidence of endpoint cleanup. Leave unknown outcomes
+    // to the durable observer if the device never acknowledges the stop.
+    if matches!(*evidence.borrow(), State::Started | State::Stopping) {
+        let _ = timeout(
+            Duration::from_secs(5),
+            evidence.wait_for(|s| matches!(s, State::Ended(_) | State::OutcomeUnknown)),
+        )
+        .await;
+    }
+}
+
+impl Live {
+    fn input(&self, input: DesktopInput) -> bool {
+        self.state.registry.send_on(
+            self.request.device,
+            self.request.connection,
+            ServerMsg::DesktopInput {
+                binding: self.binding,
+                input,
+            },
+        )
+    }
+    async fn relay(
+        &self,
+        ws: &mut WebSocket,
+        rx: &mut mpsc::Receiver<DesktopEvent>,
+        proof: &mut watch::Receiver<State>,
+    ) -> &'static str {
+        let approval = self.viewer.role != flyw8t_domain::Role::Admin
+            || !self.request.policy.allows_unattended();
+        let waiting = json!({"type":"waiting","approval":approval});
+        if !send(ws, Message::Text(waiting.to_string().into())).await {
+            return "closed";
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(750));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let r = self.request;
+        let mut ready = false;
+        loop {
+            if self.state.registry.current_conn(r.device) != Some(r.connection) {
+                return "access_revoked";
+            }
+            let observed = *proof.borrow_and_update();
+            match observed {
+                State::Ended(EndReason::LocalStop) => return "local_stop",
+                State::Ended(EndReason::DesktopChanged) => return "session_changed",
+                State::Ended(_) | State::Stopping | State::OutcomeUnknown => {
+                    return "access_revoked"
+                }
+                _ => {}
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(self.start + ACTIVE) => return "reauthenticate",
+                _ = tokio::time::sleep_until(self.start + START), if !ready => return "timeout",
+                changed = proof.changed() => {
+                    if changed.is_err() { return "unavailable" }
+                }
+                _ = tick.tick() => {
+                    if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
+                        return reason
+                    }
+                    let renew = ServerMsg::DesktopKeepAlive { binding: self.binding };
+                    if !self.state.registry.send_on(r.device, r.connection, renew) {
+                        return "unavailable"
+                    }
+                }
+                event = rx.recv() => {
+                    let frame = match picture(event, proof).await {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return reason,
+                    };
+                    if !ready {
+                        if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
+                            return reason
+                        }
+                        let response = json!({"type":"ready","control":r.control});
+                        if !send(ws, Message::Text(response.to_string().into())).await {
+                            return "closed"
+                        }
+                        ready = true;
+                    }
+                    if *proof.borrow() != State::Started { return "access_revoked" }
+                    if self.start.elapsed() >= ACTIVE { return "reauthenticate" }
+                    if !send(ws, Message::Binary(frame.into())).await { return "closed" }
+                }
+                msg = ws.recv() => {
+                    let text = match msg {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        _ => return "closed",
+                    };
+                    let Ok(input) = serde_json::from_str::<DesktopInput>(&text) else { return "closed" };
+                    if matches!(input, DesktopInput::Stop) { return "closed" }
+                    if !ready || !r.control || *proof.borrow() != State::Started {
+                        return "access_revoked"
+                    }
+                    if !self.input(input) { return "unavailable" }
+                }
+            }
+        }
+    }
+}
+
+async fn picture(
+    event: Option<DesktopEvent>,
+    proof: &mut watch::Receiver<State>,
+) -> Result<Vec<u8>, &'static str> {
+    let annex_b = match event {
+        Some(DesktopEvent::Declined) => return Err("denied"),
+        Some(DesktopEvent::Timeout) => return Err("timeout"),
+        Some(DesktopEvent::Unavailable) | None => return Err("unavailable"),
+        Some(DesktopEvent::Frame { annex_b }) => annex_b,
+    };
+    // The endpoint writes the first picture before reporting that it was sent.
+    // Do not forward it before the matching durable receipt.
+    if *proof.borrow() == State::AwaitingEndpoint
+        && !matches!(timeout(IO, proof.changed()).await, Ok(Ok(())))
+    {
+        return Err("unavailable");
+    }
+    if *proof.borrow() != State::Started || annex_b.len() > MAX_DESKTOP_FRAME.div_ceil(3) * 4 {
+        return Err("unavailable");
+    }
+    let frame = STANDARD.decode(annex_b).map_err(|_| "unavailable")?;
+    if frame.len() > MAX_DESKTOP_FRAME
+        || frame.len() < 5
+        || !(frame.starts_with(&[0, 0, 1]) || frame.starts_with(&[0, 0, 0, 1]))
+    {
+        return Err("unavailable");
+    }
+    Ok(frame)
+}

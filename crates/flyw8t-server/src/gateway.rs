@@ -828,8 +828,8 @@ async fn connected_loop(
         tracing::error!(%device_id, error = %format!("{e:#}"), "initial dispatch failed");
     }
     let idle = Duration::from_secs(u64::from(state.config.heartbeat_secs) * 3);
-    // A healthy agent sends a handful of messages a minute; a burst beyond this is a fault
-    // or an attack, and every message costs a database write.
+    // Include desktop frames in the same bounded inbound traffic budget. Only
+    // lifecycle receipts write desktop evidence to the database.
     let mut window = (tokio::time::Instant::now(), 0u32);
     loop {
         tokio::select! {
@@ -879,7 +879,41 @@ async fn on_message(
     msg: AgentMsg,
 ) -> anyhow::Result<()> {
     match msg {
+        AgentMsg::DesktopStatus { status } => {
+            state
+                .registry
+                .apply_desktop_status(device_id, conn_id, status);
+        }
+        AgentMsg::DesktopEvent { binding, event } => {
+            state
+                .registry
+                .desktop_event(device_id, conn_id, binding, event);
+        }
         AgentMsg::Heartbeat { agent_version, .. } => {
+            if state.registry.has_capability(
+                device_id,
+                conn_id,
+                flyw8t_protocol::desktop::CAP_DESKTOP_LIVE,
+            ) {
+                let organization: Uuid =
+                    sqlx::query_scalar("SELECT organization_id FROM devices WHERE id=$1")
+                        .bind(device_id)
+                        .fetch_one(&state.db)
+                        .await?;
+                if let Some(policy) =
+                    crate::desktop_policy::effective(&state.db, organization, device_id).await?
+                {
+                    state.registry.send_on(
+                        device_id,
+                        conn_id,
+                        ServerMsg::DesktopPolicy {
+                            organization_id: organization,
+                            device_id,
+                            policy: policy.applied(),
+                        },
+                    );
+                }
+            }
             sqlx::query(
                 "UPDATE devices SET last_seen_at = now(), agent_version = $2 WHERE id = $1",
             )

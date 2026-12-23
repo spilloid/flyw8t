@@ -80,7 +80,7 @@ impl Drop for EnrollmentFile {
     }
 }
 
-async fn sign_in(server: &TestServer, password: &str) -> (Browser, SoftKey) {
+pub(super) async fn sign_in(server: &TestServer, password: &str) -> (Browser, SoftKey) {
     // Provision the factor as test data. The password, TOTP and passkey routes still verify
     // each factor and issue the browser session and sudo grant.
     let secret = totp::new_secret();
@@ -132,7 +132,7 @@ async fn sign_in(server: &TestServer, password: &str) -> (Browser, SoftKey) {
     (admin, passkey)
 }
 
-async fn wait_for_windows(
+pub(super) async fn wait_for_windows(
     server: &TestServer,
     organization: Uuid,
     token_hash: &[u8],

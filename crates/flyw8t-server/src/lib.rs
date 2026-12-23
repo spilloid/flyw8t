@@ -17,11 +17,14 @@ pub mod auth;
 mod browser_rdp;
 pub mod client_ip;
 pub mod config;
+mod desktop_admission;
 #[cfg(feature = "desktop-pilot")]
 pub mod desktop_alpha;
 pub mod desktop_audit;
+mod desktop_live;
 #[cfg(feature = "desktop-pilot")]
 pub mod desktop_pilot;
+pub mod desktop_policy;
 pub mod desktop_receipts;
 pub mod devices;
 pub mod directory;
@@ -78,6 +81,7 @@ pub struct AppState {
     pub desktop_pilot: desktop_pilot::Pilot,
     #[cfg(feature = "desktop-pilot")]
     pub desktop_alpha: desktop_alpha::Alpha,
+    desktop_requests: desktop_admission::Requests,
     pub limiter: ratelimit::RateLimiter,
     pub remote_access: Box<dyn remote_access::RemoteAccessProvider>,
     pub support: support::SupportHub,
@@ -117,6 +121,7 @@ pub async fn init(config: Config) -> anyhow::Result<Shared> {
         desktop_pilot: Default::default(),
         #[cfg(feature = "desktop-pilot")]
         desktop_alpha: Default::default(),
+        desktop_requests: Default::default(),
         limiter: Default::default(),
         remote_access: Box::new(remote_access::NotConfigured),
         support: Default::default(),
@@ -180,12 +185,20 @@ pub fn router(state: Shared) -> Router {
             "/api/devices/{id}/desktop-pilot/escape",
             post(desktop_pilot::escape).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
-        .route("/static/desktop-pilot.js", get(web::desktop_pilot_script))
-        .route("/static/desktop-alpha.js", get(web::desktop_alpha_script))
+        .route("/static/desktop-pilot.js", get(web::desktop_pilot_script));
+
+    let routes = routes
         .route(
-            "/api/devices/{id}/desktop-alpha",
-            get(desktop_alpha::socket),
-        );
+            "/organizations/{id}/desktop-policy",
+            post(desktop_policy::organization),
+        )
+        .route("/devices/{id}/desktop-policy", post(desktop_policy::device))
+        .route(
+            "/api/devices/{id}/desktop/admit",
+            post(desktop_admission::admit).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/static/desktop-alpha.js", get(web::desktop_alpha_script))
+        .route("/api/devices/{id}/desktop", get(desktop_admission::socket));
 
     routes
         .merge(scim::routes())

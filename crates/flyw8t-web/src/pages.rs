@@ -1031,7 +1031,7 @@ fn run_forms(
     .into_any()
 }
 
-/// Name, tags, site and notes.
+/// Workstation details and remote desktop policy.
 fn manage_section(ctx: &PageCtx, d: &DeviceDetail) -> impl IntoView {
     if !ctx.can_manage_devices {
         return ().into_any();
@@ -1063,9 +1063,54 @@ fn manage_section(ctx: &PageCtx, d: &DeviceDetail) -> impl IntoView {
         <section class="device-section">
             <h2>"Manage"</h2>
             {edit}
+            {d.desktop_policy.map(|policy| workstation_desktop_policy(ctx, id, policy))}
         </section>
     }
     .into_any()
+}
+
+fn workstation_desktop_policy(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    policy: DesktopPolicyView,
+) -> impl IntoView {
+    let locked = policy.source == DesktopPolicySource::Company;
+    let enabled = policy.source == DesktopPolicySource::Workstation;
+    let agent = if policy.applied {
+        "Applied by the agent."
+    } else {
+        "Waiting for the agent to confirm this policy."
+    };
+    let edit = policy.can_edit.then(|| view! {
+        <form method="post" action=format!("/devices/{id}/desktop-policy") class="inline-form">
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="revision" value=policy.revision.to_string()/>
+            <label><input type="checkbox" name="policy" value="enabled" checked=enabled disabled=locked/>" Allow unattended access"</label>
+            <button type="submit" disabled=locked>"Save policy"</button>
+        </form>
+    });
+    let local = enabled.then(|| {
+        if policy.endpoint_opted_in && policy.applied {
+            view! { <p class="muted small">"Unattended access is enabled on this workstation for authorized administrators."</p> }.into_any()
+        } else {
+            view! {
+                <p class="muted small">"Run this command once in PowerShell as administrator on the workstation."</p>
+                <pre><code>{r#"& "$env:ProgramFiles\flyw8t\flyw8t-agent.exe" desktop-policy enable"#}</code></pre>
+            }.into_any()
+        }
+    });
+    view! {
+        <div id="desktop-policy">
+            <h3>"Remote desktop"</h3>
+            <p>{policy.source.mode_label()}" · "{policy.source.label()}</p>
+            <p class="muted small">{agent}</p>
+            {edit}
+            {locked.then(|| view! {
+                <p class="muted small">"Your company requires the person at the workstation to approve every desktop request."</p>
+            })}
+            {local}
+        </div>
+    }
 }
 
 fn device_agent_update_policy(ctx: &PageCtx, d: &DeviceDetail) -> impl IntoView {
@@ -1684,7 +1729,17 @@ pub fn device_page(
     history: &[InventorySample],
     refreshing: bool,
 ) -> String {
-    render_device_page(ctx, d, history, refreshing, DesktopLab::None)
+    device_page_with_desktop_status(ctx, d, history, refreshing, None)
+}
+
+pub fn device_page_with_desktop_status(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    unavailable: Option<&str>,
+) -> String {
+    render_device_page(ctx, d, history, refreshing, DesktopLab::None, unavailable)
 }
 
 enum DesktopLab {
@@ -1713,6 +1768,7 @@ pub fn device_page_with_desktop_pilot(
         history,
         refreshing,
         DesktopLab::Pilot { allow_escape },
+        None,
     )
 }
 
@@ -1730,26 +1786,36 @@ pub fn device_page_with_desktop_alpha(
         history,
         refreshing,
         DesktopLab::Alpha { allow_control },
+        None,
     )
 }
 
-#[cfg(feature = "desktop-pilot")]
-fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid) -> impl IntoView {
+fn desktop_alpha_section(
+    ctx: &PageCtx,
+    device: uuid::Uuid,
+    available: bool,
+    allow_control: bool,
+    refresh_pending: bool,
+) -> impl IntoView {
     view! {
-        <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title"
-            data-endpoint=format!("/api/devices/{device}/desktop-alpha") data-csrf=ctx.csrf.clone()
+        <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title" hidden=true
+            data-endpoint=format!("/api/devices/{device}/desktop") data-csrf=ctx.csrf.clone()
+            data-device=device.to_string() data-available=available.to_string()
+            data-can-control=allow_control.to_string() data-refresh-pending=refresh_pending.to_string()
             data-state="idle" data-control="false">
             <div class="desktop-alpha-header">
-                <h2 id="desktop-alpha-title">"Windows desktop (lab alpha)"</h2>
-                <p id="desktop-alpha-status" role="status">"Choose how to connect to the lab VM."</p>
+                <h2 id="desktop-alpha-title">"Windows desktop"</h2>
+                <p id="desktop-alpha-status" role="status"></p>
             </div>
-            <p class="muted small">"This temporary session controls the isolated Windows VM. "
-                <a href=format!("/sudo?next=/devices/{device}")>"Confirm with your passkey"</a>
-                " before opening a session. Closing the viewer leaves Windows running."
-            </p>
+            <form id="desktop-alpha-target-form" class="inline-form" hidden=true>
+                <label>"Windows session"<select id="desktop-alpha-target" required=true></select></label>
+                <button class="device-button" type="submit">"Continue"</button>
+            </form>
             <div class="desktop-alpha-actions">
                 <button id="desktop-alpha-reconnect" class="device-button" type="button" hidden=true
                     aria-controls="desktop-alpha-frame">"Reconnect"</button>
+                <button id="desktop-alpha-reauthenticate" class="device-button" type="button" hidden=true
+                    aria-controls="desktop-alpha-frame">"Reauthenticate"</button>
                 <button id="desktop-alpha-close" class="device-button" type="button" hidden=true
                     aria-controls="desktop-alpha-frame">"Close session"</button>
             </div>
@@ -1758,7 +1824,6 @@ fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid) -> impl IntoView {
             </p>
             <canvas id="desktop-alpha-frame" width="0" height="0" tabindex="-1" data-frames="0"
                 role="img" aria-label="Remote Windows desktop" hidden=true></canvas>
-            <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
         </section>
     }
 }
@@ -1769,6 +1834,7 @@ fn render_device_page(
     history: &[InventorySample],
     refreshing: bool,
     _desktop_lab: DesktopLab,
+    desktop_unavailable: Option<&str>,
 ) -> String {
     let now = ctx.now;
     let connected = matches!(d.row.connection, Connection::Connected { .. });
@@ -1831,45 +1897,56 @@ fn render_device_page(
     let title = d.row.name().to_string();
     let manage = manage_section(ctx, &d);
     let direct_tools = desktop_launch_section(ctx, &d);
-    #[cfg(feature = "desktop-pilot")]
-    let armed = matches!(_desktop_lab, DesktopLab::Alpha { .. });
-    #[cfg(feature = "desktop-pilot")]
-    let view_only = matches!(
-        _desktop_lab,
-        DesktopLab::Alpha {
-            allow_control: false
-        }
-    );
-    #[cfg(not(feature = "desktop-pilot"))]
-    let (armed, view_only) = (false, false);
-    #[cfg(feature = "desktop-pilot")]
-    let (desktop_lab, script, page_refresh) = match _desktop_lab {
-        DesktopLab::Alpha { .. } => (
-            Some(desktop_alpha_section(ctx, d.row.id).into_any()),
-            Some("/static/desktop-alpha.js"),
-            false,
-        ),
-        DesktopLab::Pilot { allow_escape } if desktop_pilot_visible(ctx, &d) => (
-            Some(desktop_pilot_section(ctx, d.row.id, allow_escape).into_any()),
-            Some("/static/desktop-pilot.js"),
-            refreshing,
-        ),
-        _ => (None, None, refreshing),
-    };
-    #[cfg(not(feature = "desktop-pilot"))]
-    let (desktop_lab, script, page_refresh) = ((), None, refreshing);
     let windows = d.os_family.eq_ignore_ascii_case("windows");
     let enrolled_desktop = ctx.can_support && windows && !d.row.retired;
-    let desktop_policy =
-        "Flywat lab · Requires an operator-approved test window and a recent passkey confirmation.";
-    let desktop_availability = if !connected {
-        "The device is offline."
-    } else if !armed {
-        "Desktop access is unavailable for this device. No active lab window."
-    } else if view_only {
-        "The active test window permits viewing only."
+    #[cfg(feature = "desktop-pilot")]
+    let (enrolled_desktop, alpha_control, desktop_pilot) = match _desktop_lab {
+        DesktopLab::Alpha { allow_control } => (enrolled_desktop, allow_control, None),
+        DesktopLab::Pilot { allow_escape } if desktop_pilot_visible(ctx, &d) => (
+            false,
+            false,
+            Some(desktop_pilot_section(ctx, d.row.id, allow_escape)),
+        ),
+        _ => (enrolled_desktop, true, None),
+    };
+    #[cfg(not(feature = "desktop-pilot"))]
+    let (alpha_control, desktop_pilot) = (true, None::<()>);
+    let desktop_control = ctx.can_control && alpha_control;
+    let desktop_available = connected && desktop_unavailable.is_none();
+    let script = if enrolled_desktop {
+        Some("/static/desktop-alpha.js")
     } else {
-        "The active test window permits viewing and control."
+        desktop_pilot.as_ref().map(|_| "/static/desktop-pilot.js")
+    };
+    let desktop_policy = d.desktop_policy.map_or_else(
+        || "Desktop policy has not been confirmed by the agent.".to_string(),
+        |policy| {
+            let status = if policy.applied {
+                "Applied by the agent."
+            } else {
+                "Awaiting agent confirmation."
+            };
+            if policy.source == DesktopPolicySource::Workstation && !ctx.is_admin {
+                format!("Ask first · This workstation allows unattended access for administrators. {status}")
+            } else {
+                format!(
+                    "{} · {}. {status}",
+                    policy.source.mode_label(),
+                    policy.source.label()
+                )
+            }
+        },
+    );
+    let desktop_availability = if !connected {
+        "Windows desktop is unavailable while this device is offline.".to_owned()
+    } else if let Some(reason) = desktop_unavailable {
+        reason.to_owned()
+    } else if !ctx.can_control {
+        "View only is available. Control permission is required to request control.".to_owned()
+    } else if !alpha_control {
+        "View only is available. This provider does not allow control.".to_owned()
+    } else {
+        "Online. The Windows session is checked when you connect.".to_owned()
     };
     let run_scripts = ctx.can_run_scripts && windows && !d.row.retired;
     let terminal = (ctx.can_support || ctx.can_control) && windows && !d.row.retired;
@@ -1992,7 +2069,7 @@ fn render_device_page(
                 </div>
                 <div class="device-action-group">
                     {enrolled_desktop.then(|| view! {
-                        <button id="desktop-alpha-control" hidden=view_only class="device-button device-primary" type="button" disabled=true
+                        <button id="desktop-alpha-control" class="device-button device-primary" type="button" disabled=true
                             aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">{icon("MousePointer2")}"Request control"</button>
                         <button id="desktop-alpha-view" class="device-button" type="button" disabled=true
                             aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">{icon("Eye")}"View only"</button>
@@ -2031,7 +2108,10 @@ fn render_device_page(
                     {ctx.can_view_device_activity.then(|| view! { <a href=format!("/devices/{}/activity", d.row.id)>"Activity"</a> })}
                     <a data-device-tab="" href="#device-management">"Manage"</a>
                 </nav>
-                {desktop_lab}
+                {enrolled_desktop.then(|| desktop_alpha_section(
+                    ctx, d.row.id, desktop_available, desktop_control, refreshing && connected,
+                ))}
+                {desktop_pilot}
                 <div id="device-overview" data-device-panel="">
                     {glance}
                     <div class="device-columns">
@@ -2094,7 +2174,7 @@ fn render_device_page(
         &title,
         ctx,
         Nav::Devices,
-        (page_refresh && connected).then_some(3),
+        (refreshing && connected && !enrolled_desktop).then_some(3),
         script,
         body,
     )
@@ -2763,6 +2843,7 @@ pub fn organization_page(
     tokens: Vec<EnrollmentTokenView>,
     revealed: Option<RevealedSecret>,
     fields: Vec<ResolvedField>,
+    desktop_policy: Option<OrganizationDesktopPolicy>,
 ) -> String {
     // A one-time enrollment secret has its own, copy-only script policy.
     let enhance = revealed.is_none();
@@ -2902,6 +2983,7 @@ pub fn organization_page(
                 {enroll_form}
             </section>
         </div>
+        {desktop_policy.map(|policy| organization_desktop_policy(ctx, id, policy))}
         <details id="agent-update-policy" class="card">
             <summary>"Automatic agent updates · "{if update_policy { "Enabled" } else { "Paused" }}</summary>
             <p class="hint">"This policy applies when signed automatic updates are available. Pausing covers the whole organization. Devices keep their own opt-outs."</p>
@@ -2926,6 +3008,34 @@ pub fn organization_page(
         enhance,
         body,
     )
+}
+
+fn organization_desktop_policy(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    policy: OrganizationDesktopPolicy,
+) -> impl IntoView {
+    let edit = policy.can_edit.then(|| view! {
+        <form method="post" action=format!("/organizations/{id}/desktop-policy") class="inline-form">
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="revision" value=policy.revision.to_string()/>
+            <label><input type="checkbox" name="policy" value="enabled" checked=policy.approval_required/>" Require user approval on every workstation"</label>
+            <button type="submit">"Save policy"</button>
+        </form>
+    });
+    view! {
+        <section id="desktop-policy" class="card">
+            <h2>"Remote desktop"</h2>
+            {edit}
+            <p class="hint">{
+                if policy.approval_required {
+                    "Everyone needs the workstation user's permission to view or control the desktop."
+                } else {
+                    "Workstations ask for approval by default. Requiring approval for everyone clears existing unattended access exceptions."
+                }
+            }</p>
+        </section>
+    }
 }
 
 pub fn site_page(ctx: &PageCtx, site: SitePage, fields: Vec<ResolvedField>) -> String {
@@ -3889,11 +3999,22 @@ pub fn passkey_new_page(ctx: &PageCtx, v: PasskeyNewView) -> String {
 /// Sudo mode: confirm a passkey before a change that widens what can run.
 pub fn sudo_page(ctx: &PageCtx, v: SudoView) -> String {
     let next = v.next.clone();
+    let desktop = next.starts_with("/devices/") && next.ends_with("#desktop-resume");
+    let back = if desktop {
+        next.trim_end_matches("#desktop-resume").to_owned()
+    } else {
+        next.clone()
+    };
     let inner = match v.ceremony {
         Some(c) => {
             let fields = view! { <input type="hidden" name="next" value=next/> };
+            let message = if desktop {
+                format!("Confirm with your passkey to continue your desktop request. Your confirmation lasts {} minutes.", v.minutes)
+            } else {
+                format!("Changes to custom field definitions, users, API tokens and two-step verification need a fresh confirmation with your passkey. It lasts {} minutes; then come back and make the change.", v.minutes)
+            };
             view! {
-                <p class="muted">{format!("Changes to custom field definitions, users, API tokens and two-step verification need a fresh confirmation with your passkey. It lasts {} minutes; then come back and make the change.", v.minutes)}</p>
+                <p class="muted">{message}</p>
                 {ceremony_form(c, ctx.csrf.clone(), fields, "Confirm with passkey")}
             }
             .into_any()
@@ -3907,7 +4028,7 @@ pub fn sudo_page(ctx: &PageCtx, v: SudoView) -> String {
     let body = view! {
         <h1>"Confirm it is you"</h1>
         {inner}
-        <p><a href=v.next>"Back"</a></p>
+        <p><a href=back>{if desktop { "Cancel desktop request" } else { "Back" }}</a></p>
     };
     shell_with(
         "Confirm it is you",

@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Flywat now uses the enrolled Windows agent for signed-in desktop viewing and control. Approved workstations can opt in to unattended administrator access with a local notice and Stop. Each new session checks authorization and prompts for a passkey when needed.
+
 - The [technician console](docs/console.md) separates live agent status from report age and adds scoped device search, favorites and recent activity. Browser RDP and attended support are in the Windows device overflow menu.
 
 - Review and approve routine PowerShell revisions in the browser with a passkey listed in the console's signed script trust list.

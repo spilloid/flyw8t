@@ -121,6 +121,12 @@ enum Command {
         #[command(subcommand)]
         action: TerminalPolicyCmd,
     },
+    /// Inspect or change this workstation's independent unattended desktop opt-in.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    DesktopPolicy {
+        #[command(subcommand)]
+        action: DesktopPolicyCmd,
+    },
     /// Windows service management.
     #[cfg(windows)]
     Service {
@@ -185,6 +191,17 @@ enum TerminalPolicyCmd {
     Disable,
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[derive(Subcommand)]
+enum DesktopPolicyCmd {
+    /// Check the local unattended opt-in for this enrollment.
+    Status,
+    /// Enable the local unattended opt-in. Run as Administrator on this workstation.
+    Enable,
+    /// Revoke the local unattended opt-in. Run as Administrator on this workstation.
+    Disable,
+}
+
 #[cfg(windows)]
 #[derive(Subcommand)]
 enum ServiceCmd {
@@ -217,7 +234,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     {
         let mut participant = std::env::args_os().skip(1);
-        if participant.next().as_deref() == Some(std::ffi::OsStr::new("--terminal-participant")) {
+        let flag = participant.next();
+        let terminal = flag.as_deref() == Some(std::ffi::OsStr::new("--terminal-participant"));
+        let desktop = cfg!(target_arch = "x86_64")
+            && flag.as_deref() == Some(std::ffi::OsStr::new("--desktop-participant"));
+        if terminal || desktop {
             let arg = |value: Option<std::ffi::OsString>| {
                 value
                     .and_then(|value| value.into_string().ok())
@@ -229,6 +250,13 @@ fn main() -> Result<()> {
                 participant.next().is_none(),
                 "invalid participant arguments"
             );
+            #[cfg(target_arch = "x86_64")]
+            if desktop {
+                std::process::exit(flyw8t_agent::desktop_policy::run_desktop_participant(
+                    channel,
+                    service_pid,
+                ));
+            }
             std::process::exit(flyw8t_agent::terminal::run_participant(
                 channel,
                 service_pid,
@@ -566,6 +594,24 @@ fn main() -> Result<()> {
                 println!("Background terminal policy enabled locally.");
             } else {
                 println!("Background terminal policy disabled locally.");
+            }
+            Ok(())
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Command::DesktopPolicy { action } => {
+            use flyw8t_agent::desktop_policy::{configure_local_opt_in, local_opt_in_status};
+            let enabled = match action {
+                DesktopPolicyCmd::Status => local_opt_in_status(&state_dir)?,
+                DesktopPolicyCmd::Enable | DesktopPolicyCmd::Disable => {
+                    let enable = matches!(action, DesktopPolicyCmd::Enable);
+                    configure_local_opt_in(&state_dir, enable)?;
+                    enable
+                }
+            };
+            if enabled {
+                println!("Local unattended desktop opt-in is enabled. The company and workstation policy must also allow unattended access.");
+            } else {
+                println!("Local unattended desktop opt-in is disabled.");
             }
             Ok(())
         }

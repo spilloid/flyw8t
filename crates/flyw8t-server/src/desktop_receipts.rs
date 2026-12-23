@@ -159,11 +159,13 @@ async fn follow(
         let ResultOfObservation::Applied(next) = observation else {
             return Ok(None);
         };
-        let _ = delivery.processed.send(());
         if let State::Ended(reason) = next {
+            let _ = delivery.processed.send(());
             return Ok(Some(reason));
         }
         progress.send_replace(next);
+        // The gateway can deliver a picture immediately after this acknowledgement.
+        let _ = delivery.processed.send(());
         // Never retain browser credentials for the duration of the stream.
         viewer = None;
     }
