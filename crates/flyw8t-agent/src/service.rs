@@ -291,6 +291,8 @@ fn run_service() -> Result<()> {
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::SessionChange(change) => {
+            #[cfg(target_arch = "x86_64")]
+            crate::desktop_policy::note_session_change(change.notification.session_id);
             if matches!(
                 change.reason,
                 SessionChangeReason::SessionLogoff | SessionChangeReason::SessionTerminate

@@ -253,7 +253,14 @@ impl Agent {
 
         let nonce = expect_challenge(&mut ws).await?;
         let mut capabilities: Vec<_> = crate::CAPABILITIES.iter().map(|c| c.to_string()).collect();
-        if provider.is_some() {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let native = crate::desktop_live::available(&self.cfg);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let native = false;
+        if native {
+            capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_LIVE.to_string());
+        }
+        if native || provider.is_some() {
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS.to_string());
         }
         #[cfg(windows)]
@@ -339,6 +346,9 @@ impl Agent {
         inventory_tick.tick().await;
         #[cfg(all(windows, test, feature = "desktop-pilot"))]
         let mut preview: Option<crate::winlogon_probe::Preview> = None;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mut desktop =
+            crate::desktop_live::Desktop::new(&self.cfg, self.device_id, organization_id, native);
         let mut last_heard = Instant::now();
         // Observations belong only to this socket. A stalled check must not hold
         // up heartbeats or build a queue, including across a reconnect.
@@ -416,6 +426,10 @@ impl Agent {
                                 return Ok(());
                             }
                         }
+                        #[cfg(all(windows,target_arch="x86_64"))]
+                        command @ (ServerMsg::DesktopPolicy{..} | ServerMsg::DesktopOpen{..} | ServerMsg::DesktopInput{..} | ServerMsg::DesktopKeepAlive{..})=>{
+                            if let Some(reply)=desktop.command(command) {send(&mut ws,&reply).await?;}
+                        }
                         ServerMsg::CheckPhysicalConsole { request_id } => {
                             if checks.is_empty() {
                                 checks.push(async move {
@@ -470,6 +484,14 @@ impl Agent {
                             }
                         }
                     }
+                }
+                replies=async {
+                    #[cfg(all(windows,target_arch="x86_64"))]
+                    { desktop.next().await }
+                    #[cfg(not(all(windows,target_arch="x86_64")))]
+                    { std::future::pending::<Vec<AgentMsg>>().await }
+                } => {
+                    for reply in replies {send(&mut ws,&reply).await?;}
                 }
                 Some(reply) = checks.next(), if !checks.is_empty() => {
                     send(&mut ws, &reply).await?;

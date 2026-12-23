@@ -53,7 +53,7 @@ impl ParticipantWindow {
     }
 }
 
-fn clean_label(value: &str) -> String {
+pub(crate) fn clean_label(value: &str) -> String {
     value
         .chars()
         .filter(|c| {

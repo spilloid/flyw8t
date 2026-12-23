@@ -344,6 +344,7 @@ impl Drop for LockedBuffer<'_> {
     }
 }
 
+#[cfg(feature = "native-encoder-test")]
 #[test]
 #[ignore = "requires the native Microsoft H.264 Media Foundation encoder"]
 fn encodes_synthetic_bgra_and_nv12_as_chrome_compatible_annex_b() -> Result<()> {
