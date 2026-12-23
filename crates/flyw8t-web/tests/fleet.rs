@@ -3,8 +3,8 @@
 
 use flyw8t_web::model::*;
 use flyw8t_web::{
-    device_page, devices_page, organization_page, overview_page, physical_console_result,
-    PhysicalConsoleCheck,
+    device_page, device_page_with_desktop_status, devices_page, organization_page, overview_page,
+    physical_console_result, PhysicalConsoleCheck,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -98,6 +98,7 @@ fn windows_device(connection: Connection) -> DeviceDetail {
             organization_enabled: true,
             device_opted_out: false,
         },
+        desktop_policy: None,
     }
 }
 
@@ -200,9 +201,10 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
     assert!(page.contains("Org / East site"));
     assert!(page.contains("Bring the spare power supply."));
     let position = |marker| page.find(marker).expect(marker);
-    assert!(position("Front desk") < position("Start a screen share"));
+    assert!(position("Front desk") < position("Request control"));
     assert!(
-        position("Refresh data") < position("Start a screen share")
+        position("Request control") < position("Refresh data")
+            && position("Refresh data") < position("Sign in with RDP")
             && position("Run script") < position("Refresh data")
             && position("Troubleshooting tools") > position(r#"id="device-jobs""#)
     );
@@ -293,7 +295,7 @@ fn physical_console_result_distinguishes_observations_from_agent_delivery_failur
 fn device_page_opens_only_the_explicit_desktop_modes() {
     let context = ctx();
     let mut d = windows_device(seen(Duration::hours(1)));
-    let modes = ["assist", "console", "sign-in", "terminal"];
+    let modes = ["assist", "sign-in", "terminal"];
     // A friendly name is not the network address; agent presence is independent of RDP reachability.
     d.row.display_name = Some("Operator's workstation".into());
     for host in ["WS-01", "ws-01.lab.example.", "192.0.2.8"] {
@@ -303,6 +305,10 @@ fn device_page_opens_only_the_explicit_desktop_modes() {
             assert!(html.contains(&format!(r#"href="flyw8t://open/{mode}?host={host}""#)));
         }
         assert_eq!(html.matches("flyw8t://").count(), modes.len());
+        assert!(html.contains("Windows desktop is unavailable while this device is offline"));
+        assert!(!html.contains("/support?device="));
+        assert!(!html.contains("Join Session"));
+        assert_eq!(html.matches(r#"id="desktop-alpha-frame""#).count(), 1);
         assert!(html.contains("Enable for this Windows user"));
         let version = env!("CARGO_PKG_VERSION");
         assert!(html.contains(&format!("https://github.com/spilloid/flyw8t/releases/download/v{version}/flyw8t-technician-v{version}-x86_64-pc-windows-msvc.exe")));
@@ -328,7 +334,9 @@ fn device_page_opens_only_the_explicit_desktop_modes() {
     }
     let mut readonly = ctx();
     readonly.can_support = false;
-    assert!(!device_page(&readonly, d.clone(), &[], false).contains("flyw8t://"));
+    let html = device_page(&readonly, d.clone(), &[], false);
+    assert!(!html.contains("flyw8t://"));
+    assert!(!html.contains("Request control"));
     d.row.retired = true;
     assert!(!device_page(&context, d.clone(), &[], false).contains("flyw8t://"));
     d.row.retired = false;
@@ -336,6 +344,50 @@ fn device_page_opens_only_the_explicit_desktop_modes() {
         d.os_family = family.into();
         assert!(!device_page(&context, d.clone(), &[], false).contains("flyw8t://"));
     }
+}
+
+#[test]
+fn enrolled_desktop_header_reports_permissions_policy_and_agent_availability() {
+    let mut d = windows_device(connected());
+    d.desktop_policy = Some(DesktopPolicyView {
+        source: DesktopPolicySource::Company,
+        applied: true,
+        endpoint_opted_in: false,
+        can_edit: true,
+        revision: 0,
+    });
+    let mut context = ctx();
+    context.can_control = false;
+    let device = d.row.id;
+    let html = device_page(&context, d.clone(), &[], false);
+    let (_, body) = html
+        .split_once(r#"id="device-connection-options""#)
+        .unwrap();
+    let (header, _) = body.split_once("</header>").unwrap();
+    assert!(header.contains("Ask first"));
+    assert!(header.contains("Applied by the agent"));
+    assert!(header.contains("Control permission is required to request control"));
+    assert!(header.contains("Request control</button>"));
+    assert!(header.contains("View only</button>"));
+    assert!(html.contains(&format!(r#"data-endpoint="/api/devices/{device}/desktop""#)));
+    assert!(html.contains(r#"data-available="true""#));
+    assert!(html.contains(r#"data-can-control="false""#));
+
+    let unavailable = "The Windows agent does not support browser desktop access.";
+    let html = device_page_with_desktop_status(&context, d.clone(), &[], false, Some(unavailable));
+    assert!(html.contains(unavailable));
+    assert!(html.contains(r#"data-available="false""#));
+
+    let policy = d.desktop_policy.as_mut().unwrap();
+    policy.source = DesktopPolicySource::Workstation;
+    policy.endpoint_opted_in = true;
+    let html = device_page(&context, d.clone(), &[], false);
+    assert!(html.contains("Notify with Stop · Workstation preference"));
+    context.is_admin = false;
+    let html = device_page(&context, d, &[], false);
+    assert!(
+        html.contains("Ask first · This workstation allows unattended access for administrators")
+    );
 }
 
 #[test]
@@ -602,13 +654,13 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
     };
     let version = env!("CARGO_PKG_VERSION");
     let release = format!("https://github.com/spilloid/flyw8t/releases/download/v{version}/");
-    let normal = organization_page(&ctx(), org.clone(), vec![], None, vec![]);
+    let normal = organization_page(&ctx(), org.clone(), vec![], None, vec![], None);
     assert!(normal.contains(&format!(
         "{release}flyw8t-agent-v{version}-x86_64-pc-windows-msvc.exe"
     )));
     assert!(normal.contains(&format!("{release}SHA256SUMS")));
     assert!(!normal.contains("<script"));
-    let html = organization_page(&ctx(), org, vec![], Some(revealed), vec![]);
+    let html = organization_page(&ctx(), org, vec![], Some(revealed), vec![], None);
     assert!(html.contains("Write-Output 'before &lt;/textarea>&lt;b> after'"));
     assert!(!html.contains("</textarea><b>"));
     assert!(html.contains(r#"value="fw8e_abc""#));

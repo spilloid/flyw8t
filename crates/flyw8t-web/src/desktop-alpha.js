@@ -6,15 +6,29 @@
   const view = document.getElementById("desktop-alpha-view");
   const control = document.getElementById("desktop-alpha-control");
   const reconnect = document.getElementById("desktop-alpha-reconnect");
+  const reauthenticate = document.getElementById("desktop-alpha-reauthenticate");
   const close = document.getElementById("desktop-alpha-close");
   const canvas = document.getElementById("desktop-alpha-frame");
   const status = document.getElementById("desktop-alpha-status");
   const inputHint = document.getElementById("desktop-alpha-input-hint");
+  const targetForm = document.getElementById("desktop-alpha-target-form");
+  const targetSelect = document.getElementById("desktop-alpha-target");
+  const available = panel.dataset.available === "true";
+  const canControl = panel.dataset.canControl === "true";
   const context = canvas.getContext("2d", { alpha: false });
   const endpoint = new URL(panel.dataset.endpoint, location.href);
+  const admission = new URL(`${endpoint.pathname}/admit`, endpoint);
+  const resumeKey = "flyw8t.desktop.resume";
+  const returning = location.hash === "#desktop-resume";
+  const pending = takePendingRequest();
+  if (returning) history.replaceState(history.state, "", location.pathname + location.search);
+  const refresh = panel.dataset.refreshPending === "true"
+    ? window.setTimeout(() => location.reload(), 3000)
+    : undefined;
   if (location.protocol !== "https:" || endpoint.origin !== location.origin
     || typeof VideoDecoder === "undefined" || !context) {
-    status.textContent = "The lab desktop requires HTTPS and browser support for WebCodecs.";
+    panel.hidden = false;
+    status.textContent = "The Windows desktop requires HTTPS and browser support for WebCodecs.";
     return;
   }
   endpoint.protocol = "wss:";
@@ -36,6 +50,29 @@
   const physicalCodePattern = /^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|F(?:[1-9]|1[0-2]))$/;
   let session;
   let lastRequestedControl;
+  let needsReauthentication = false;
+  const endMessages = new Map([
+    ["access_revoked", "Desktop access ended because your authorization changed."],
+    ["reauthenticate", "Desktop authorization expired. Reauthenticate to request access again."],
+    ["denied", "The person at the workstation denied this request."],
+    ["timeout", "The workstation did not approve this request before it expired."],
+    ["unavailable", "The Windows session or approval prompt is unavailable."],
+    ["local_stop", "The person at the workstation stopped the session."],
+    ["session_changed", "The Windows session changed. Connect again to check the current session."],
+  ]);
+
+  function takePendingRequest() {
+    try {
+      const stored = sessionStorage.getItem(resumeKey);
+      sessionStorage.removeItem(resumeKey);
+      if (!returning || !stored) return;
+      const pending = JSON.parse(stored);
+      if (pending.device === panel.dataset.device && typeof pending.resume === "string"
+        && typeof pending.control === "boolean") return pending;
+    } catch {
+      // The request can only continue after the server verifies its one-time, passkey-bound resume.
+    }
+  }
 
   function setStatus(state, message) {
     panel.dataset.state = state;
@@ -43,10 +80,11 @@
   }
 
   function setControls(active) {
-    view.disabled = active;
-    control.disabled = active || control.hidden;
+    view.disabled = active || !available;
+    control.disabled = active || !available || !canControl;
     close.hidden = !active;
-    reconnect.hidden = active || lastRequestedControl === undefined;
+    reauthenticate.hidden = active || !needsReauthentication;
+    reconnect.hidden = active || needsReauthentication || lastRequestedControl === undefined;
     if (!reconnect.hidden) {
       reconnect.textContent = lastRequestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
@@ -97,17 +135,21 @@
 
   function finish(active, state, message, stop = false) {
     if (session !== active) return;
-    const restoreFocus = document.activeElement === canvas || document.activeElement === close;
+    const restoreFocus = panel.contains(document.activeElement);
     session = undefined;
     window.clearTimeout(active.timeout);
+    active.abort.abort();
     releaseInput(active);
     if (stop) send(active, { type: "stop" });
     if (active.socket && active.socket.readyState < WebSocket.CLOSING) active.socket.close();
     if (active.decoder && active.decoder.state !== "closed") active.decoder.close();
+    targetForm.hidden = true;
     clearCanvas();
     setControls(false);
     setStatus(state, message);
-    if (restoreFocus && !document.hidden) reconnect.focus();
+    if (restoreFocus && !document.hidden) {
+      (needsReauthentication ? reauthenticate : reconnect).focus();
+    }
   }
 
   function releaseFocusedInput() {
@@ -127,7 +169,7 @@
       const width = frame.displayWidth;
       const height = frame.displayHeight;
       if (width < 1 || height < 1 || width > 4096 || height > 2160) {
-        finish(active, "error", "The lab desktop size is unsupported.", true);
+        finish(active, "error", "The Windows desktop size is unsupported.", true);
         return;
       }
       if (canvas.width !== width || canvas.height !== height) {
@@ -153,9 +195,9 @@
           ? "Control approved. Focus the desktop to send input."
           : "Connected in view-only mode.");
       }
-      armTimeout(active, 10000, "The lab desktop stopped sending frames. Reconnect to continue.");
+      armTimeout(active, 10000, "The desktop stopped sending frames. Reconnect to continue.");
     } catch {
-      finish(active, "error", "The lab desktop frame could not be displayed.", true);
+      finish(active, "error", "The desktop frame could not be displayed.", true);
     } finally {
       frame.close();
     }
@@ -206,28 +248,124 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        finish(active, "closed", "The lab desktop session ended.");
+        needsReauthentication = message.reason === "reauthenticate" || message.reason === "access_revoked";
+        const text = message.reason === "timeout" && active.approval === false
+          ? "The workstation could not display the connection notice in time."
+          : endMessages.get(message.reason);
+        finish(active, "closed", text ?? "The desktop session ended.");
         return;
       }
-      if (message.type !== "ready" || active.ready || typeof message.control !== "boolean"
-        || (message.control && !active.requestedControl)) {
+      if (message.type === "waiting" && !active.ready && !active.waiting) {
+        active.waiting = true;
+        active.approval = message.approval !== false;
+        setStatus("waiting", active.approval
+          ? "Waiting for approval at the workstation…"
+          : "Waiting for the workstation to display the connection notice…");
+        armTimeout(active, 120000, active.approval
+          ? "The workstation did not approve this request before it expired."
+          : "The workstation could not display the connection notice in time.");
+        return;
+      }
+      if (message.type !== "ready" || active.ready || message.control !== active.requestedControl) {
         throw new Error("Invalid desktop ready response");
       }
       active.ready = true;
       active.control = message.control;
       panel.dataset.control = String(active.control);
-      status.textContent = "Connected. Waiting for the desktop picture…";
+      setStatus("connecting", "Connected. Waiting for the desktop picture…");
+      armTimeout(active, 20000, "The desktop did not send a picture. Reconnect to continue.");
     } catch {
-      finish(active, "error", "The lab desktop sent an unexpected response. Reconnect to continue.", true);
+      finish(active, "error", "The desktop sent an unexpected response. Reconnect to continue.", true);
     }
   }
 
-  async function connect(requestedControl) {
-    if (session || typeof requestedControl !== "boolean") return;
+  async function admit(active, { target, resume }) {
+    const response = await fetch(admission, {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csrf: panel.dataset.csrf, control: active.requestedControl, target, resume }),
+      signal: active.abort.signal,
+    });
+    const result = await response.json().catch(() => ({}));
+    if (session !== active) return;
+    if (response.ok && typeof result.ticket === "string") return result.ticket;
+    if (response.status === 428 && !resume
+      && typeof result.resume === "string" && typeof result.next === "string") {
+      const next = new URL(result.next, location.href);
+      if (next.origin === location.origin && next.pathname === "/sudo") {
+        try {
+          sessionStorage.setItem(resumeKey, JSON.stringify({
+            device: panel.dataset.device, control: active.requestedControl, target, resume: result.resume,
+          }));
+        } catch {
+          finish(active, "error", "This browser cannot save the request while you confirm your passkey.");
+          return;
+        }
+        location.assign(next.href);
+        return;
+      }
+    }
+    if (response.status === 409 && Array.isArray(result.targets) && result.targets.length > 0
+      && result.targets.every(choice => typeof choice.id === "string" && typeof choice.label === "string")) {
+      window.clearTimeout(active.timeout);
+      targetSelect.replaceChildren(new Option("Choose a Windows session", ""));
+      for (const { id, label } of result.targets) targetSelect.add(new Option(label, id));
+      targetForm.hidden = false;
+      setStatus("choosing", active.requestedControl
+        ? "Choose the Windows session you want to control."
+        : "Choose the Windows session you want to view.");
+      targetSelect.focus();
+      return;
+    }
+    finish(active, "error", typeof result.error === "string" ? result.error : "The desktop request could not be admitted.");
+  }
+
+  async function open(active, options) {
+    setStatus("connecting", active.requestedControl ? "Requesting desktop control…" : "Requesting view-only access…");
+    armTimeout(active, 20000, "The desktop connection timed out. Reconnect to continue.");
+    try {
+      const support = await VideoDecoder.isConfigSupported(codec);
+      if (session !== active) return;
+      if (!support.supported) {
+        finish(active, "error", "This browser cannot decode the desktop’s H.264 stream.");
+        return;
+      }
+      const ticket = await admit(active, options);
+      if (session !== active || !ticket) return;
+      active.decoder = new VideoDecoder({
+        output: frame => displayFrame(active, frame),
+        error: () => finish(active, "error", "The desktop video could not be decoded.", true),
+      });
+      active.decoder.configure(codec);
+      const socket = new WebSocket(endpoint);
+      active.socket = socket;
+      socket.binaryType = "arraybuffer";
+      socket.addEventListener("open", () => {
+        if (session !== active) return;
+        if (!send(active, { type: "open", csrf: panel.dataset.csrf, control: active.requestedControl, ticket })) {
+          finish(active, "error", "The desktop session could not be opened.");
+        }
+      });
+      socket.addEventListener("message", event => receive(active, event.data));
+      socket.addEventListener("error", () => finish(active, "error", "The desktop connection failed."));
+      socket.addEventListener("close", () => finish(active, "closed", "The desktop disconnected."));
+    } catch {
+      finish(active, "error", "The desktop session could not be opened.");
+    }
+  }
+
+  function connect(requestedControl, options = {}) {
+    if (session || !available || typeof requestedControl !== "boolean" || (requestedControl && !canControl)) return;
+    window.clearTimeout(refresh);
     clearCanvas();
     lastRequestedControl = requestedControl;
+    needsReauthentication = false;
     const active = {
       requestedControl,
+      abort: new AbortController(),
       ready: false,
       control: false,
       submitted: 0,
@@ -239,38 +377,11 @@
       pointerAnimation: 0,
     };
     session = active;
+    panel.hidden = false;
     setControls(true);
-    setStatus("connecting", requestedControl ? "Requesting desktop control…" : "Opening a view-only session…");
     // Keep the Close session action reachable while the opening button is disabled.
     close.focus();
-    armTimeout(active, 20000, "The lab desktop connection timed out. Reconnect to continue.");
-    try {
-      const support = await VideoDecoder.isConfigSupported(codec);
-      if (session !== active) return;
-      if (!support.supported) {
-        finish(active, "error", "This browser cannot decode the lab desktop’s H.264 stream.");
-        return;
-      }
-      active.decoder = new VideoDecoder({
-        output: frame => displayFrame(active, frame),
-        error: () => finish(active, "error", "The lab desktop video could not be decoded.", true),
-      });
-      active.decoder.configure(codec);
-      const socket = new WebSocket(endpoint);
-      active.socket = socket;
-      socket.binaryType = "arraybuffer";
-      socket.addEventListener("open", () => {
-        if (session !== active) return;
-        if (!send(active, { type: "open", csrf: panel.dataset.csrf, control: requestedControl })) {
-          finish(active, "error", "The lab desktop session could not be opened.");
-        }
-      });
-      socket.addEventListener("message", event => receive(active, event.data));
-      socket.addEventListener("error", () => finish(active, "error", "The lab desktop connection failed."));
-      socket.addEventListener("close", () => finish(active, "closed", "The lab desktop disconnected."));
-    } catch {
-      finish(active, "error", "The lab desktop session could not be opened.");
-    }
+    void open(active, options);
   }
 
   function canSendInput(active) {
@@ -337,8 +448,16 @@
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
   reconnect.addEventListener("click", () => connect(lastRequestedControl));
+  reauthenticate.addEventListener("click", () => connect(lastRequestedControl));
+  targetForm.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!session || targetForm.hidden || !targetSelect.value) return;
+    targetForm.hidden = true;
+    close.focus();
+    void open(session, { target: targetSelect.value });
+  });
   close.addEventListener("click", () => {
-    if (session) finish(session, "closed", "Lab desktop session closed.", true);
+    if (session) finish(session, "closed", "Desktop session closed.", true);
   });
   canvas.addEventListener("keydown", event => keyInput(event, true));
   canvas.addEventListener("keyup", event => keyInput(event, false));
@@ -379,7 +498,11 @@
     if (document.hidden) releaseFocusedInput();
   });
   window.addEventListener("pagehide", () => {
-    if (session) finish(session, "closed", "Lab desktop session closed.", true);
+    if (session) finish(session, "closed", "Desktop session closed.", true);
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) takePendingRequest();
   });
   setControls(false);
+  if (pending) connect(pending.control, { target: pending.target, resume: pending.resume });
 })();

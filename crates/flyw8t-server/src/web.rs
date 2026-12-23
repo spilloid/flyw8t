@@ -115,6 +115,7 @@ pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
 /// Fixed flash messages selected by code, so a URL cannot inject arbitrary text.
 pub(crate) fn flash(code: Option<&str>) -> Option<Flash> {
     let (ok, message) = match code? {
+        "desktop-policy-saved" => (true, "Remote desktop policy saved."),
         "job-cancelled" => (true, "Cancellation recorded."),
         "inventory-queued" => (true, "Inventory refresh requested. See Job history for the outcome."),
         "org-created" => (true, "Organization created."),
@@ -485,7 +486,7 @@ pub async fn device(
 ) -> Response {
     page(&p, async {
         p.require(Permission::ViewDevices)?;
-        let d = queries::device(&state, &p, id)
+        let mut d = queries::device(&state, &p, id)
             .await?
             .ok_or(AppError::NotFound)?;
         let history = queries::inventory_history(&state, &p, id).await?;
@@ -501,7 +502,7 @@ pub async fn device(
             if state.desktop_alpha.is_armed_for(id)
                 && flyw8t_web::desktop_pilot_visible(&context, &d)
             {
-                return desktop_lab_html(flyw8t_web::device_page_with_desktop_alpha(
+                return desktop_html(flyw8t_web::device_page_with_desktop_alpha(
                     &context,
                     d,
                     &history,
@@ -512,7 +513,7 @@ pub async fn device(
             if state.desktop_pilot.is_armed_for(id)
                 && flyw8t_web::desktop_pilot_visible(&context, &d)
             {
-                return desktop_lab_html(flyw8t_web::device_page_with_desktop_pilot(
+                return desktop_html(flyw8t_web::device_page_with_desktop_pilot(
                     &context,
                     d,
                     &history,
@@ -521,13 +522,33 @@ pub async fn device(
                 ));
             }
         }
+        if let Some(policy) = crate::desktop_policy::visible(&state.db, &p, id).await? {
+            let status = state.registry.desktop_status(id);
+            d.desktop_policy = Some(
+                policy.view(
+                    status
+                        .as_ref()
+                        .filter(|s| s.policy == policy.applied())
+                        .map(|s| s.policy.revision),
+                    status.as_ref().is_some_and(|s| s.opted_in),
+                    p.can(Permission::ManageDesktopPolicy),
+                ),
+            );
+            let unavailable = crate::desktop_admission::unavailable(&p, policy, status.as_ref());
+            return desktop_html(flyw8t_web::device_page_with_desktop_status(
+                &context,
+                d,
+                &history,
+                refreshing,
+                unavailable,
+            ));
+        }
         html(flyw8t_web::device_page(&context, d, &history, refreshing))
     })
     .await
 }
 
-#[cfg(feature = "desktop-pilot")]
-fn desktop_lab_html(body: String) -> AppResult<Response> {
+fn desktop_html(body: String) -> AppResult<Response> {
     let mut response = html(body)?;
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
@@ -553,7 +574,6 @@ pub(crate) async fn desktop_pilot_script() -> Response {
         .into_response()
 }
 
-#[cfg(feature = "desktop-pilot")]
 pub(crate) async fn desktop_alpha_script() -> Response {
     (
         [
@@ -965,6 +985,7 @@ pub async fn organization(
             tokens,
             None,
             fields,
+            crate::desktop_policy::organization_view(&state.db, &p, id).await?,
         ))
     })
     .await
@@ -1295,7 +1316,7 @@ pub async fn create_enrollment_token(
         let tokens = queries::enrollment_tokens(&state, id, hosted_owner.then_some(p.user_id)).await?;
         let fields = organization_fields(&state, &p, id).await?;
         let mut resp =
-            Html(flyw8t_web::organization_page(&ctx(&p, None), org, tokens, Some(revealed), fields)).into_response();
+            Html(flyw8t_web::organization_page(&ctx(&p, None), org, tokens, Some(revealed), fields, crate::desktop_policy::organization_view(&state.db,&p,id).await?)).into_response();
         resp.headers_mut().insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
         resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, enrollment_copy_policy());
         Ok(resp)

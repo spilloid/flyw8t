@@ -384,6 +384,7 @@ async fn sudo_page(
     } else {
         let (_, rp_id) = rp(state)?;
         let challenge = new_challenge(state, p, "sudo").await?;
+        state.desktop_requests.challenge(p, &next, &challenge);
         let options = json!({
             "mode": "get",
             "publicKey": {
@@ -467,6 +468,9 @@ pub async fn sudo(State(state): State<Shared>, WebUser(p): WebUser, body: Bytes)
             .record(&mut *tx)
             .await?;
         tx.commit().await?;
+        if let Some(challenge) = challenge {
+            state.desktop_requests.confirm(&p, &next, &challenge);
+        }
         Ok(Redirect::to(&next).into_response())
     })
     .await

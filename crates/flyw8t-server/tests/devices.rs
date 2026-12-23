@@ -224,14 +224,16 @@ async fn device_changes_respect_organization_scope_and_role() {
     assert!(run.body.contains("No approved revisions are available"));
     assert!(run.body.contains("Browse script library"));
     for text in [
-        "Start a screen share",
-        "grants control separately",
-        "Open physical desktop",
+        "Request control",
+        "View only",
+        "Windows desktop is unavailable while this device is offline",
         "Sign in with RDP",
         "Open direct SSH",
     ] {
         assert!(allowed.body.contains(text), "missing {text}");
     }
+    assert!(!allowed.body.contains("/support?device="));
+    assert!(!allowed.body.contains("flyw8t://open/console"));
     assert!(!allowed.body.contains("flyw8t://open/powershell"));
     let hidden = tech.get(&server, &format!("/devices/{}", b[0])).await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND);

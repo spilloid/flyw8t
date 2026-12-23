@@ -9,7 +9,9 @@ use crate::desktop_pilot::LAST_SEQUENCE;
 use crate::desktop_receipts::Route;
 #[cfg(feature = "desktop-pilot")]
 use flyw8t_domain::desktop::Endpoint;
-use flyw8t_protocol::desktop::{Binding, EndpointReport};
+use flyw8t_protocol::desktop::{
+    Binding, DesktopEvent, DesktopStatus, EndpointReport, CAP_DESKTOP_LIVE,
+};
 #[cfg(feature = "desktop-pilot")]
 use flyw8t_protocol::desktop::{Capability, PilotFrame, PilotGrant};
 use flyw8t_protocol::messages::{BackgroundTerminalPolicy, CAP_BACKGROUND_TERMINAL_POLICY};
@@ -50,6 +52,8 @@ struct Live {
     /// At most one check per device, also bounded across this server instance.
     checks: HashMap<Uuid, PendingCheck>,
     desktops: HashMap<Uuid, Route>,
+    desktop_status: HashMap<Uuid, DesktopStatus>,
+    desktop_streams: HashMap<Uuid, (Binding, mpsc::Sender<DesktopEvent>)>,
     #[cfg(feature = "desktop-pilot")]
     desktop_pilots: HashMap<Uuid, PendingPilot>,
     #[cfg(feature = "desktop-pilot")]
@@ -200,6 +204,8 @@ impl Registry {
         if let Some(old) = live.conns.insert(device_id, conn) {
             live.checks.remove(&device_id);
             live.desktops.remove(&device_id);
+            live.desktop_status.remove(&device_id);
+            live.desktop_streams.remove(&device_id);
             #[cfg(feature = "desktop-pilot")]
             {
                 live.desktop_pilots.remove(&device_id);
@@ -221,6 +227,8 @@ impl Registry {
             live.conns.remove(&device_id);
             live.checks.remove(&device_id);
             live.desktops.remove(&device_id);
+            live.desktop_status.remove(&device_id);
+            live.desktop_streams.remove(&device_id);
             #[cfg(feature = "desktop-pilot")]
             {
                 live.desktop_pilots.remove(&device_id);
@@ -279,6 +287,88 @@ impl Registry {
             .is_some_and(|c| c.tx.try_send(msg).is_ok())
     }
 
+    pub fn apply_desktop_status(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        status: DesktopStatus,
+    ) -> bool {
+        let mut live = self.live.lock().unwrap();
+        if !live.conns.get(&device).is_some_and(|c| {
+            c.conn_id == connection && c.capabilities.iter().any(|v| v == CAP_DESKTOP_LIVE)
+        }) {
+            return false;
+        }
+        if status.targets.len() > 8
+            || status
+                .targets
+                .iter()
+                .enumerate()
+                .any(|(i, id)| id.is_nil() || status.targets[..i].contains(id))
+        {
+            live.desktop_status.remove(&device);
+            return false;
+        }
+        live.desktop_status.insert(device, status);
+        true
+    }
+
+    pub(crate) fn desktop_status(&self, device: Uuid) -> Option<DesktopStatus> {
+        self.live
+            .lock()
+            .unwrap()
+            .desktop_status
+            .get(&device)
+            .cloned()
+    }
+
+    pub(crate) fn desktop_stream(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+    ) -> Option<mpsc::Receiver<DesktopEvent>> {
+        let mut live = self.live.lock().unwrap();
+        if !live
+            .desktops
+            .get(&device)
+            .is_some_and(|r| r.connection == connection && r.binding == binding)
+        {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(3);
+        live.desktop_streams.insert(device, (binding, tx));
+        Some(rx)
+    }
+
+    pub fn desktop_event(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+        event: DesktopEvent,
+    ) -> bool {
+        let mut live = self.live.lock().unwrap();
+        if !live
+            .conns
+            .get(&device)
+            .is_some_and(|c| c.conn_id == connection)
+        {
+            return false;
+        }
+        let Some((key, tx)) = live.desktop_streams.get(&device) else {
+            return false;
+        };
+        if *key != binding {
+            return false;
+        }
+        if tx.try_send(event).is_err() {
+            live.desktop_streams.remove(&device);
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn register_desktop(&self, device: Uuid, route: Route) -> bool {
         let mut live = self.live.lock().unwrap();
         if live.desktops.len() >= MAX_DESKTOP_OBSERVERS
@@ -299,12 +389,13 @@ impl Registry {
             .is_some_and(|r| r.binding.attempt_id == attempt)
         {
             live.desktops.remove(&device);
+            live.desktop_streams.remove(&device);
             #[cfg(feature = "desktop-pilot")]
             live.desktop_escape.remove(&device);
         }
     }
 
-    pub(crate) async fn desktop_receipt(
+    pub async fn desktop_receipt(
         &self,
         device: Uuid,
         connection: Uuid,
@@ -532,6 +623,8 @@ impl Registry {
         if let Some(c) = live.conns.remove(&device_id) {
             live.checks.remove(&device_id);
             live.desktops.remove(&device_id);
+            live.desktop_status.remove(&device_id);
+            live.desktop_streams.remove(&device_id);
             #[cfg(feature = "desktop-pilot")]
             {
                 live.desktop_pilots.remove(&device_id);

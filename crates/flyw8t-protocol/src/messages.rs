@@ -44,10 +44,14 @@ pub enum ServerMsg {
         enrollment_scope: Option<EnrollmentScope>,
     },
     /// Fresh organization/device policy observation for a one-shot update preflight.
-    AgentUpdatePolicyResult { policy: AgentUpdatePolicy },
+    AgentUpdatePolicyResult {
+        policy: AgentUpdatePolicy,
+    },
     /// Current approved release, when this enrolled device is eligible. A separate accept message
     /// must echo the signed release metadata before any binary update frames follow.
-    AgentUpdateBundle { manifest: Option<SignedRelease> },
+    AgentUpdateBundle {
+        manifest: Option<SignedRelease>,
+    },
     /// End marker for an accepted release transfer. The receiver checks the signed size and digest.
     AgentUpdateBundleComplete,
     /// Trust-list versions (ADR-0015 section 7): the whole chain for a request made before authenticating, or the
@@ -56,7 +60,10 @@ pub enum ServerMsg {
         versions: Vec<crate::trust::SignedList>,
     },
     /// The server refuses this connection and will close it.
-    Refused { code: RefusalCode, message: String },
+    Refused {
+        code: RefusalCode,
+        message: String,
+    },
     /// Run a job. May be delivered more than once; the agent must deduplicate by `job_id`.
     JobOffer {
         job_id: Uuid,
@@ -68,10 +75,30 @@ pub enum ServerMsg {
     ScriptOffer(Box<ScriptOffer>),
     /// Stop a job if it has not finished. Also sent for job ids the agent may never have seen,
     /// so a late duplicate offer is not run.
-    JobCancel { job_id: Uuid },
+    JobCancel {
+        job_id: Uuid,
+    },
     /// The server has durably stored the final report for `job_id`; the agent may stop
     /// re-sending it.
-    ReportAck { job_id: Uuid },
+    ReportAck {
+        job_id: Uuid,
+    },
+    DesktopPolicy {
+        organization_id: Uuid,
+        device_id: Uuid,
+        policy: crate::desktop::AppliedPolicy,
+    },
+    DesktopOpen {
+        grant: Box<crate::desktop::ConsentGrant>,
+        technician: String,
+    },
+    DesktopKeepAlive {
+        binding: crate::desktop::Binding,
+    },
+    DesktopInput {
+        binding: crate::desktop::Binding,
+        input: crate::desktop::DesktopInput,
+    },
     #[cfg(feature = "desktop-pilot")]
     DesktopPilot {
         grant: Box<crate::desktop::PilotGrant>,
@@ -85,11 +112,17 @@ pub enum ServerMsg {
     },
     /// Cancel only this pilot. It cannot authorize a frame or a gesture.
     #[cfg(feature = "desktop-pilot")]
-    DesktopPilotStop { binding: crate::desktop::Binding },
+    DesktopPilotStop {
+        binding: crate::desktop::Binding,
+    },
     /// Read-only observation, sent only when this connection advertised the capability.
-    CheckPhysicalConsole { request_id: Uuid },
+    CheckPhysicalConsole {
+        request_id: Uuid,
+    },
     /// Inspect the endpoint administrator's setting on this connection.
-    CheckBackgroundTerminalPolicy { request_id: Uuid },
+    CheckBackgroundTerminalPolicy {
+        request_id: Uuid,
+    },
     /// A command for the technician's live terminal on this authenticated connection.
     BackgroundTerminal {
         session_id: Uuid,
@@ -235,6 +268,13 @@ pub enum AgentMsg {
     },
     Inventory(Box<InventoryReport>),
     Job(JobReport),
+    DesktopStatus {
+        status: crate::desktop::DesktopStatus,
+    },
+    DesktopEvent {
+        binding: crate::desktop::Binding,
+        event: crate::desktop::DesktopEvent,
+    },
     #[cfg(feature = "desktop-pilot")]
     DesktopPilotFrame {
         escaped: bool,

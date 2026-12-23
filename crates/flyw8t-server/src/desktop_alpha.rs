@@ -1,13 +1,11 @@
 //! An explicitly armed browser lease for the isolated desktop alpha provider.
 
 use crate::audit::Audit;
-use crate::auth::{self, Principal};
+use crate::auth::Principal;
+use crate::desktop_admission::{self, Request};
 use crate::error::{AppError, AppResult};
 use crate::{web, Shared};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::extract::ws::{Message, WebSocket};
 use flyw8t_domain::{Permission, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -19,13 +17,11 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTH_INTERVAL: Duration = Duration::from_secs(1);
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_BROWSER_MESSAGE: usize = 1024;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 pub trait Provider: Send + Sync {
@@ -109,6 +105,11 @@ impl Alpha {
             .is_some_and(|armed| armed.lease.available_permits() != 0)
     }
 
+    pub(crate) fn current(&self, device: Uuid, connection: Uuid) -> bool {
+        self.target(device)
+            .is_some_and(|a| a.connection == connection)
+    }
+
     fn target(&self, device: Uuid) -> Option<&Armed> {
         self.0.get().filter(|armed| armed.device == device)
     }
@@ -121,44 +122,10 @@ impl Armed {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum Opening {
-    Open { csrf: String, control: bool },
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnitInput {
     #[serde(rename = "type")]
     _kind: String,
-}
-
-pub(crate) async fn socket(
-    ws: WebSocketUpgrade,
-    State(state): State<Shared>,
-    Path(device): Path<Uuid>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
-    if crate::origin_is_self(&state.config, &headers) != Some(true) {
-        return Err(AppError::Forbidden);
-    }
-    let viewer = auth::session_principal(&state, &headers)
-        .await?
-        .ok_or(AppError::Unauthorized)?;
-    let armed = state
-        .desktop_alpha
-        .target(device)
-        .cloned()
-        .ok_or(AppError::NotFound)?;
-    let (tx, organization) = access(&state, &viewer, &armed, false).await?;
-    tx.commit().await?;
-    if armed.lease.available_permits() == 0 {
-        return Err(AppError::Conflict("Desktop alpha is in use.".into()));
-    }
-    Ok(ws
-        .max_message_size(MAX_BROWSER_MESSAGE)
-        .max_frame_size(MAX_BROWSER_MESSAGE)
-        .on_upgrade(move |socket| run(socket, state, viewer, armed, organization)))
 }
 
 async fn access(
@@ -185,7 +152,6 @@ async fn access(
             web::windows_observation_target(&mut tx, viewer, armed.device).await?;
         let verified: bool = sqlx::query_scalar(
             "SELECT coalesce(sudo_until > clock_timestamp(), false)
-                     OR (auth_method = 'oidc' AND provider_mfa_verified)
              FROM sessions WHERE id = $1",
         )
         .bind(session)
@@ -204,6 +170,7 @@ async fn access(
 }
 
 struct Session {
+    request: Request,
     state: Shared,
     viewer: Principal,
     armed: Armed,
@@ -234,27 +201,17 @@ enum EndReason {
     Stopped,
     AccessRevoked,
     TimedOut,
+    Reauthenticate,
     ProviderFailed,
     InvalidInput,
 }
 
-async fn run(
-    mut socket: WebSocket,
-    state: Shared,
-    viewer: Principal,
-    armed: Armed,
-    organization: Uuid,
-) {
-    let Ok(Some(Ok(Message::Text(first)))) = time::timeout(OPEN_TIMEOUT, socket.recv()).await
-    else {
+pub(crate) async fn run(mut socket: WebSocket, state: Shared, viewer: Principal, request: Request) {
+    let Some(armed) = state.desktop_alpha.target(request.device).cloned() else {
         return;
     };
-    let Ok(Opening::Open { csrf, control }) = serde_json::from_str(first.as_str()) else {
-        return;
-    };
-    if viewer.csrf.is_empty() || !web::constant_time_eq(csrf.as_bytes(), viewer.csrf.as_bytes()) {
-        return;
-    }
+    let control = request.control;
+    let organization = request.organization;
     let Ok((mut tx, current_org)) = access(&state, &viewer, &armed, control).await else {
         return;
     };
@@ -272,6 +229,7 @@ async fn run(
         lease: Some(lease),
     };
     let session = Session {
+        request,
         state,
         viewer,
         armed,
@@ -296,7 +254,12 @@ async fn run(
         (EndReason::ProviderFailed, None)
     };
     active.stream.stop.cancel();
-    let _ = time::timeout(IO_TIMEOUT, socket.send(Message::Close(None))).await;
+    let reason_label = match reason {
+        EndReason::TimedOut | EndReason::Reauthenticate => "reauthenticate",
+        EndReason::AccessRevoked => "access_revoked",
+        _ => "unavailable",
+    };
+    crate::desktop_live::ended(&mut socket, reason_label).await;
     drop(socket);
     session.finish(active, reason, cleanup, started).await;
 }
@@ -311,18 +274,6 @@ impl Session {
             .org(self.organization)
             .target("device", self.armed.device)
             .detail(detail)
-    }
-
-    async fn still_authorized(&self) -> bool {
-        let check = async {
-            let (tx, organization) =
-                access(&self.state, &self.viewer, &self.armed, self.control).await?;
-            tx.commit().await?;
-            Ok::<_, AppError>(
-                organization == self.organization && self.armed.is_current(&self.state),
-            )
-        };
-        matches!(time::timeout(AUTH_TIMEOUT, check).await, Ok(Ok(true)))
     }
 
     async fn relay(
@@ -359,7 +310,8 @@ impl Session {
                 complete = &mut stream.done => return (EndReason::ProviderFailed, Some(complete.is_ok())),
                 _ = stream.stop.cancelled() => return (EndReason::ProviderFailed, None),
                 _ = authorization.tick() => {
-                    if !self.still_authorized().await {
+                    if let Err(reason)=desktop_admission::recheck(&self.state,&self.viewer,self.request,true).await {
+                        if reason=="reauthenticate" {return (EndReason::Reauthenticate,None)}
                         return (EndReason::AccessRevoked, None);
                     }
                 }

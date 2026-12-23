@@ -296,6 +296,7 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
 }
 .device-header h1 { margin: 0.35rem 0 0.25rem; }
 .device-location { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.desktop-header-note { margin: 0.35rem 0 0; }
 .device-links { display: flex; gap: 0.15rem 1rem; flex-wrap: wrap; margin: 0.65rem 0 0; }
 .device-links a { min-height: 2rem; display: inline-flex; align-items: center; }
 .device-snapshot {
@@ -355,9 +356,6 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
   border-radius: 0;
   padding: 0.5rem 0;
 }
-.device-session-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr)); gap: 0.7rem; }
-.device-session-actions > div { min-width: 0; }
-.device-session-actions p { margin: 0.35rem 0 0; }
 .device-button {
   display: inline-flex;
   align-items: center;
@@ -373,7 +371,6 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
   text-align: center;
 }
 .device-button:hover { border-color: var(--device-accent); color: var(--device-accent); }
-.device-session-actions .device-button { width: 100%; }
 .device-action-group { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .device-header .device-action-group { margin-top: 0.65rem; }
 .device-section details { margin-top: 0.65rem; }

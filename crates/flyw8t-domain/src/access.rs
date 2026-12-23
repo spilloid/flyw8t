@@ -33,6 +33,8 @@ pub enum Permission {
     RunControlSessions,
     /// Name, notes, tags and site of devices in the user's organizations.
     ManageDevices,
+    /// Changing the company requirement or a workstation's unattended access exception.
+    ManageDesktopPolicy,
     /// Retiring a device: permanent.
     RetireDevices,
     /// Defining custom fields and setting global values.
@@ -121,6 +123,7 @@ mod tests {
             Permission::RunSupportSessions,
             Permission::RunControlSessions,
             Permission::ManageDevices,
+            Permission::ManageDesktopPolicy,
             Permission::RetireDevices,
             Permission::ManageFields,
             Permission::EditFieldValues,
@@ -144,5 +147,15 @@ mod tests {
         assert!(!Role::Technician.allows(Permission::ManageFields));
         assert!(Role::Technician.allows(Permission::EditScripts));
         assert!(!Role::Technician.is_global());
+    }
+
+    #[test]
+    fn desktop_policy_is_admin_only() {
+        assert!(Role::Admin.allows(Permission::ManageDesktopPolicy));
+        for role in [Role::Technician, Role::ReadOnly, Role::HostedViewer] {
+            assert!(!role.allows(Permission::ManageDesktopPolicy), "{role:?}");
+        }
+        assert!(Role::Technician.allows(Permission::ManageDevices));
+        assert!(Role::Technician.allows(Permission::RunControlSessions));
     }
 }

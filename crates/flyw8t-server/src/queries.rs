@@ -689,6 +689,7 @@ pub async fn device(state: &Shared, p: &Principal, id: Uuid) -> sqlx::Result<Opt
             organization_enabled,
             device_opted_out,
         },
+        desktop_policy: None,
     }))
 }
 
