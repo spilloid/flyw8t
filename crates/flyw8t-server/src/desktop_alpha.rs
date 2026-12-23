@@ -100,6 +100,10 @@ impl Alpha {
         self.target(device).is_some()
     }
 
+    pub fn allows_control(&self, device: Uuid) -> bool {
+        self.target(device).is_some_and(|armed| armed.allow_control)
+    }
+
     pub fn is_idle_for(&self, device: Uuid) -> bool {
         self.target(device)
             .is_some_and(|armed| armed.lease.available_permits() != 0)

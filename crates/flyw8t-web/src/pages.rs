@@ -1489,7 +1489,9 @@ enum DesktopLab {
         allow_escape: bool,
     },
     #[cfg(feature = "desktop-pilot")]
-    Alpha,
+    Alpha {
+        allow_control: bool,
+    },
 }
 
 #[cfg(feature = "desktop-pilot")]
@@ -1515,12 +1517,19 @@ pub fn device_page_with_desktop_alpha(
     d: DeviceDetail,
     history: &[InventorySample],
     refreshing: bool,
+    allow_control: bool,
 ) -> String {
-    render_device_page(ctx, d, history, refreshing, DesktopLab::Alpha)
+    render_device_page(
+        ctx,
+        d,
+        history,
+        refreshing,
+        DesktopLab::Alpha { allow_control },
+    )
 }
 
 #[cfg(feature = "desktop-pilot")]
-fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid) -> impl IntoView {
+fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid, allow_control: bool) -> impl IntoView {
     view! {
         <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title"
             data-endpoint=format!("/api/devices/{device}/desktop-alpha") data-csrf=ctx.csrf.clone()
@@ -1532,7 +1541,7 @@ fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid) -> impl IntoView {
             <div class="desktop-alpha-actions">
                 <button id="desktop-alpha-view" class="device-button" type="button" disabled=true
                     aria-controls="desktop-alpha-frame">"Open view-only"</button>
-                <button id="desktop-alpha-control" class="device-button" type="button" disabled=true
+                <button id="desktop-alpha-control" class="device-button" type="button" disabled=true hidden=!allow_control
                     aria-controls="desktop-alpha-frame">"Request control"</button>
                 <button id="desktop-alpha-reconnect" class="device-button" type="button" hidden=true
                     aria-controls="desktop-alpha-frame">"Reconnect"</button>
@@ -1619,8 +1628,8 @@ fn render_device_page(
     let desktop = desktop_launch_section(ctx, &d);
     #[cfg(feature = "desktop-pilot")]
     let (desktop_lab, script, page_refresh) = match _desktop_lab {
-        DesktopLab::Alpha => (
-            Some(desktop_alpha_section(ctx, d.row.id).into_any()),
+        DesktopLab::Alpha { allow_control } => (
+            Some(desktop_alpha_section(ctx, d.row.id, allow_control).into_any()),
             Some("/static/desktop-alpha.js"),
             false,
         ),

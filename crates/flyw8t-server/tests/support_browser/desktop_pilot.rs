@@ -772,15 +772,32 @@ async fn move_alpha_pointer(cdp: &mut Cdp, tab: &str, focus: bool) {
 }
 
 async fn measure_alpha_throughput(cdp: &mut Cdp, tab: &str) {
-    let before = cdp.eval(tab, ALPHA_FRAME_COUNT).await.as_u64().unwrap();
-    let started = Instant::now();
-    sleep(Duration::from_secs(4)).await;
-    let after = cdp.eval(tab, ALPHA_FRAME_COUNT).await.as_u64().unwrap();
-    assert!(after > before, "WebCodecs kept rendering frames");
+    let sample=cdp.eval(tab,r#"(async () => {
+        const canvas=document.getElementById("desktop-alpha-frame");
+        const before=Number(canvas.dataset.frames);
+        const gaps=[];
+        const start=performance.now();
+        let last=start;
+        const observer=new MutationObserver(()=>{
+            const now=performance.now();
+            gaps.push(now-last);
+            last=now;
+        });
+        observer.observe(canvas,{attributes:true,attributeFilter:['data-frames']});
+        await new Promise(resolve=>setTimeout(resolve,4000));
+        observer.disconnect();
+        gaps.sort((a,b)=>a-b);
+        const percentile=p=>Math.round(gaps[Math.floor((gaps.length-1)*p)]);
+        return {elapsed:Math.round(performance.now()-start), frames:Number(canvas.dataset.frames)-before,
+                median:percentile(0.5),p95:percentile(0.95)};
+    })()"#).await;
+    assert!(
+        sample["frames"].as_u64().is_some_and(|n| n >= 2),
+        "WebCodecs kept rendering frames"
+    );
     println!(
-        "Alpha rendered {} frames in {} ms",
-        after - before,
-        started.elapsed().as_millis()
+        "Alpha rendered {} frames in {} ms, median gap {} ms, p95 gap {} ms",
+        sample["frames"], sample["elapsed"], sample["median"], sample["p95"]
     );
 }
 

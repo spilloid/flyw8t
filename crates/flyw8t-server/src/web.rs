@@ -498,9 +498,15 @@ pub async fn device(
         let context = ctx(&p, flash(q.m.as_deref()));
         #[cfg(feature = "desktop-pilot")]
         if p.role == Role::Admin {
-            if state.desktop_alpha.is_armed_for(id) {
+            if state.desktop_alpha.is_armed_for(id)
+                && flyw8t_web::desktop_pilot_visible(&context, &d)
+            {
                 return desktop_lab_html(flyw8t_web::device_page_with_desktop_alpha(
-                    &context, d, &history, refreshing,
+                    &context,
+                    d,
+                    &history,
+                    refreshing,
+                    state.desktop_alpha.allows_control(id),
                 ));
             }
             if state.desktop_pilot.is_armed_for(id)

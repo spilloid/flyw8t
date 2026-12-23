@@ -44,7 +44,7 @@
 
   function setControls(active) {
     view.disabled = active;
-    control.disabled = active;
+    control.disabled = active || control.hidden;
     close.hidden = !active;
     reconnect.hidden = active || lastRequestedControl === undefined;
     if (!reconnect.hidden) {

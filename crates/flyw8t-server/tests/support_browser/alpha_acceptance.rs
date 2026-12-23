@@ -345,6 +345,48 @@ pub(super) async fn before_disconnect(cdp: &mut Cdp, tab: &str) {
     )
     .await;
     println!("Observed the signed-in desktop in the browser.");
+    // Time the first substantial change near the Run dialog. This measures
+    // browser input to canvas update, including VM and decoder scheduling.
+    // A separate text check below verifies that the dialog actually appeared.
+    assert_eq!(
+        cdp.eval(
+            tab,
+            r#"(() => {
+        const src=document.getElementById('desktop-alpha-frame');
+        const sample=document.createElement('canvas');
+        sample.width=160;
+        sample.height=100;
+        const ctx=sample.getContext('2d',{willReadFrequently:true});
+        function pixels(){
+            ctx.drawImage(src,0,400,640,400,0,0,160,100);
+            return ctx.getImageData(0,0,160,100).data;
+        }
+        const onKey = event => {
+            if(event.code !== 'KeyR') return;
+            src.removeEventListener('keydown',onKey,true);
+            const start=performance.now();
+            const prior=pixels();
+            const observer=new MutationObserver(() => {
+                const next=pixels();
+                let changed=0;
+                for(let i=0;i<next.length;i+=4) {
+                    if(Math.abs(next[i+1]-prior[i+1]) > 30) changed++;
+                }
+                if(changed >= 400){
+                    window.runChangeMs=Math.round(performance.now()-start);
+                    observer.disconnect();
+                }
+            });
+            observer.observe(src,{attributes:true,attributeFilter:['data-frames']});
+            setTimeout(()=>observer.disconnect(),12000);
+        };
+        src.addEventListener('keydown',onKey,true);
+        return document.activeElement === src;
+    })()"#
+        )
+        .await,
+        true
+    );
     edge(cdp, tab, "MetaLeft", true).await;
     press(cdp, tab, "KeyR").await;
     edge(cdp, tab, "MetaLeft", false).await;
@@ -356,6 +398,9 @@ pub(super) async fn before_disconnect(cdp: &mut Cdp, tab: &str) {
         "Windows Run dialog",
     )
     .await;
+    if let Some(ms) = cdp.eval(tab, "window.runChangeMs").await.as_u64() {
+        println!("Run shortcut to first substantial canvas change in {ms} ms");
+    }
     type_text(cdp, tab, "notepad").await;
     press(cdp, tab, "Enter").await;
     wait_for(
@@ -368,6 +413,18 @@ pub(super) async fn before_disconnect(cdp: &mut Cdp, tab: &str) {
                 && (contains(w, "notepad") || contains(w, "untitled"))
         },
         "Notepad window",
+    )
+    .await;
+    // Windows 11 may restore tabs on launch. Start a fresh unsaved note.
+    edge(cdp, tab, "ControlLeft", true).await;
+    press(cdp, tab, "KeyN").await;
+    edge(cdp, tab, "ControlLeft", false).await;
+    wait_for(
+        cdp,
+        tab,
+        10,
+        |w| contains(w, "untitled") && contains(w, "edit"),
+        "fresh Notepad tab",
     )
     .await;
     type_text(cdp, tab, SENTENCE).await;
