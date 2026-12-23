@@ -516,6 +516,39 @@ async fn next_input(endpoint: &mut Endpoint, grant: ConsentGrant) -> DesktopInpu
     panic!("desktop endpoint disconnected");
 }
 
+const TEST_SENTENCE: &str = "The factory is still running.";
+
+// On a real workstation the operator must confirm the target editor first.
+async fn sentence(cdp: &mut Cdp, tab: &str) {
+    for c in TEST_SENTENCE.chars() {
+        let code = match c {
+            ' ' => "Space".into(),
+            '.' => "Period".into(),
+            _ => format!("Key{}", c.to_ascii_uppercase()),
+        };
+        if c.is_ascii_uppercase() {
+            cdp.call(
+                Some(tab),
+                "Input.dispatchKeyEvent",
+                json!({"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","modifiers":8}),
+            )
+            .await;
+        }
+        for kind in ["rawKeyDown", "keyUp"] {
+            cdp.call(Some(tab),"Input.dispatchKeyEvent",json!({"type":kind,"key":c.to_string(),"code":code,"modifiers":if c.is_ascii_uppercase(){8}else{0}})).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        if c.is_ascii_uppercase() {
+            cdp.call(
+                Some(tab),
+                "Input.dispatchKeyEvent",
+                json!({"type":"keyUp","key":"Shift","code":"ShiftLeft"}),
+            )
+            .await;
+        }
+    }
+}
+
 async fn send_key(cdp: &mut Cdp, tab: &str, down: bool) {
     cdp.call(
         Some(tab),
@@ -666,6 +699,47 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             matches!(pointer,DesktopInput::Pointer{x:31..=32,y:23..=24,buttons:b} if b==buttons)
         );
     }
+    // Compare the complete burst against the VM test, including repeated letters,
+    // modifiers and punctuation. Check releases before accepting subsequent keys.
+    sentence(&mut cdp, &tab).await;
+    let expected = [
+        "KeyT", "KeyH", "KeyE", "Space", "KeyF", "KeyA", "KeyC", "KeyT", "KeyO", "KeyR", "KeyY",
+        "Space", "KeyI", "KeyS", "Space", "KeyS", "KeyT", "KeyI", "KeyL", "KeyL", "Space", "KeyR",
+        "KeyU", "KeyN", "KeyN", "KeyI", "KeyN", "KeyG", "Period",
+    ];
+    tokio::time::timeout(WAIT, async {
+        for (index, code) in expected.into_iter().enumerate() {
+            if index == 0 {
+                assert_eq!(
+                    next_input(&mut endpoint, control).await,
+                    DesktopInput::Key {
+                        code: "ShiftLeft".into(),
+                        down: true
+                    }
+                );
+            }
+            for down in [true, false] {
+                assert_eq!(
+                    next_input(&mut endpoint, control).await,
+                    DesktopInput::Key {
+                        code: code.to_string(),
+                        down
+                    }
+                );
+            }
+            if index == 0 {
+                assert_eq!(
+                    next_input(&mut endpoint, control).await,
+                    DesktopInput::Key {
+                        code: "ShiftLeft".into(),
+                        down: false
+                    }
+                );
+            }
+        }
+    })
+    .await
+    .expect("timed out receiving the complete keyboard trial");
     cdp.click(&tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
@@ -746,3 +820,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     endpoint.0.close(None).await.unwrap();
     server.stop().await;
 }
+
+#[cfg(feature = "desktop-pilot")]
+#[path = "installed_windows.rs"]
+mod installed_windows;
