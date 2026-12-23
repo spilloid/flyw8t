@@ -4,6 +4,9 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- The Windows device header offers **Request control** and **View only**. A stale passkey confirmation returns to the same device and mode once. Support invitations and RDP stay separate. The Windows x64 service candidate handles the signed-in physical console. It cannot connect at sign-in, while locked or at a UAC prompt.
+- Remote desktop defaults to **Ask first**. Administrators can require approval company-wide or explicitly enable **Notify with Stop** for an individual workstation with local opt-in. Technicians always need permission from the person at the workstation. See the [test evidence and remaining pilot gates](docs/desktop-acceptance.md#enrolled-windows-desktop-candidate).
+
 - The [internal VM alpha](scripts/desktop-alpha/README.md) adds continuous H.264, keyboard and pointer control, view-only, disconnect and reconnect on an explicitly armed device page. It requires a private hypervisor console and a live lab enrollment. The normal server and agent have no activation path for this adapter.
 
 - A test-only device page can show a short encrypted preview from an explicitly armed, signed-out Windows lab VM. The [acceptance ledger](docs/desktop-acceptance.md) distinguishes VM results from physical pilot requirements.
