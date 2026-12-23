@@ -12,6 +12,10 @@ rust-version.workspace = true
 name = "flyw8t-server"
 path = "src/main.rs"
 
+[[example]]
+name = "vm_desktop_alpha"
+required-features = ["desktop-pilot"]
+
 [features]
 desktop-pilot = ["flyw8t-protocol/desktop-pilot", "flyw8t-web/desktop-pilot"]
 native-media-test = ["flyw8t-helper/native-media-test"]

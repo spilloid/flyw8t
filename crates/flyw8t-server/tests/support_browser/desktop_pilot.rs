@@ -1,4 +1,4 @@
-//! Disposable TLS server and separate Chromium for a dedicated Windows VM at sign-in.
+//! Disposable TLS server and separate Chromium for the Windows desktop lab tests.
 #![cfg(target_os = "linux")]
 
 use super::{http_json, Cdp};
@@ -132,8 +132,13 @@ async fn sign_in(server: &TestServer, password: &str) -> (Browser, SoftKey) {
     (admin, passkey)
 }
 
-async fn wait_for_windows(server: &TestServer, organization: Uuid, token_hash: &[u8]) -> Uuid {
-    timeout(Duration::from_secs(6 * 60), async {
+async fn wait_for_windows(
+    server: &TestServer,
+    organization: Uuid,
+    token_hash: &[u8],
+    enrollment_timeout: Duration,
+) -> Uuid {
+    timeout(enrollment_timeout, async {
         loop {
             let device = sqlx::query_scalar::<_, Uuid>(
                 "SELECT d.id FROM devices d
@@ -156,7 +161,11 @@ async fn wait_for_windows(server: &TestServer, organization: Uuid, token_hash: &
         }
     })
     .await
-    .expect("Windows VM did not enroll, connect and send inventory within six minutes")
+    .unwrap_or_else(|_| {
+        panic!(
+            "Windows VM did not enroll, connect and send inventory within {enrollment_timeout:?}"
+        )
+    })
 }
 
 async fn wait_for_browser(
@@ -308,13 +317,11 @@ async fn assert_escape_denied(cdp: &mut Cdp, tab: &str, status: StatusCode) {
     assert_eq!(actual, json!(status.as_u16()), "Escape denial HTTP status");
 }
 
-async fn exercise_browser(
-    server: &TestServer,
+async fn launch_browser(
     device: Uuid,
     admin: &Browser,
     spki_pin: &str,
-    mode: PilotMode,
-) -> Option<u64> {
+) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
     let chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium"]
         .into_iter()
         .map(PathBuf::from)
@@ -365,21 +372,40 @@ async fn exercise_browser(
         )
         .await;
     assert_eq!(cookie["success"], true, "install the MFA session cookie");
+    (cdp, tab, child, profile)
+}
+
+async fn navigate_to_device(cdp: &mut Cdp, tab: &str, device: Uuid, ready: &str) {
     let device_path = format!("/devices/{device}");
     cdp.call(
-        Some(&tab),
+        Some(tab),
         "Page.navigate",
         json!({"url": format!("{BROWSER_ORIGIN}{device_path}")}),
     )
     .await;
     wait_for_browser(
+        cdp,
+        tab,
+        &format!("window.isSecureContext && location.pathname === '{device_path}' && ({ready})"),
+        "the desktop viewer on the enrolled device page",
+        Instant::now() + Duration::from_secs(15),
+    )
+    .await;
+}
+
+async fn exercise_browser(
+    server: &TestServer,
+    device: Uuid,
+    admin: &Browser,
+    spki_pin: &str,
+    mode: PilotMode,
+) -> Option<u64> {
+    let (mut cdp, tab, mut child, _profile) = launch_browser(device, admin, spki_pin).await;
+    navigate_to_device(
         &mut cdp,
         &tab,
-        &format!(
-            "window.isSecureContext && location.pathname === '{device_path}' && document.querySelector('#desktop-pilot-open')?.disabled === false"
-        ),
-        "the desktop pilot on the enrolled device page",
-        Instant::now() + Duration::from_secs(15),
+        device,
+        "document.querySelector('#desktop-pilot-open')?.disabled === false",
     )
     .await;
     assert_eq!(
@@ -584,10 +610,17 @@ async fn verify_audit(server: &TestServer, org: Uuid, device: Uuid, mode: PilotM
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a private Linux worker, PostgreSQL, Chromium and a Windows VM at sign-in"]
-async fn vm_sign_in_frame() {
-    let mode = PilotMode::from_env();
+struct VmLab {
+    server: TestServer,
+    admin: Browser,
+    org: Uuid,
+    device: Uuid,
+    spki_pin: String,
+    incarnation: Uuid,
+    signing_key: Ed25519KeyPair,
+}
+
+async fn start_vm_lab(enrollment_timeout: Duration) -> VmLab {
     let handoff_dir = EnrollmentFile::prepare_directory();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "10.0.2.100".into()])
         .expect("generate pilot TLS certificate");
@@ -626,8 +659,34 @@ async fn vm_sign_in_frame() {
         }),
     );
     println!("Waiting for the Windows VM to enroll over TLS and send inventory.");
-    let device = wait_for_windows(&server, org, &token_hash).await;
+    let device = wait_for_windows(&server, org, &token_hash, enrollment_timeout).await;
     drop(enrollment);
+    let sudo = admin.confirm_sudo(&server, &mut passkey, "/account").await;
+    assert_eq!(sudo.location(), "/account");
+    VmLab {
+        server,
+        admin,
+        org,
+        device,
+        spki_pin,
+        incarnation,
+        signing_key,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a private Linux worker, PostgreSQL, Chromium and a Windows VM at sign-in"]
+async fn vm_sign_in_frame() {
+    let mode = PilotMode::from_env();
+    let VmLab {
+        server,
+        admin,
+        org,
+        device,
+        spki_pin,
+        incarnation,
+        signing_key,
+    } = start_vm_lab(Duration::from_secs(12 * 60)).await;
     let armed = if mode == PilotMode::Escape {
         server
             .state
@@ -641,8 +700,6 @@ async fn vm_sign_in_frame() {
     };
     assert!(armed);
 
-    let sudo = admin.confirm_sudo(&server, &mut passkey, "/account").await;
-    assert_eq!(sudo.location(), "/account");
     let changed = exercise_browser(&server, device, &admin, &spki_pin, mode).await;
     verify_audit(&server, org, device, mode).await;
     server.stop().await;
@@ -659,4 +716,349 @@ async fn vm_sign_in_frame() {
             );
         }
     }
+}
+
+const ALPHA_FRAME_COUNT: &str =
+    "Number(document.querySelector('#desktop-alpha-frame')?.dataset.frames)";
+
+async fn wait_for_alpha_frame(cdp: &mut Cdp, tab: &str, device: Uuid, control: bool) {
+    wait_for_browser(
+        cdp,
+        tab,
+        &format!(
+            r#"(() => {{
+                const viewer = document.querySelector('#desktop-alpha');
+                const canvas = document.querySelector('#desktop-alpha-frame');
+                return location.pathname === '/devices/{device}' && typeof VideoDecoder === 'function'
+                    && viewer?.dataset.state === 'live' && viewer.dataset.control === '{control}'
+                    && canvas?.hidden === false && canvas.width > 0 && canvas.height > 0
+                    && Number(canvas.dataset.frames) > 0;
+            }})()"#
+        ),
+        "a rendered WebCodecs frame on the enrolled device page",
+        Instant::now() + Duration::from_secs(30),
+    )
+    .await;
+}
+
+async fn move_alpha_pointer(cdp: &mut Cdp, tab: &str, focus: bool) {
+    let point = cdp
+        .eval(
+            tab,
+            &format!(
+                r#"(() => {{
+                    const canvas = document.querySelector('#desktop-alpha-frame');
+                    canvas.scrollIntoView({{block: 'center'}});
+                    if ({focus}) canvas.focus({{preventScroll: true}});
+                    const rect = canvas.getBoundingClientRect();
+                    const left = Math.max(rect.left, 0), right = Math.min(rect.right, innerWidth);
+                    const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, innerHeight);
+                    const x = left + (right - left) * 0.35, y = top + (bottom - top) * 0.35;
+                    return document.elementFromPoint(x, y) === canvas ? {{x, y}} : null;
+                }})()"#
+            ),
+        )
+        .await;
+    cdp.call(
+        Some(tab),
+        "Input.dispatchMouseEvent",
+        json!({
+            "type": "mouseMoved",
+            "x": point["x"].as_f64().expect("visible canvas x coordinate"),
+            "y": point["y"].as_f64().expect("visible canvas y coordinate"),
+        }),
+    )
+    .await;
+}
+
+async fn measure_alpha_throughput(cdp: &mut Cdp, tab: &str) {
+    let before = cdp.eval(tab, ALPHA_FRAME_COUNT).await.as_u64().unwrap();
+    let started = Instant::now();
+    sleep(Duration::from_secs(4)).await;
+    let after = cdp.eval(tab, ALPHA_FRAME_COUNT).await.as_u64().unwrap();
+    assert!(after > before, "WebCodecs kept rendering frames");
+    println!(
+        "Alpha rendered {} frames in {} ms",
+        after - before,
+        started.elapsed().as_millis()
+    );
+}
+
+const ALPHA_CLEARED: &str = r#"
+    (() => {
+        const viewer = document.querySelector('#desktop-alpha');
+        const canvas = document.querySelector('#desktop-alpha-frame');
+        return viewer?.dataset.state === 'closed' && viewer.dataset.control === 'false'
+            && canvas?.hidden === true && canvas.width === 0 && canvas.height === 0
+            && canvas.dataset.frames === '0';
+    })()
+"#;
+
+async fn close_alpha(cdp: &mut Cdp, tab: &str) {
+    cdp.click(tab, "#desktop-alpha-close").await;
+    wait_for_browser(
+        cdp,
+        tab,
+        ALPHA_CLEARED,
+        "Close to disconnect and clear the alpha canvas",
+        Instant::now() + Duration::from_secs(10),
+    )
+    .await;
+}
+
+async fn revoke_live_alpha(cdp: &mut Cdp, viewer: &str, account: &str) {
+    // The viewer keeps its live socket while the normal Sign out form revokes the shared
+    // browser session in another tab. Track only the public canvas frame counter.
+    assert_eq!(
+        cdp.eval(
+            viewer,
+            r#"(() => {
+                const canvas = document.querySelector('#desktop-alpha-frame');
+                const evidence = window.alphaRevocation = {cleared: false, renderedAgain: false};
+                const observer = new MutationObserver(changes => {
+                    for (let index = 0; index < changes.length; index++) {
+                        const count = Number(changes[index + 1]?.oldValue ?? canvas.dataset.frames);
+                        if (count === 0) evidence.cleared = true;
+                        else if (evidence.cleared) evidence.renderedAgain = true;
+                    }
+                });
+                observer.observe(canvas, {
+                    attributes: true, attributeOldValue: true, attributeFilter: ['data-frames']
+                });
+                return Number(canvas.dataset.frames) > 0;
+            })()"#,
+        )
+        .await,
+        true,
+        "the fourth desktop session was rendering before sign-out"
+    );
+    cdp.click(account, "form.logout button[type=submit]").await;
+    wait_for_browser(
+        cdp,
+        account,
+        "location.pathname === '/login' && !!document.querySelector('form[action=\"/login\"]')",
+        "the normal Sign out form to return to sign-in",
+        Instant::now() + Duration::from_secs(10),
+    )
+    .await;
+    cdp.call(Some(viewer), "Page.bringToFront", json!({})).await;
+    wait_for_browser(
+        cdp,
+        viewer,
+        ALPHA_CLEARED,
+        "session revocation to stop the live alpha viewer and clear the canvas",
+        Instant::now() + Duration::from_secs(8),
+    )
+    .await;
+}
+
+#[derive(Clone, Copy)]
+enum AlphaEnd {
+    Close,
+    Revoked,
+}
+
+async fn verify_alpha_audit(
+    server: &TestServer,
+    org: Uuid,
+    device: Uuid,
+    sessions: &[(bool, AlphaEnd)],
+) {
+    type AlphaAuditRow = (String, String, Option<Uuid>, Option<bool>, Option<String>);
+    let expected = sessions.len() * 2;
+    let receipts = timeout(Duration::from_secs(15), async {
+        loop {
+            let rows: Vec<AlphaAuditRow> = sqlx::query_as(
+                "SELECT action, outcome, (detail->>'attempt_id')::uuid,
+                        (detail->>'control')::boolean, detail->>'reason'
+                 FROM audit_events WHERE organization_id = $1 AND target_id = $2
+                   AND action IN ('device.desktop_alpha.started', 'device.desktop_alpha.ended',
+                                  'device.desktop_alpha.outcome_unknown') ORDER BY id",
+            )
+            .bind(org)
+            .bind(device)
+            .fetch_all(&server.state.db)
+            .await
+            .expect("query alpha audit");
+            assert!(
+                rows.iter()
+                    .all(|row| row.0 != "device.desktop_alpha.outcome_unknown"),
+                "the provider must confirm alpha cleanup"
+            );
+            if rows.len() >= expected && server.state.desktop_alpha.is_idle_for(device) {
+                return rows;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("wait for paired alpha start and end events and lease release");
+    assert_eq!(receipts.len(), expected);
+    let mut attempts = Vec::new();
+    for (pair, (control, reason)) in receipts.as_chunks::<2>().0.iter().zip(sessions) {
+        let (start, start_outcome, start_attempt, start_control, _) = &pair[0];
+        let (end, end_outcome, end_attempt, end_control, end_reason) = &pair[1];
+        assert_eq!(start, "device.desktop_alpha.started");
+        assert_eq!(end, "device.desktop_alpha.ended");
+        assert_eq!(start_outcome, "success");
+        assert_eq!(end_outcome, "success");
+        match reason {
+            AlphaEnd::Close => assert!(matches!(
+                end_reason.as_deref(),
+                Some("browser_closed" | "stopped")
+            )),
+            AlphaEnd::Revoked => assert_eq!(end_reason.as_deref(), Some("access_revoked")),
+        }
+        assert_eq!(*start_control, Some(*control));
+        assert_eq!(*end_control, Some(*control));
+        assert!(start_attempt.is_some() && start_attempt == end_attempt);
+        assert!(
+            !attempts.contains(start_attempt),
+            "each browser connection starts a new audit attempt"
+        );
+        attempts.push(*start_attempt);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a private Linux worker, PostgreSQL, Chromium and an enrolled Windows VM"]
+async fn vm_desktop_alpha() {
+    let VmLab {
+        server,
+        admin,
+        org,
+        device,
+        spki_pin,
+        ..
+    } = start_vm_lab(Duration::from_secs(12 * 60)).await;
+    let connection = server
+        .state
+        .registry
+        .current_conn(device)
+        .expect("the Windows agent is connected");
+    assert!(server.state.desktop_alpha.arm(
+        device,
+        connection,
+        std::sync::Arc::new(super::alpha_provider::VmProvider),
+        true,
+    ));
+    let (mut cdp, tab, mut child, _profile) = launch_browser(device, &admin, &spki_pin).await;
+    navigate_to_device(
+        &mut cdp,
+        &tab,
+        device,
+        "document.querySelector('#desktop-alpha-control')?.disabled === false",
+    )
+    .await;
+
+    let closed_control = (true, AlphaEnd::Close);
+    let closed_view = (false, AlphaEnd::Close);
+    let opened = Instant::now();
+    cdp.click(&tab, "#desktop-alpha-control").await;
+    wait_for_alpha_frame(&mut cdp, &tab, device, true).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    println!("Alpha first frame in {} ms", opened.elapsed().as_millis());
+    move_alpha_pointer(&mut cdp, &tab, true).await;
+    let notepad = std::env::var("FLYW8T_TEST_VM_NOTEPAD").as_deref() == Ok("1");
+    if notepad {
+        super::alpha_acceptance::before_disconnect(&mut cdp, &tab).await;
+    } else {
+        measure_alpha_throughput(&mut cdp, &tab).await;
+    }
+
+    close_alpha(&mut cdp, &tab).await;
+    verify_alpha_audit(&server, org, device, &[closed_control]).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    println!("Alpha disconnected and the provider confirmed cleanup");
+
+    let reconnected = Instant::now();
+    cdp.click(&tab, "#desktop-alpha-reconnect").await;
+    wait_for_alpha_frame(&mut cdp, &tab, device, true).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    println!(
+        "Alpha control reconnect on the same agent in {} ms",
+        reconnected.elapsed().as_millis()
+    );
+    if notepad {
+        super::alpha_acceptance::after_reconnect(&mut cdp, &tab).await;
+        measure_alpha_throughput(&mut cdp, &tab).await;
+    }
+    close_alpha(&mut cdp, &tab).await;
+    verify_alpha_audit(&server, org, device, &[closed_control, closed_control]).await;
+
+    cdp.click(&tab, "#desktop-alpha-view").await;
+    wait_for_alpha_frame(&mut cdp, &tab, device, false).await;
+    let view_frames = cdp.eval(&tab, ALPHA_FRAME_COUNT).await.as_u64().unwrap();
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            "document.querySelector('#desktop-alpha-frame')?.tabIndex === -1 && document.querySelector('#desktop-alpha')?.dataset.control === 'false'",
+        )
+        .await,
+        true,
+        "the view-only session grants no browser input controls"
+    );
+    move_alpha_pointer(&mut cdp, &tab, false).await;
+    wait_for_browser(
+        &mut cdp,
+        &tab,
+        &format!(
+            "{ALPHA_FRAME_COUNT} > {view_frames} && document.querySelector('#desktop-alpha')?.dataset.control === 'false'"
+        ),
+        "view-only frames to continue after a local pointer move",
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    close_alpha(&mut cdp, &tab).await;
+    verify_alpha_audit(
+        &server,
+        org,
+        device,
+        &[closed_control, closed_control, closed_view],
+    )
+    .await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    println!("Alpha view-only rendered with input denied and all three attempts closed cleanly");
+
+    let account = cdp.open(&format!("{BROWSER_ORIGIN}/account")).await;
+    wait_for_browser(
+        &mut cdp,
+        &account,
+        "location.pathname === '/account' && !!document.querySelector('form.logout button[type=submit]')",
+        "the authenticated account page and Sign out form",
+        Instant::now() + Duration::from_secs(15),
+    )
+    .await;
+    cdp.click(&tab, "#desktop-alpha-control").await;
+    wait_for_alpha_frame(&mut cdp, &tab, device, true).await;
+    println!("Alpha revocation session rendered before sign-out");
+    revoke_live_alpha(&mut cdp, &tab, &account).await;
+    verify_alpha_audit(
+        &server,
+        org,
+        device,
+        &[
+            closed_control,
+            closed_control,
+            closed_view,
+            (true, AlphaEnd::Revoked),
+        ],
+    )
+    .await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            &format!(
+                "({ALPHA_CLEARED}) && window.alphaRevocation?.cleared === true && !window.alphaRevocation.renderedAgain"
+            ),
+        )
+        .await,
+        true,
+        "the revoked canvas stayed cleared after confirmed provider cleanup"
+    );
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    println!("Alpha sign-out stopped rendering and the audit confirmed access-revoked cleanup");
+    child.kill().await.expect("stop the alpha browser");
+    server.stop().await;
 }
