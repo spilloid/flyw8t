@@ -103,3 +103,15 @@ Build the [worker](../scripts/windows-secure-desktop-probe/README.md) and agent 
 - [ ] Check background management while signed out, audit correlation, service recovery and MCP isolation.
 - [ ] Record direct and forced TURN routes, time to first frame, pacing, readable text and latency distributions with hardware, driver and browser versions.
 - [ ] Validate protected signing, exact-ref CI and clean install, upgrade and rollback with identity preservation. Publication and production upgrades are deferred by the operator.
+
+## Hosted Flywat alpha canary, 2026-12-23
+
+The Flywat branch carries the desktop changes through `df8e221` on top of its own `420379e` baseline. The alpha database already used migration 24 for browser RDP. The port kept that history and all existing alpha migrations intact. The separate alpha build requires a recent local passkey confirmation and a live, matching Windows enrollment. It accepts a one-use local approval for up to 15 minutes, with five-minute browser leases. No operator approval is supplied by GitOps.
+
+| Check | Result |
+| --- | --- |
+| Server | [Alpha image workflow](https://github.com/spilloid/flyw8t/actions/runs/51335357413) built and smoke-tested `f9be378`. HomeLab commit `2d983c8` pinned `sha256:957799a51989b030d2f1d145001b40524865534c96ad384d69a1bb3b9faa3fa3` in the Flywat namespace. The rendered overlay and server dry run passed. Flux reported the revision applied and the rollout ready. The HomeLab ARC listener was unavailable. |
+| VM 107 | The existing FLYWAT-ALPHA canary reported Windows 11 Pro, signed out, RDP disabled, 1280×800. The guest's installed agent identity matched its active Flywat enrollment. Its agent checked in after rollout. No agent or operating system setting was changed. |
+| Transport | The first VM-side launch failed on a missing Python import. The operator used the corrected script from `6da80b2`. The pinned server uses the unchanged worker path. The pod confirmed eight H.264 access units, including IDR, SPS and PPS at 1,513 ms, and a clean helper close. No keyboard input was sent in this check. |
+| Access | HTTPS readiness, sign-in, the viewer asset, unauthenticated device redirect and Authentik authorization redirect passed. The server confirmed the short test window at 12:58:16 UTC, with expiry at 13:13:15 UTC. This checks the hosted adapter and admission path up to the operator approval. Interactive acceptance with the user's browser is separate. |
+| Stable | The separate stable deployment remained ready on 0.3.0 with its original image digest. No physical Windows acceptance or production rollout is inferred. |
