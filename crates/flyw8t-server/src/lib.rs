@@ -16,6 +16,8 @@ pub mod audit;
 pub mod auth;
 pub mod client_ip;
 pub mod config;
+#[cfg(feature = "desktop-pilot")]
+pub mod desktop_alpha;
 pub mod desktop_audit;
 #[cfg(feature = "desktop-pilot")]
 pub mod desktop_pilot;
@@ -75,6 +77,8 @@ pub struct AppState {
     pub registry: registry::Registry,
     #[cfg(feature = "desktop-pilot")]
     pub desktop_pilot: desktop_pilot::Pilot,
+    #[cfg(feature = "desktop-pilot")]
+    pub desktop_alpha: desktop_alpha::Alpha,
     pub limiter: ratelimit::RateLimiter,
     pub remote_access: Box<dyn remote_access::RemoteAccessProvider>,
     pub support: support::SupportHub,
@@ -112,6 +116,8 @@ pub async fn init(config: Config) -> anyhow::Result<Shared> {
         registry: Default::default(),
         #[cfg(feature = "desktop-pilot")]
         desktop_pilot: Default::default(),
+        #[cfg(feature = "desktop-pilot")]
+        desktop_alpha: Default::default(),
         limiter: Default::default(),
         remote_access: Box::new(remote_access::NotConfigured),
         support: Default::default(),
@@ -175,7 +181,12 @@ pub fn router(state: Shared) -> Router {
             "/api/devices/{id}/desktop-pilot/escape",
             post(desktop_pilot::escape).layer(axum::extract::DefaultBodyLimit::max(1024)),
         )
-        .route("/static/desktop-pilot.js", get(web::desktop_pilot_script));
+        .route("/static/desktop-pilot.js", get(web::desktop_pilot_script))
+        .route("/static/desktop-alpha.js", get(web::desktop_alpha_script))
+        .route(
+            "/api/devices/{id}/desktop-alpha",
+            get(desktop_alpha::socket),
+        );
 
     routes
         .merge(scim::routes())

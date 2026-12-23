@@ -47,6 +47,10 @@ pub const PASSKEY_JS: &str = include_str!("passkey.js");
 #[cfg(feature = "desktop-pilot")]
 pub const DESKTOP_PILOT_JS: &str = include_str!("desktop-pilot.js");
 
+/// Script for the live desktop lab alpha, served at `/static/desktop-alpha.js`.
+#[cfg(feature = "desktop-pilot")]
+pub const DESKTOP_ALPHA_JS: &str = include_str!("desktop-alpha.js");
+
 /// Icon served at `/static/icon.svg` and `/favicon.ico`.
 pub const ICON_SVG: &str = include_str!("icon.svg");
 

@@ -497,31 +497,42 @@ pub async fn device(
         });
         let context = ctx(&p, flash(q.m.as_deref()));
         #[cfg(feature = "desktop-pilot")]
-        if p.role == Role::Admin
-            && state.desktop_pilot.is_armed_for(id)
-            && flyw8t_web::desktop_pilot_visible(&context, &d)
-        {
-            let mut response = html(flyw8t_web::device_page_with_desktop_pilot(
-                &context,
-                d,
-                &history,
-                refreshing,
-                state.desktop_pilot.allows_escape(id),
-            ))?;
-            response.headers_mut().insert(
-                header::CONTENT_SECURITY_POLICY,
-                format!(
-                    "{}; script-src 'self'; connect-src 'self'",
-                    crate::CONSOLE_CSP
-                )
-                .parse()
-                .expect("static lab preview content security policy"),
-            );
-            return Ok(response);
+        if p.role == Role::Admin {
+            if state.desktop_alpha.is_armed_for(id) {
+                return desktop_lab_html(flyw8t_web::device_page_with_desktop_alpha(
+                    &context, d, &history, refreshing,
+                ));
+            }
+            if state.desktop_pilot.is_armed_for(id)
+                && flyw8t_web::desktop_pilot_visible(&context, &d)
+            {
+                return desktop_lab_html(flyw8t_web::device_page_with_desktop_pilot(
+                    &context,
+                    d,
+                    &history,
+                    refreshing,
+                    state.desktop_pilot.allows_escape(id),
+                ));
+            }
         }
         html(flyw8t_web::device_page(&context, d, &history, refreshing))
     })
     .await
+}
+
+#[cfg(feature = "desktop-pilot")]
+fn desktop_lab_html(body: String) -> AppResult<Response> {
+    let mut response = html(body)?;
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        format!(
+            "{}; script-src 'self'; connect-src 'self'",
+            crate::CONSOLE_CSP
+        )
+        .parse()
+        .expect("static desktop lab content security policy"),
+    );
+    Ok(response)
 }
 
 #[cfg(feature = "desktop-pilot")]
@@ -532,6 +543,18 @@ pub(crate) async fn desktop_pilot_script() -> Response {
             (header::CACHE_CONTROL, "no-cache"),
         ],
         flyw8t_web::DESKTOP_PILOT_JS,
+    )
+        .into_response()
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) async fn desktop_alpha_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        flyw8t_web::DESKTOP_ALPHA_JS,
     )
         .into_response()
 }

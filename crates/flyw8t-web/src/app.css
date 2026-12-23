@@ -326,6 +326,29 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
 .device-section dl.facts { grid-template-columns: minmax(6rem, 0.65fr) minmax(0, 1fr); }
 .device-section dl.facts dt { margin: 0; }
 #desktop-pilot-frame { display: block; max-width: 100%; height: auto; margin-top: 0.55rem; }
+.desktop-alpha {
+  display: grid;
+  gap: 0.75rem;
+  margin-block: 0.6rem;
+  padding: 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--surface);
+}
+.desktop-alpha-header p { margin: 0; color: var(--muted); }
+.desktop-alpha[data-state="error"] .desktop-alpha-header p { color: var(--bad-fg); }
+.desktop-alpha-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.desktop-alpha-actions .device-button { min-height: 2.75rem; }
+.desktop-alpha-actions .device-button:disabled { opacity: 0.55; cursor: default; }
+#desktop-alpha-frame {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: #111827;
+  border-radius: 6px;
+}
+#desktop-alpha[data-control="true"] #desktop-alpha-frame { touch-action: none; }
+#desktop-alpha-frame:focus { outline: 3px solid var(--accent); outline-offset: 3px; }
 .device-diagnostics .action {
   border: 0;
   border-top: 1px solid var(--line);
