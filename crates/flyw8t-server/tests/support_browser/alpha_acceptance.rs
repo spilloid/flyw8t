@@ -174,7 +174,7 @@ async fn wait_for(
     }
 }
 
-async fn verify_note(cdp: &mut Cdp, tab: &str) {
+async fn verify_note(cdp: &mut Cdp, tab: &str) -> Vec<Word> {
     wait_for(
         cdp,
         tab,
@@ -191,7 +191,7 @@ async fn verify_note(cdp: &mut Cdp, tab: &str) {
         },
         "Notepad menus and the complete test sentence",
     )
-    .await;
+    .await
 }
 
 // Read only the account heading, using a high-contrast crop for the
@@ -433,8 +433,89 @@ pub(super) async fn before_disconnect(cdp: &mut Cdp, tab: &str) {
     sleep(Duration::from_secs(3)).await;
 }
 
+// Measure the actual selection and deselection of a word on the rendered
+// Notepad line. Restrict the sample to the word so that clocks, caret blinks
+// and unrelated animation cannot qualify as feedback.
+async fn selection_response(cdp: &mut Cdp, tab: &str, word: &Word) {
+    assert_eq!(
+        cdp.eval(
+            tab,
+            &format!(
+                r#"(() => {{
+        const canvas=document.querySelector('#desktop-alpha-frame');
+        canvas.focus({{preventScroll:true}});
+        const ctx=canvas.getContext('2d');
+        const pixels=()=>ctx.getImageData({}-16,{}-4,32,8).data;
+        window.sampleSelection=code=>{{
+            const listener=event=>{{
+                if(event.code!==code) return;
+                canvas.removeEventListener('keydown',listener,true);
+                const start=performance.now();
+                const before=pixels();
+                window.selectionResult=new Promise(resolve=>{{
+                    const observer=new MutationObserver(()=>{{
+                        const after=pixels();
+                        let changed=0;
+                        for(let i=0;i<before.length;i+=4){{
+                            if(Math.abs(after[i]-before[i])+Math.abs(after[i+1]-before[i+1])
+                                +Math.abs(after[i+2]-before[i+2])>80) changed++;
+                        }}
+                        if(changed>96){{
+                            observer.disconnect();
+                            clearTimeout(timer);
+                            resolve(Math.round(performance.now()-start));
+                        }}
+                    }});
+                    observer.observe(canvas,{{attributes:true,attributeFilter:['data-frames']}});
+                    const timer=setTimeout(()=>{{observer.disconnect(); resolve(null);}},3000);
+                }});
+            }};
+            window.selectionResult=null;
+            canvas.addEventListener('keydown',listener,true);
+        }};
+        return document.activeElement===canvas && document.hasFocus();
+    }})()"#,
+                word.x, word.y
+            )
+        )
+        .await,
+        true
+    );
+    let mut timings = Vec::new();
+    for _ in 0..10 {
+        for code in ["KeyA", "ArrowRight"] {
+            sleep(Duration::from_millis(120)).await;
+            cdp.eval(tab, &format!("window.sampleSelection('{code}')"))
+                .await;
+            if code == "KeyA" {
+                edge(cdp, tab, "ControlLeft", true).await;
+            }
+            press(cdp, tab, code).await;
+            if code == "KeyA" {
+                edge(cdp, tab, "ControlLeft", false).await;
+            }
+            let ms = cdp.eval(tab, "window.selectionResult").await;
+            timings.push(ms.as_u64().expect("missing Notepad selection change"));
+        }
+    }
+    timings.sort_unstable();
+    println!(
+        "Notepad selection response over 20 changes in ms. Median {} p95 {} maximum {}",
+        (timings[9] + timings[10]) / 2,
+        timings[18],
+        timings[19]
+    );
+}
+
 pub(super) async fn after_reconnect(cdp: &mut Cdp, tab: &str) {
-    verify_note(cdp, tab).await;
+    let words = verify_note(cdp, tab).await;
     println!("Notepad sentence verified before any keyboard input on reconnect.");
-    sleep(Duration::from_secs(3)).await;
+    sleep(Duration::from_secs(1)).await;
+    let word = words
+        .iter()
+        .rev()
+        .find(|w| w.text == "factory")
+        .expect("sample word in note");
+    selection_response(cdp, tab, word).await;
+    verify_note(cdp, tab).await;
 }
