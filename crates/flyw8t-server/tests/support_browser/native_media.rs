@@ -27,10 +27,6 @@ impl Consent for FixtureWindow {
     }
 }
 
-// One 64×48 solid-blue H.264 keyframe. Generated from FFmpeg's color source with libx264,
-// baseline at level 3.1 and filter_units=remove_types=6. Contains no captured screen data.
-const BLUE_FRAME: &str = "000000016742c01fda11ec0440000003004000000423c60ca80000000168ce0fc80000016588843a118a00023171c00043ca38000805c9c9c9d75d75d75d75e0";
-
 fn synthetic_keyframe() -> (&'static str, Vec<u8>) {
     use std::env::{var, VarError};
     match var("FLYW8T_TEST_SYNTHETIC_H264_HEX") {

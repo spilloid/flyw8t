@@ -534,7 +534,22 @@ pub async fn device(
                     p.can(Permission::ManageDesktopPolicy),
                 ),
             );
-            let unavailable = crate::desktop_admission::unavailable(&p, policy, status.as_ref());
+            let unavailable = match state.registry.current_conn(id) {
+                Some(conn)
+                    if !state.registry.has_capability(
+                        id,
+                        conn,
+                        flyw8t_protocol::desktop::CAP_DESKTOP_LIVE,
+                    ) || !state.registry.has_capability(
+                        id,
+                        conn,
+                        flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS,
+                    ) =>
+                {
+                    Some("The connected agent does not support enrolled Windows desktop sessions.")
+                }
+                _ => crate::desktop_admission::unavailable(&p, policy, status.as_ref()),
+            };
             return desktop_html(flyw8t_web::device_page_with_desktop_status(
                 &context,
                 d,

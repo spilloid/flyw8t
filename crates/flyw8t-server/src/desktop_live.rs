@@ -40,10 +40,13 @@ struct Live {
     request: Request,
     binding: Binding,
     start: Instant,
+    stop_sent: bool,
 }
 impl Drop for Live {
     fn drop(&mut self) {
-        self.input(DesktopInput::Stop);
+        if !self.stop_sent {
+            self.input(DesktopInput::Stop);
+        }
     }
 }
 
@@ -94,12 +97,13 @@ pub(crate) async fn run(
         start_before: attempt.start_before,
         active_until: now + ACTIVE,
     };
-    let live = Live {
+    let mut live = Live {
         state,
         viewer,
         request: r,
         binding,
         start: Instant::now(),
+        stop_sent: false,
     };
     let Ok(Ok(mut evidence)) = timeout(
         IO,
@@ -131,7 +135,7 @@ pub(crate) async fn run(
         return;
     }
     let reason = live.relay(&mut ws, &mut rx, &mut evidence).await;
-    live.input(DesktopInput::Stop);
+    live.stop_sent = live.input(DesktopInput::Stop);
     ended(&mut ws, reason).await;
     // A Stop request is not evidence of endpoint cleanup. Leave unknown outcomes
     // to the durable observer if the device never acknowledges the stop.
@@ -161,7 +165,12 @@ impl Live {
         rx: &mut mpsc::Receiver<DesktopEvent>,
         proof: &mut watch::Receiver<State>,
     ) -> &'static str {
-        if !send(ws,Message::Text(json!({"type":"waiting","approval":self.viewer.role!=flyw8t_domain::Role::Admin || !self.request.policy.allows_unattended()}).to_string().into())).await{return "closed"}
+        let approval = self.viewer.role != flyw8t_domain::Role::Admin
+            || !self.request.policy.allows_unattended();
+        let waiting = json!({"type":"waiting","approval":approval});
+        if !send(ws, Message::Text(waiting.to_string().into())).await {
+            return "closed";
+        }
         let mut tick = tokio::time::interval(Duration::from_millis(750));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let r = self.request;
@@ -181,48 +190,83 @@ impl Live {
             }
             tokio::select! {
                 biased;
-                _=tokio::time::sleep_until(self.start+ACTIVE)=>return "reauthenticate",
-                _=tokio::time::sleep_until(self.start+START),if !ready=>return "timeout",
-                changed=proof.changed()=>{if changed.is_err(){return "unavailable"}}
-                _=tick.tick()=>{
-                    if let Err(reason)=recheck(&self.state,&self.viewer,r,false).await{return reason}
-                    if !self.state.registry.send_on(r.device,r.connection,ServerMsg::DesktopKeepAlive{binding:self.binding}){return "unavailable"}
+                _ = tokio::time::sleep_until(self.start + ACTIVE) => return "reauthenticate",
+                _ = tokio::time::sleep_until(self.start + START), if !ready => return "timeout",
+                changed = proof.changed() => {
+                    if changed.is_err() { return "unavailable" }
                 }
-                event=rx.recv()=>{
-                    let frame=match event{
-                        Some(DesktopEvent::Declined)=>return "denied",
-                        Some(DesktopEvent::Timeout)=>return "timeout",
-                        Some(DesktopEvent::Unavailable)|None=>return "unavailable",
-                        Some(DesktopEvent::Frame{annex_b})=>{
-                            // The agent reports only after writing the first picture.
-                            // Hold that picture until its bound receipt has committed.
-                            if !ready && *proof.borrow()==State::AwaitingEndpoint && !matches!(timeout(IO,proof.changed()).await,Ok(Ok(()))){return "unavailable"}
-                            if *proof.borrow()!=State::Started || annex_b.len()>MAX_DESKTOP_FRAME.div_ceil(3)*4{return "unavailable"}
-                            let Ok(frame)=STANDARD.decode(annex_b) else{return "unavailable"};
-                            if frame.len()>MAX_DESKTOP_FRAME || frame.len()<5 || !(frame.starts_with(&[0,0,1])||frame.starts_with(&[0,0,0,1])){return "unavailable"}
-                            frame
-                        }
+                _ = tick.tick() => {
+                    if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
+                        return reason
+                    }
+                    let renew = ServerMsg::DesktopKeepAlive { binding: self.binding };
+                    if !self.state.registry.send_on(r.device, r.connection, renew) {
+                        return "unavailable"
+                    }
+                }
+                event = rx.recv() => {
+                    let frame = match picture(event, proof).await {
+                        Ok(bytes) => bytes,
+                        Err(reason) => return reason,
                     };
                     if !ready {
-                        if let Err(reason)=recheck(&self.state,&self.viewer,r,false).await{return reason}
-                        if !send(ws,Message::Text(json!({"type":"ready","control":r.control}).to_string().into())).await{return "closed"}
-                        ready=true;
+                        if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
+                            return reason
+                        }
+                        let response = json!({"type":"ready","control":r.control});
+                        if !send(ws, Message::Text(response.to_string().into())).await {
+                            return "closed"
+                        }
+                        ready = true;
                     }
-                    if *proof.borrow()!=State::Started || self.start.elapsed()>=ACTIVE{return "access_revoked"}
-                    if !send(ws,Message::Binary(frame.into())).await{return "closed"}
+                    if *proof.borrow() != State::Started { return "access_revoked" }
+                    if self.start.elapsed() >= ACTIVE { return "reauthenticate" }
+                    if !send(ws, Message::Binary(frame.into())).await { return "closed" }
                 }
-                msg=ws.recv()=>{
-                    let text=match msg{
-                        Some(Ok(Message::Text(text)))=>text,
-                        Some(Ok(Message::Ping(_)|Message::Pong(_)))=>continue,
-                        _=>return "closed",
+                msg = ws.recv() => {
+                    let text = match msg {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                        _ => return "closed",
                     };
-                    let Ok(input)=serde_json::from_str::<DesktopInput>(&text) else{return "closed"};
-                    if matches!(input,DesktopInput::Stop){return "closed"}
-                    if !ready || !r.control || *proof.borrow()!=State::Started{return "access_revoked"}
-                    if !self.input(input){return "unavailable"}
+                    let Ok(input) = serde_json::from_str::<DesktopInput>(&text) else { return "closed" };
+                    if matches!(input, DesktopInput::Stop) { return "closed" }
+                    if !ready || !r.control || *proof.borrow() != State::Started {
+                        return "access_revoked"
+                    }
+                    if !self.input(input) { return "unavailable" }
                 }
             }
         }
     }
+}
+
+async fn picture(
+    event: Option<DesktopEvent>,
+    proof: &mut watch::Receiver<State>,
+) -> Result<Vec<u8>, &'static str> {
+    let annex_b = match event {
+        Some(DesktopEvent::Declined) => return Err("denied"),
+        Some(DesktopEvent::Timeout) => return Err("timeout"),
+        Some(DesktopEvent::Unavailable) | None => return Err("unavailable"),
+        Some(DesktopEvent::Frame { annex_b }) => annex_b,
+    };
+    // The endpoint writes the first picture before reporting that it was sent.
+    // Do not forward it before the matching durable receipt.
+    if *proof.borrow() == State::AwaitingEndpoint
+        && !matches!(timeout(IO, proof.changed()).await, Ok(Ok(())))
+    {
+        return Err("unavailable");
+    }
+    if *proof.borrow() != State::Started || annex_b.len() > MAX_DESKTOP_FRAME.div_ceil(3) * 4 {
+        return Err("unavailable");
+    }
+    let frame = STANDARD.decode(annex_b).map_err(|_| "unavailable")?;
+    if frame.len() > MAX_DESKTOP_FRAME
+        || frame.len() < 5
+        || !(frame.starts_with(&[0, 0, 1]) || frame.starts_with(&[0, 0, 0, 1]))
+    {
+        return Err("unavailable");
+    }
+    Ok(frame)
 }

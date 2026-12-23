@@ -231,6 +231,7 @@ async fn check(
     let choices = if lab {
         #[cfg(feature = "desktop-pilot")]
         if p.role != Role::Admin
+            || policy.source == flyw8t_web::model::DesktopPolicySource::Company
             || (control && !state.desktop_alpha.allows_control(device))
             || !state.desktop_alpha.current(device, connection)
         {
@@ -322,7 +323,15 @@ pub(crate) async fn admit(
         if start.resume.is_some() {
             return Err(expired());
         }
-        let targets:Vec<_>=c.choices.iter().enumerate().map(|(i,id)|json!({"id":id,"label":format!("Windows console {} ({})",i+1,&id.to_string()[..8])})).collect();
+        let targets: Vec<_> = c
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let label = format!("Windows console {} ({})", i + 1, &id.to_string()[..8]);
+                json!({"id":id,"label":label})
+            })
+            .collect();
         return Ok((StatusCode::CONFLICT, Json(json!({"targets":targets}))).into_response());
     }
     let mut response = state
