@@ -36,7 +36,7 @@ const DIFF_CELLS: usize = 2_000_000;
 /// Unchanged lines kept around each change in a diff.
 const CONTEXT: usize = 3;
 /// CSP for the editor page: the console's policy plus same-origin script (Tab and file loading; ADR-0014).
-const EDITOR_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; manifest-src 'self'; \
+const EDITOR_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; manifest-src 'self'; \
      form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 fn language(v: &str) -> Option<(&'static str, &'static str, &'static str)> {

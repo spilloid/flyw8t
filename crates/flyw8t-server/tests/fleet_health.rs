@@ -314,10 +314,10 @@ async fn a_new_enrollment_token_comes_with_the_commands_to_run() {
     assert!(again.body.contains("Flyw8t-Setup-x64.exe --quiet"));
     assert!(again.body.contains("Download Intune bundle"));
     assert!(again.body.contains("Download Intune detection script"));
-    assert!(!again.headers["content-security-policy"]
-        .to_str()
-        .unwrap()
-        .contains("script-src"));
+    let policy = again.headers["content-security-policy"].to_str().unwrap();
+    assert!(policy.ends_with(&format!("script-src '{}'", *flyw8t_web::CONSOLE_INTEGRITY)));
+    assert!(!policy.contains("unsafe-inline"));
+    assert!(!r.body.contains("/static/console.js"));
 
     // The token shown separately can enroll a device.
     let agent = TestAgent::enroll(&server.url(), &token).await.unwrap();

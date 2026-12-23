@@ -649,11 +649,12 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+    sqlx::query("UPDATE devices SET hostname='workstation.example.test', display_name='Studio PC', os_family='windows' WHERE id = $1")
         .bind(device)
         .execute(&server.state.db)
         .await
         .unwrap();
+    crate::common::seed_console_inventory(&server, device).await;
 
     let target = Uuid::new_v4();
     let cfg = AgentConfig::load(dir.path()).unwrap();
@@ -664,6 +665,46 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     let device_path = format!("/devices/{device}");
     navigate(&mut cdp, &tab, &format!("{base}{device_path}")).await;
     device_ready(&mut cdp, &tab, &device_path).await;
+
+    // The header uses the live registry. Inventory is intentionally older.
+    cdp.wait_for(&tab, "independent live and report signals",
+        "document.body.hasAttribute('data-console-ready') && document.querySelector('.device-heading').textContent.includes('Connected · live') && document.querySelector('.device-snapshot time').textContent.includes('24 min ago')", WAIT).await;
+    if std::env::var_os("FLYW8T_CAPTURE_SIMULATED_CONSOLE").is_some() {
+        cdp.call(
+            Some(&tab),
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width":1366,"height":980,"deviceScaleFactor":1,"mobile":false
+            }),
+        )
+        .await;
+        cdp.eval(&tab, "document.fonts.ready.then(()=>Promise.all([...document.images].map(img=>img.decode())))").await;
+        let shot = cdp
+            .call(
+                Some(&tab),
+                "Page.captureScreenshot",
+                json!({"format":"png","captureBeyondViewport":true}),
+            )
+            .await;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-capture");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("console-connected.png"),
+            STANDARD.decode(shot["data"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+    }
+    // Keyboard shortcuts must reach the same policy check and picker as a click.
+    // Intercept only this test's default navigation, leaving the application intact.
+    assert_eq!(cdp.eval(&tab,r#"(() => {
+        const seen = [];
+        const check = document.querySelector('[data-console-action=terminal]').form;
+        const picker = document.querySelector('[data-console-action=script]');
+        check.addEventListener('submit', e => { e.preventDefault(); seen.push(check.action); }, {once:true});
+        picker.addEventListener('click', e => { e.preventDefault(); seen.push(picker.href); }, {once:true});
+        for (const key of ['t','r']) document.body.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true}));
+        return seen.map(url=>new URL(url).pathname);
+    })()"#).await, json!([format!("{device_path}/background-terminal/check"),format!("{device_path}/scripts")]));
 
     cdp.click(&tab, "#desktop-alpha-control").await;
     let control = next_grant(&mut endpoint).await;

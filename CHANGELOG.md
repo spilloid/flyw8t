@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- The [technician console](docs/console.md) brings device actions, connection state, the age of the latest report and recent activity together. Search authorized devices by name or address with **Cmd/Ctrl + K**. Star a device for quick access in this browser.
+
 - The Windows device header offers **Request control** and **View only**. A stale passkey confirmation returns to the same device and mode once. Support invitations and RDP stay separate. The Windows x64 service candidate handles the signed-in physical console. It cannot connect at sign-in, while locked or at a UAC prompt.
 - Remote desktop defaults to **Ask first**. Administrators can require approval company-wide or explicitly enable **Notify with Stop** for an individual workstation with local opt-in. Technicians always need permission from the person at the workstation. See the [test evidence and remaining pilot gates](docs/desktop-acceptance.md#enrolled-windows-desktop-candidate).
 

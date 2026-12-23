@@ -244,6 +244,7 @@ pub fn router(state: Shared) -> Router {
         .route("/sudo", get(passkeys::sudo_form).post(passkeys::sudo))
         .route("/", get(web::overview))
         .route("/devices", get(web::devices))
+        .route("/console/devices", get(web::palette_devices))
         .route("/workspace-devices", get(web::workspace_devices))
         .route("/network", get(network::workspace))
         .route("/network/assets/{id}", get(network::detail))
@@ -435,6 +436,8 @@ pub fn router(state: Shared) -> Router {
         .route("/static/xterm.css", get(xterm_stylesheet))
         .route("/static/editor.js", get(editor_script))
         .route("/static/passkey.js", get(passkey_script))
+        .route("/static/console.js", get(console_script))
+        .route("/static/console/{name}", get(console_asset))
         .route("/static/app.css", get(stylesheet))
         .route("/static/icon.svg", get(icon))
         .route("/static/icons/{name}", get(app_icon))
@@ -555,6 +558,27 @@ async fn support_script() -> Response {
         flyw8t_web::SUPPORT_JS,
     )
         .into_response()
+}
+
+async fn console_asset(Path(name): Path<String>) -> Response {
+    match flyw8t_web::CONSOLE_ASSETS
+        .iter()
+        .find(|(n, _, _)| *n == name)
+    {
+        Some((_, ty, bytes)) => (
+            [
+                (header::CONTENT_TYPE, *ty),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            *bytes,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn console_script() -> Response {
+    terminal_asset("text/javascript; charset=utf-8", flyw8t_web::CONSOLE_JS)
 }
 
 async fn terminal_script() -> Response {
@@ -771,12 +795,27 @@ async fn security_headers(State(state): State<Shared>, req: Request, next: Next)
             "same-origin"
         },
     );
-    set(h, header::CONTENT_SECURITY_POLICY, CONSOLE_CSP);
+    if h.get(header::CONTENT_TYPE)
+        .is_some_and(|t| t.as_bytes().starts_with(b"text/html"))
+    {
+        static SHELL_CSP: std::sync::LazyLock<HeaderValue> = std::sync::LazyLock::new(|| {
+            format!(
+                "{CONSOLE_CSP}; connect-src 'self'; script-src '{}'",
+                *flyw8t_web::CONSOLE_INTEGRITY
+            )
+            .parse()
+            .expect("static shell policy")
+        });
+        h.entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert_with(|| SHELL_CSP.clone());
+    } else {
+        set(h, header::CONTENT_SECURITY_POLICY, CONSOLE_CSP);
+    }
     set(h, header::CACHE_CONTROL, "no-store");
     resp
 }
 
-const CONSOLE_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const CONSOLE_CSP: &str = "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Listens for work announced by any server instance (`jobs::DISPATCH_CHANNEL`) and runs a
 /// dispatch pass for each announced device connected here. With one instance this only

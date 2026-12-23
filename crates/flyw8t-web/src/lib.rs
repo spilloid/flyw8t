@@ -18,7 +18,62 @@ pub use network::*;
 pub use pages::*;
 
 /// Stylesheet served at `/static/app.css`.
-pub const STYLESHEET: &str = include_str!("app.css");
+pub const STYLESHEET: &str = concat!(
+    include_str!("app.css"),
+    "\n",
+    include_str!("console.css"),
+    "\n",
+    include_str!("device.css"),
+    "\n",
+    include_str!("palette.css")
+);
+
+pub const CONSOLE_JS: &str = concat!(
+    include_str!("shell.js"),
+    "\n;\n",
+    include_str!("palette.js"),
+    "\n;\n",
+    include_str!("device.js")
+);
+
+/// Keep ordinary pages restricted to this exact external script. The server and
+/// the integrity attribute share a digest computed once from the embedded bytes.
+pub static CONSOLE_INTEGRITY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use base64::Engine;
+    let digest = ring::digest::digest(&ring::digest::SHA256, CONSOLE_JS.as_bytes());
+    format!(
+        "sha256-{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    )
+});
+
+pub const CONSOLE_ASSETS: &[(&str, &str, &[u8])] = &[
+    (
+        "inter.woff2",
+        "font/woff2",
+        include_bytes!("vendor/console/inter.woff2"),
+    ),
+    (
+        "lookout.png",
+        "image/png",
+        include_bytes!("vendor/console/lookout.png"),
+    ),
+    (
+        "mark.svg",
+        "image/svg+xml",
+        include_bytes!("vendor/console/mark.svg"),
+    ),
+    (
+        "inter-license.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("vendor/console/inter-license.txt"),
+    ),
+    (
+        "lucide-license.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("vendor/console/lucide-license.txt"),
+    ),
+];
 
 /// Inline script authorized by its CSP hash only on the one-time enrollment confirmation.
 pub const ENROLLMENT_COPY_JS: &str = include_str!("enrollment_copy.js");

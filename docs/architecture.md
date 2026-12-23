@@ -95,9 +95,11 @@ The center of the product. Summary here; the contract is [job-lifecycle.md](job-
 
 ## Web console (implemented)
 
-Server-rendered Leptos (SSR only, no WASM yet: [ADR-0003](decisions/ADR-0003-web-ui-ssr-first.md)). Every page is complete HTML that works without JavaScript; in-flight job pages refresh themselves with a meta refresh until the job is final. Live data and cached data are labelled differently: a connection badge comes from the live registry, and inventory says "reported by the device, collected …, cached, not live" with a freshness badge. Navigation shows only what exists: Overview, Devices, Organizations, Jobs, Support (technicians and admins), plus Audit and Administration for admins. Technicians can view individual device activity in their assigned organizations. Device activity links to linked screen shares when the viewer is the owner or an administrator. Monitoring, Scripts and Automations from the founding brief are on the [roadmap](roadmap.md) rather than shown as empty pages.
+The [technician console](console.md) uses server-rendered Leptos ([ADR-0003](decisions/ADR-0003-web-ui-ssr-first.md)). The server renders navigation, device sections, forms and links based on the current principal. With JavaScript disabled, device sections appear together and retain their anchors. A locally served script adds section switching, command search, favorites, preferences and keyboard navigation. Interactive viewers and the browser terminal require JavaScript.
 
-Validated by `tests/ui_capture.rs` (STD-008): 16 pages × 3 widths × 2 color schemes in headless Chrome, failing on horizontal overflow or any browser error.
+The connection badge reads the live agent registry. The inventory timestamp belongs to the stored report. The overview requests the five most recent entries from the same scoped query as the activity page when the principal has device activity permission. Other users see their permitted job history. The server checks permission and organization membership on each device search and favorite lookup.
+
+The browser suite in `tests/ui_capture.rs` checks pages under light and dark system preferences, horizontal overflow and browser errors. It also checks the Windows device page at six viewport sizes with reduced motion, including a 683 CSS pixel viewport at 2× scale.
 
 Device monitoring shows the latest stored report and charts the most recent 24 snapshots in receipt order. The agent collects inventory on connection and periodically while connected. **Refresh data** queues the existing allowlisted inventory job. Its verified result joins the same history, and the device page tracks the pending job while the agent is connected.
 

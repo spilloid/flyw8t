@@ -1634,10 +1634,12 @@ dependencies = [
 name = "flyw8t-web"
 version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "flyw8t-domain",
  "flyw8t-protocol",
  "leptos",
  "qrcode",
+ "ring",
  "serde",
  "serde_json",
  "time",

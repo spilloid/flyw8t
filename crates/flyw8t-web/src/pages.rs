@@ -7,6 +7,21 @@ use flyw8t_protocol::{script::WindowsExecutionAccount, CATALOG};
 use leptos::prelude::*;
 use time::{Duration, OffsetDateTime};
 
+/// Only the vendored Lucide paths are trusted as SVG markup.
+fn icon(name: &str) -> impl IntoView {
+    static ICONS: std::sync::LazyLock<std::collections::HashMap<String, String>> =
+        std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("vendor/console/lucide.json"))
+                .expect("valid Lucide icons")
+        });
+    let paths = ICONS.get(name).map(String::as_str).unwrap_or_default();
+    view! {
+        <svg class="console-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+            stroke-linejoin="round" inner_html=paths></svg>
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
     Overview,
@@ -77,22 +92,38 @@ fn shell_with(
     script: Option<&'static str>,
     body: impl IntoView + 'static,
 ) -> String {
-    // Grouped by what a technician is doing. The labels show only where the navigation is a column.
-    let mut work = vec![(Nav::Jobs, "/jobs", "Jobs")];
+    console_frame(title, ctx, active, refresh, script, true, body)
+}
+
+fn console_frame(
+    title: &str,
+    ctx: &PageCtx,
+    active: Nav,
+    refresh: Option<u32>,
+    script: Option<&'static str>,
+    enhance: bool,
+    body: impl IntoView + 'static,
+) -> String {
+    let mut work = vec![(Nav::Jobs, "/jobs", "Jobs", "ListChecks")];
     if ctx.can_view_scripts {
-        work.push((Nav::Scripts, "/scripts", "Scripts"));
+        work.push((Nav::Scripts, "/scripts", "Scripts", "FileCode2"));
     }
     if ctx.can_support {
-        work.push((Nav::Support, "/support", "Support"));
+        work.push((Nav::Support, "/support", "Support", "LifeBuoy"));
     }
     let mut groups = vec![
         (
             "Fleet",
             vec![
-                (Nav::Overview, "/", "Overview"),
-                (Nav::Devices, "/devices", "Devices"),
-                (Nav::Network, "/network", "Network"),
-                (Nav::Organizations, "/organizations", "Organizations"),
+                (Nav::Overview, "/", "Overview", "LayoutDashboard"),
+                (Nav::Devices, "/devices", "Devices", "Monitor"),
+                (Nav::Network, "/network", "Network", "Network"),
+                (
+                    Nav::Organizations,
+                    "/organizations",
+                    "Organizations",
+                    "Building2",
+                ),
             ],
         ),
         ("Work", work),
@@ -100,10 +131,15 @@ fn shell_with(
     if ctx.role == flyw8t_domain::Role::HostedViewer.as_str() {
         let mut hosted = Vec::new();
         if ctx.can_enroll {
-            hosted.push((Nav::Devices, "/workspace-devices", "Workspace devices"));
+            hosted.push((
+                Nav::Devices,
+                "/workspace-devices",
+                "Workspace devices",
+                "Monitor",
+            ));
         }
         if ctx.can_support {
-            hosted.push((Nav::Support, "/support", "Support"));
+            hosted.push((Nav::Support, "/support", "Support", "LifeBuoy"));
         }
         groups = vec![("Work", hosted)];
     }
@@ -111,58 +147,159 @@ fn shell_with(
         groups.push((
             "Control",
             vec![
-                (Nav::Audit, "/audit", "Audit"),
-                (Nav::Admin, "/admin", "Administration"),
+                (Nav::Audit, "/audit", "Audit", "ScrollText"),
+                (Nav::Admin, "/admin", "Administration", "Settings2"),
             ],
         ));
     }
+    let active_route = groups
+        .iter()
+        .find_map(|(_, items)| items.iter().find(|(nav, _, _, _)| *nav == active).copied());
     let family = (!ctx.family.is_empty()).then(|| {
         let links = ctx
             .family
             .iter()
-            .map(|l| view! { <a href=l.url.clone() rel="noopener noreferrer" class="family">{l.label.clone()}</a> })
+            .map(|l| view! {
+                <a href=l.url.clone() rel="noopener noreferrer" class="side-item" title=l.label.clone() aria-label=l.label.clone()>
+                    {icon("Globe")}<span class="console-collapse">{l.label.clone()}</span>
+                </a>
+            })
             .collect_view();
-        view! { <div class="navgroup"><span class="navlabel">"Products"</span>{links}</div> }
+        view! { <div class="console-nav-group"><span class="console-nav-label">"Products"</span>{links}</div> }
     });
     let nav = groups
         .into_iter()
+        .filter(|(_, items)| !items.is_empty())
         .map(|(group, items)| {
             let links = items
                 .into_iter()
-                .map(|(n, href, label)| {
+                .map(|(n, href, label, glyph)| {
                     let current = (n == active).then_some("page");
-                    view! { <a href=href aria-current=current>{label}</a> }
+                    view! {
+                        <a href=href class="side-item" aria-current=current aria-label=label title=label>
+                            {icon(glyph)}<span class="console-collapse">{label}</span>
+                        </a>
+                    }
                 })
                 .collect_view();
-            view! { <div class="navgroup"><span class="navlabel">{group}</span>{links}</div> }
+            view! { <div class="console-nav-group"><span class="console-nav-label">{group}</span>{links}</div> }
         })
         .collect_view();
     let version = format!("flyw8t {} · pre-release", ctx.version);
     let flash = ctx.flash.clone().map(|f| {
-        let class = if f.ok { "flash ok" } else { "flash bad" };
+        let class = if f.ok {
+            "console-flash flash ok"
+        } else {
+            "console-flash flash bad"
+        };
         view! { <div class=class role="status">{f.message}</div> }
     });
-    let user = format!("{} · {}", ctx.user_name, ctx.role);
+    let user = ctx.user_name.clone();
+    let profile_label = format!("{user}, profile");
+    let avatar = user
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let role = ctx.role;
     let csrf = ctx.csrf.clone();
+    let account_current = (active == Nav::Account).then_some("page");
+    let title_text = title.to_string();
+    let parent = active_route.filter(|(_, _, label, _)| *label != title);
     render(view! {
         <html lang="en">
             {head(format!("{title} · flyw8t"), refresh, script)}
-            <body class="app">
+            <body class="app console-shell" data-user-id=ctx.user_id.to_string()>
                 <a class="skip" href="#main">"Skip to content"</a>
-                <header class="top">
-                    <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="24" height="24"/>"flyw8t"</a>
-                    <nav aria-label="Main">{nav}{family}</nav>
-                    <form class="logout" method="post" action="/logout">
-                        <input type="hidden" name="csrf" value=csrf/>
-                        <a class="who" href="/account" title="Your account and two-step verification">{user}</a>
-                        <button type="submit" class="link">"Sign out"</button>
+                <aside id="console-sidebar" class="console-sidebar" aria-label="Workspace">
+                    <a class="brand console-brand" href="/" aria-label="flyw8t home">
+                        <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
+                        <span class="console-collapse">"flyw8t"</span>
+                    </a>
+                    <nav class="console-routes" aria-label="Main">
+                        {nav}{family}
+                        <div class="console-nav-group console-pins">
+                            <span class="console-nav-label">"Favorites"</span>
+                            <div data-console-favorites=""></div>
+                        </div>
+                    </nav>
+                    <details class="console-profile">
+                        <summary aria-label=profile_label>
+                            <span class="console-avatar" aria-hidden="true">{avatar}</span>
+                            <span class="console-profile-name console-collapse"><strong>{user}</strong><small>{role}</small></span>
+                            <span class="console-collapse">{icon("ChevronsUpDown")}</span>
+                        </summary>
+                        <div class="console-profile-panel">
+                            <button type="button" data-console-open="console-preferences" hidden=true>{icon("SlidersHorizontal")}"Preferences"</button>
+                            <a href="/account" aria-current=account_current>{icon("UserRound")}"Your account"</a>
+                            <form method="post" action="/logout">
+                                <input type="hidden" name="csrf" value=csrf/>
+                                <button type="submit">{icon("LogOut")}"Sign out"</button>
+                            </form>
+                            <p class="console-version">{version}</p>
+                        </div>
+                    </details>
+                </aside>
+                <div class="console-backdrop" data-console-backdrop="" hidden=true></div>
+                <div class="console-space">
+                    <header class="top console-bar">
+                        <div class="console-location">
+                            <button class="ghost" type="button" data-console-rail="" aria-controls="console-sidebar"
+                                aria-expanded="true" aria-label="Toggle navigation" title="Toggle navigation" hidden=true>{icon("PanelLeft")}</button>
+                            {parent.map(|(_, href, label, _)| view! {
+                                <a class="console-parent" href=href>{label}</a>
+                                <span class="console-parent" aria-hidden="true">{icon("ChevronRight")}</span>
+                            })}
+                            <span class="console-location-title" title=title_text.clone()>{title_text.clone()}</span>
+                        </div>
+                        <div class="console-tools">
+                            <button class="console-search" type="button" data-console-search="" hidden=true aria-label="Search devices or actions"
+                                aria-haspopup="dialog">{icon("Search")}<span>"Find devices or actions…"</span><kbd data-console-key="">"Ctrl K"</kbd></button>
+                            <button class="ghost" type="button" data-console-open="console-shortcuts" aria-label="Keyboard shortcuts"
+                                title="Keyboard shortcuts" hidden=true>{icon("CircleHelp")}</button>
+                        </div>
+                    </header>
+                    <main id="main" tabindex="-1">
+                        {flash}
+                        {body}
+                    </main>
+                </div>
+                <dialog id="console-palette" class="console-dialog" aria-label="Find devices and actions">
+                    <div class="palette-input">
+                        {icon("Search")}
+                        <input type="search" id="palette-query" maxlength="100" autocomplete="off"
+                            placeholder="Find devices or actions…" aria-label="Find devices or actions"
+                            role="combobox" aria-controls="palette-results" aria-expanded="true"
+                            aria-autocomplete="list" spellcheck="false"/>
+                        <button type="button" class="ghost" aria-label="Close search">{icon("X")}</button>
+                    </div>
+                    <p class="palette-status" role="status"></p>
+                    <div id="palette-results" role="listbox" aria-label="Results"></div>
+                </dialog>
+                <dialog id="console-preferences" class="console-dialog" aria-labelledby="console-preferences-title">
+                    <form method="dialog">
+                        <header><h2 id="console-preferences-title">"Preferences"</h2>
+                            <button class="ghost" value="close" aria-label="Close preferences">{icon("X")}</button></header>
+                        <div class="console-dialog-body">
+                            <label class="inline"><input type="checkbox" data-console-hide-artwork=""/>"Hide device artwork"</label>
+                        </div>
                     </form>
-                    <p class="ver">{version}</p>
-                </header>
-                <main id="main">
-                    {flash}
-                    {body}
-                </main>
+                </dialog>
+                <dialog id="console-shortcuts" class="console-dialog" aria-labelledby="console-shortcuts-title">
+                    <form method="dialog">
+                        <header><h2 id="console-shortcuts-title">"Keyboard shortcuts"</h2>
+                            <button class="ghost" value="close" aria-label="Close keyboard shortcuts">{icon("X")}</button></header>
+                        <dl class="console-dialog-body">
+                            <div><dt>"Search devices and actions"</dt><dd><kbd data-console-key="">"Ctrl K"</kbd></dd></div>
+                            <div><dt>"Open Terminal on the selected device"</dt><dd><kbd>"T"</kbd></dd></div>
+                            <div><dt>"Open the script picker on the selected device"</dt><dd><kbd>"R"</kbd></dd></div>
+                        </dl>
+                    </form>
+                </dialog>
+                {enhance.then(|| view! {
+                    <script src="/static/console.js" integrity=crate::CONSOLE_INTEGRITY.as_str() defer=true></script>
+                })}
             </body>
         </html>
     })
@@ -1021,12 +1158,36 @@ fn inventory_trend(
     if values.len() < 2 {
         return view! { <meter min="0" max="100" low="75" high="90" optimum="0" value=latest.to_string() aria-label=label.to_string()></meter> }.into_any();
     }
-    let points = values.into_iter().map(|(time, pct)| {
-        let detail = format!("{}: {pct}% used", fmt::timestamp(time));
-        let tooltip = detail.clone();
-        view! { <li title=tooltip><meter min="0" max="100" low="75" high="90" optimum="0" value=pct.to_string() aria-label=detail></meter></li> }
-    }).collect_view();
-    view! { <ol class="inventory-trend" aria-label=format!("{label}, readings from oldest to newest")>{points}</ol> }.into_any()
+    let last = values.len() - 1;
+    let points = values
+        .iter()
+        .enumerate()
+        .map(|(i, (_, pct))| format!("{},{}", i * 160 / last, 100 - (*pct).min(100)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let area = format!("0,100 {points} 160,100");
+    let end = 100 - values[last].1.min(100);
+    let readings = values
+        .into_iter()
+        .map(|(time, pct)| {
+            view! { <li>{format!("{} · {pct}% used", fmt::timestamp(time))}</li> }
+        })
+        .collect_view();
+    view! {
+        <details class="metric-history">
+            <summary aria-label=format!("Show {label} history")>
+                <svg viewBox="0 0 164 104" preserveAspectRatio="none" aria-hidden="true">
+                    <g transform="translate(2 2)">
+                        <polygon points=area fill="currentColor" opacity=".13"></polygon>
+                        <polyline points=points stroke="currentColor" fill="none" stroke-width="2" vector-effect="non-scaling-stroke"></polyline>
+                        <line x1="160" x2="160" y1=end.to_string() y2=end.to_string()
+                            stroke="currentColor" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke"></line>
+                    </g>
+                </svg>
+            </summary>
+            <ol class="inventory-trend" aria-label=format!("{label}, readings from oldest to newest")>{readings}</ol>
+        </details>
+    }.into_any()
 }
 
 fn glance_section(
@@ -1040,13 +1201,13 @@ fn glance_section(
             <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
             <input type="hidden" name="action" value="system.info"/>
             <input type="hidden" name="return_to_device" value="yes"/>
-            <button type="submit" disabled=refreshing>{if refreshing { "Refresh pending" } else { "Refresh data" }}</button>
+            <button type="submit" class="device-button device-refresh" disabled=refreshing>{icon("RefreshCw")}{if refreshing { "Refresh pending" } else { "Refresh data" }}</button>
         </form>
     });
     let Some(inv) = d.inventory.as_ref() else {
         return view! {
             <section class="device-snapshot">
-                <header><p class="muted small">"Monitoring · Awaiting first report"</p>{refresh}</header>
+                <header><h2>"Performance"</h2><div><p class="muted small">"Awaiting first report"</p>{refresh}</div></header>
             </section>
         }.into_any();
     };
@@ -1059,11 +1220,11 @@ fn glance_section(
         );
         let trend = inventory_trend(history.iter().filter_map(|s| s.memory_used.map(|pct| (s.received_at, pct))), "Memory used", pct);
         view! {
-            <div class="stat">
-                <span class="k">"Memory"</span>
-                <span class="v">{format!("{pct}% used")}</span>
-                {trend}
+            <div class="stat device-metric device-memory">
+                <span class="k">{icon("MemoryStick")}"Memory"</span>
+                <span class="v">{format!("{pct}%")}</span>
                 <span class="muted small">{format!("{} free of {}", fmt::bytes(r.hardware.memory_available_bytes), fmt::bytes(r.hardware.memory_total_bytes))}</span>
+                {trend}
             </div>
         }
     });
@@ -1071,7 +1232,6 @@ fn glance_section(
         .disks
         .iter()
         .filter(|k| !k.removable && k.total_bytes > 0)
-        .take(4)
         .map(|k| {
             let pct = used_percent(k.total_bytes, k.available_bytes);
             let aria = format!("Disk {} used", k.mount_point);
@@ -1079,31 +1239,25 @@ fn glance_section(
                 s.disk_used.iter().find(|(mount, _)| mount == &k.mount_point).map(|(_, pct)| (s.received_at, *pct))
             }), &aria, pct);
             view! {
-                <div class="stat">
-                    <span class="k">{format!("Disk {}", k.mount_point)}</span>
-                    <span class="v">{format!("{pct}% used")}</span>
-                    {trend}
+                <div class="stat device-metric device-disk">
+                    <span class="k">{icon("HardDrive")}{format!("Disk {}", k.mount_point)}</span>
+                    <span class="v">{format!("{pct}%")}</span>
                     <span class="muted small">{format!("{} free of {}", fmt::bytes(k.available_bytes), fmt::bytes(k.total_bytes))}</span>
+                    {trend}
                 </div>
             }
         })
         .collect_view();
-    let os = [r.os.long_version.clone(), r.os.name.clone()]
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap_or_else(|| r.os.family.clone());
     view! {
         <section class="device-snapshot" aria-label="Device monitoring">
             <header>
-                <div><h2>"Monitoring"</h2><p class="muted small">"Last reported "{time_cell(now, inv.received_at)}</p></div>
-                {refresh}
+                <h2>"Performance"</h2>
+                <div><p class="muted small" title=format!("Collected {}", fmt::timestamp(r.collected_at))>{icon("Clock3")}"Last reported "{time_cell(now, inv.received_at)}</p>{refresh}</div>
             </header>
             <div class="stats">
-                <div class="stat"><span class="k">"System"</span><span class="v">{os}</span><span class="muted small">{r.os.arch.clone()}</span></div>
-                {disks}
                 {memory}
-                <div class="stat"><span class="k">"Uptime"</span><span class="v">{fmt::duration_secs(r.uptime_secs)}</span><span class="muted small">"when reported"</span></div>
+                {disks}
+                <div class="stat device-metric device-uptime"><span class="k">{icon("Clock3")}"Uptime"</span><span class="v">{fmt::duration_secs(r.uptime_secs)}</span><span class="muted small">"At time of report"</span></div>
             </div>
         </section>
     }.into_any()
@@ -1211,16 +1365,19 @@ fn desktop_launch_section(ctx: &PageCtx, d: &DeviceDetail) -> Option<impl IntoVi
         None => "Enter the computer name or IP address in Technician.".into(),
     };
     Some(view! {
-        <details class="device-section desktop-link-help">
-            <summary>"Technician and direct connection options"</summary>
+        <details class="device-overflow">
+            <summary class="device-button" aria-label="More device actions">{icon("Ellipsis")}</summary>
+            <div class="desktop-link-help"><div class="device-overflow-menu">
             <p class="muted small">{target}" Direct connections require a LAN or VPN route."</p>
             <ul>
-                <li><a href=format!("flyw8t://open/sign-in{query}")>"Sign in with RDP"</a>" · Opens Technician. Signing in may lock the local screen."</li>
+                <li><p class="muted small">"RDP opens Technician and may lock the local screen."</p>
+                    <a href=format!("flyw8t://open/sign-in{query}")>"Sign in with RDP"</a></li>
                 <li><a href=format!("flyw8t://open/assist{query}")>"Help a Windows session through Technician"</a></li>
                 <li><a href=format!("flyw8t://open/terminal{query}")>"Open direct SSH"</a>" · Requires SSH on this device."</li>
             </ul>
             {windows_downloads("technician", "Download Flyw8t Technician (Windows x64)")}
             <p class="muted small">"Check the executable against SHA256SUMS and verify the publisher signature. Open Technician and choose Browser links → Enable for this Windows user."</p>
+            </div></div>
         </details>
     })
 }
@@ -1745,8 +1902,8 @@ fn render_device_page(
         }
     });
     let tags = tag_chips(&d.row.tags);
-    let hostname = (title != d.row.hostname)
-        .then(|| view! { " · "<span class="mono">{d.row.hostname.clone()}</span> });
+    let hostname =
+        (title != d.row.hostname).then(|| view! { <span>{d.row.hostname.clone()}</span> });
     let notes = (!d.notes.is_empty())
         .then(|| view! { <dt>"Notes"</dt><dd class="notes">{d.notes.clone()}</dd> });
     let retired_note = d.row.retired.then(|| view! { <p class="flash bad">"This device is retired. Its credential is revoked; it cannot connect or run jobs."</p> });
@@ -1759,92 +1916,186 @@ fn render_device_page(
             .map(|s| format!(" / {s}"))
             .unwrap_or_default()
     );
-    let body = view! {
-        <div class="device-workspace">
-            <header class="device-header" id="device-connection-options">
-                <p class="crumbs"><a href="/devices">"Devices"</a></p>
-                <h1>{title.clone()}" "{connection_badge(&d.row.connection, now)}</h1>
-                <p class="device-location">{org_line.clone()}{hostname}{tags}</p>
-                {(enrolled_desktop || run_scripts || terminal).then(|| view! {
-                    <div class="device-action-group">
-                        {enrolled_desktop.then(|| view! {
-                            <button id="desktop-alpha-control" class="device-button" type="button" disabled=true
-                                aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">"Request control"</button>
-                            <button id="desktop-alpha-view" class="device-button" type="button" disabled=true
-                                aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">"View only"</button>
-                        })}
-                        {run_scripts.then(|| view! {
-                            <a class="device-button" href=format!("/devices/{}/scripts", d.row.id)>"Run script"</a>
-                        })}
-                        {terminal.then(|| view! {
-                            <form method="post" action=format!("/devices/{}/background-terminal/check", d.row.id)>
-                                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
-                                <button type="submit" class="device-button" disabled=terminal_note.is_some()
-                                    aria-describedby=terminal_note.map(|_| "background-terminal-hint")>"Terminal"</button>
-                            </form>
-                        })}
+    let os = d.row.os.clone().unwrap_or_else(|| d.os_family.clone());
+    let address = d.inventory.as_ref().and_then(|inventory| {
+        inventory
+            .report
+            .network
+            .iter()
+            .flat_map(|nic| &nic.addresses)
+            .find_map(|address| {
+                let address = address.split('/').next()?;
+                let ip = address.parse::<std::net::IpAddr>().ok()?;
+                (!ip.is_unspecified() && !ip.is_loopback()).then(|| address.to_owned())
+            })
+    });
+    let activity_url = format!("/devices/{}/activity", d.row.id);
+    let show_events = ctx.can_view_device_activity && !d.recent_activity.is_empty();
+    let recent = if show_events {
+        d.recent_activity.iter().take(5).map(|event| {
+            let (glyph, href) = match (event.job, event.support_session) {
+                (Some(job), _) => ("FileClock", format!("/jobs/{job}")),
+                (_, Some(session)) => ("LifeBuoy", format!("/support/{session}")),
+                _ if event.native_desktop.is_some() => ("Monitor", activity_url.clone()),
+                _ => ("Activity", activity_url.clone()),
+            };
+            view! {
+                <li class="device-event">
+                    <span class="device-event-icon" aria-hidden="true">{icon(glyph)}</span>
+                    <div>
+                        <a href=href>{event.action.clone()}</a>
+                        <p class="muted small">{event.actor.clone()}{event.job_action.clone().map(|job| format!(" · {job}"))}</p>
                     </div>
-                    {enrolled_desktop.then(|| view! {
-                        <p class="muted small desktop-header-note" id="desktop-availability">{desktop_availability}</p>
-                        <p class="muted small desktop-header-note" id="desktop-header-policy">{desktop_policy}</p>
-                        <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
+                    <span class="muted small">{time_cell(now, event.at)}</span>
+                </li>
+            }
+        }).collect_view().into_any()
+    } else {
+        d.recent_jobs.iter().take(5).map(|job| {
+        let result = outcome(job.state, job.verification);
+        view! {
+            <li class="device-event">
+                <span class="device-event-icon" aria-hidden="true">{icon(match job.action.as_str() {
+                    "script.run" => "FileCode2", "system.info" => "RefreshCw", _ => "Activity"
+                })}</span>
+                <div>
+                    <a href=format!("/jobs/{}", job.id)>{match job.action.as_str() {
+                        "script.run" => "Script run".to_owned(), "system.info" => "Inventory refresh".to_owned(), _ => job.action.clone()
+                    }}</a>
+                    " "{badge(result.tone, result.label)}
+                    <p class="muted small">{job.requested_by.clone()}{(!job.params.is_empty()).then(|| format!(" · {}", job.params))}</p>
+                </div>
+                <span class="muted small">{time_cell(now, job.created_at)}</span>
+            </li>
+        }
+    }).collect_view().into_any()
+    };
+    let recent_href = if show_events {
+        activity_url.clone()
+    } else {
+        "#device-jobs".into()
+    };
+    let body = view! {
+        <div class="device-workspace device-console">
+            <header class="device-header" id="device-connection-options">
+                <div class="scenery device-scenery" aria-hidden="true"><div></div></div>
+                <div class="device-heading">
+                    <h1>{title.clone()}</h1>
+                    {connection_badge(&d.row.connection, now)}
+                    <button type="button" class="device-button device-favorite" aria-label="Add to favorites" aria-pressed="false"
+                        data-favorite-device=d.row.id.to_string() data-favorite-org=d.row.organization.id.to_string()>
+                        {icon("Star")}
+                    </button>
+                </div>
+                <div class="device-location">
+                    <span>{icon("Building2")}{org_line.clone()}</span>
+                    <span>{icon("Monitor")}{os}</span>
+                    {hostname}
+                    {address.map(|address| view! {
+                        <span>{icon("Network")}{address.clone()}
+                            <button type="button" class="device-button device-copy" aria-label="Copy IP address" data-device-copy=address>{icon("Copy")}</button>
+                        </span>
                     })}
-                    {terminal.then(|| terminal_note.map(|note| view! {
-                        <p class="muted small" id="background-terminal-hint">{note}</p>
-                    }))}
+                    {tags}
+                    <span class="device-copy-message" role="status"></span>
+                </div>
+                <div class="device-action-group">
+                    {enrolled_desktop.then(|| view! {
+                        <button id="desktop-alpha-control" class="device-button device-primary" type="button" disabled=true
+                            aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">{icon("MousePointer2")}"Request control"</button>
+                        <button id="desktop-alpha-view" class="device-button" type="button" disabled=true
+                            aria-controls="desktop-alpha" aria-describedby="desktop-availability desktop-header-policy">{icon("Eye")}"View only"</button>
+                    })}
+                    {terminal.then(|| view! {
+                        <form method="post" action=format!("/devices/{}/background-terminal/check", d.row.id)>
+                            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                            <button type="submit" class="device-button" disabled=terminal_note.is_some() title=terminal_note
+                                data-console-action="terminal" aria-describedby=terminal_note.map(|_| "background-terminal-hint")>{icon("SquareTerminal")}"Terminal"</button>
+                        </form>
+                    })}
+                    {run_scripts.then(|| view! {
+                        <a class="device-button" data-console-action="script" href=format!("/devices/{}/scripts", d.row.id)>{icon("FileCode2")}"Run script"</a>
+                    })}
+                    {direct_tools}
+                </div>
+                {enrolled_desktop.then(|| view! {
+                    <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy">{icon("ShieldCheck")}{desktop_policy}</p>
+                    <p class="muted small desktop-header-note" id="desktop-availability">{desktop_availability}</p>
+                    <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
                 })}
-                <p class="device-links">
-                    {run_scripts.then(|| view! { <a href=format!("/devices/{}/schedules", d.row.id)>"Script schedules"</a> })}
-                    <a href="#device-jobs">"Job history"</a>
-                    {ctx.can_view_device_activity.then(|| view! { <a href=format!("/devices/{}/activity", d.row.id)>"Device activity"</a> })}
-                    <a href="#device-reference">"Identity & inventory"</a>
-                    {(ctx.can_manage_devices || !d.fields.is_empty()).then(|| view! { <a href="#device-management">"Manage"</a> })}
-                </p>
+                {terminal_note.filter(|_| terminal).map(|note| view! {
+                    <p class="muted small" class:sr=!connected id="background-terminal-hint">{note}</p>
+                })}
                 {retired_note}
             </header>
-            {enrolled_desktop.then(|| desktop_alpha_section(
-                ctx, d.row.id, desktop_available, desktop_control, refreshing && connected,
-            ))}
-            {glance}
-            <div class="device-columns">
-                <div class="device-operations">
-                    {direct_tools}
-                    {desktop_pilot}
-                    <section id="device-jobs" class="device-section">
-                        <h2>"Job history"</h2>
-                        {job_table(d.recent_jobs.clone(), now, false)}
+            <div class="device-content">
+                <nav class="device-tabs" aria-label="Device sections">
+                    <a data-device-tab="" href="#device-overview">"Overview"</a>
+                    <a data-device-tab="" href="#device-reference">"Inventory"</a>
+                    <a data-device-tab="" href="#device-jobs">"Jobs"</a>
+                    {run_scripts.then(|| view! { <a href=format!("/devices/{}/schedules", d.row.id)>"Schedules"</a> })}
+                    {ctx.can_view_device_activity.then(|| view! { <a href=format!("/devices/{}/activity", d.row.id)>"Activity"</a> })}
+                    <a data-device-tab="" href="#device-management">"Manage"</a>
+                </nav>
+                {enrolled_desktop.then(|| desktop_alpha_section(
+                    ctx, d.row.id, desktop_available, desktop_control, refreshing && connected,
+                ))}
+                {desktop_pilot}
+                <div id="device-overview" data-device-panel="">
+                    {glance}
+                    <div class="device-columns">
+                        <section class="device-panel">
+                            <header class="device-panel-heading">
+                                <h2>"Recent activity"</h2>
+                                <a href=recent_href>"View all"</a>
+                            </header>
+                            {(!show_events && d.recent_jobs.is_empty()).then(|| view! { <p class="empty">"No jobs yet."</p> })}
+                            <ul class="device-feed">{recent}</ul>
+                        </section>
+                        <section class="device-panel">
+                            <header class="device-panel-heading">
+                                <h2>"Device details"</h2>
+                                <a data-device-tab="" href="#device-reference">"View inventory"</a>
+                            </header>
+                            <dl class="facts">
+                                <dt>"Hostname"</dt><dd>{d.row.hostname.clone()}</dd>
+                                <dt>"Organization"</dt><dd>{org_line}</dd>
+                                <dt>"Agent connection"</dt><dd>{conn_detail}</dd>
+                                <dt>"Agent version"</dt><dd>{d.row.agent_version.clone().unwrap_or_else(|| "—".into())}</dd>
+                                <dt>"Enrolled"</dt><dd>{fmt::timestamp(d.enrolled_at)}</dd>
+                                <dt>"External remote access"</dt><dd>{d.remote_access.clone()}</dd>
+                            </dl>
+                        </section>
+                    </div>
+                </div>
+                <section id="device-jobs" data-device-panel="" class="device-panel">
+                    <header class="device-panel-heading"><h2>"Job history"</h2>{ctx.can_view_device_activity.then(|| view! { <a href=activity_url>"View device activity"</a> })}</header>
+                    {job_table(d.recent_jobs.clone(), now, false)}
+                </section>
+                <div id="device-reference" data-device-panel="" class="device-panel">
+                    {inventory_section(d.inventory.clone(), now)}
+                </div>
+                <div id="device-management" data-device-panel="">
+                    {manage}
+                    {device_agent_update_policy(ctx, &d)}
+                    {fields_card(ctx, &d.fields, "device", d.row.id)}
+                    <section class="device-panel">
+                        <h2>"Device identity"</h2>
+                        <dl class="facts">
+                            <dt>"Device ID"</dt><dd class="mono">{d.row.id.to_string()}</dd>
+                            <dt>"Credential"</dt><dd>{credential}</dd>
+                            {notes}
+                        </dl>
                     </section>
                     {(ctx.can_run && !d.row.retired || console_check.is_some()).then(|| view! {
-                        <details class="device-section">
+                        <details class="device-panel">
                             <summary>"Troubleshooting tools"</summary>
                             {console_check}
                             {(ctx.can_run && !d.row.retired).then(|| run_forms(ctx, d.row.id, connected, d.row.retired))}
                         </details>
                     })}
+                    {danger}
                 </div>
-                <aside id="device-reference" aria-label="Device reference">
-                    <section class="device-section">
-                        <h2>"Identity"</h2>
-                        <dl class="facts">
-                            <dt>"Hostname"</dt><dd class="mono">{d.row.hostname.clone()}</dd>
-                            <dt>"Organization"</dt><dd>{org_line}</dd>
-                            <dt>"Agent connection"</dt><dd>{conn_detail}</dd>
-                            <dt>"Enrolled"</dt><dd>{fmt::timestamp(d.enrolled_at)}</dd>
-                            <dt>"Agent version"</dt><dd class="mono">{d.row.agent_version.clone().unwrap_or_else(|| "—".into())}</dd>
-                            <dt>"Credential"</dt><dd>{credential}</dd>
-                            <dt>"External remote access"</dt><dd>{d.remote_access.clone()}</dd>
-                            <dt>"Device ID"</dt><dd class="mono">{d.row.id.to_string()}</dd>
-                            {notes}
-                        </dl>
-                    </section>
-                    {inventory_section(d.inventory.clone(), now)}
-                </aside>
-            </div>
-            <div id="device-management">
-                {manage}
-                {device_agent_update_policy(ctx, &d)}
-                {fields_card(ctx, &d.fields, "device", d.row.id)}
-                {danger}
             </div>
         </div>
     };
@@ -2523,6 +2774,8 @@ pub fn organization_page(
     fields: Vec<ResolvedField>,
     desktop_policy: Option<OrganizationDesktopPolicy>,
 ) -> String {
+    // A one-time enrollment secret has its own, copy-only script policy.
+    let enhance = revealed.is_none();
     let now = ctx.now;
     let id = org.id;
     let hosted = ctx.role == flyw8t_domain::Role::HostedViewer.as_str();
@@ -2641,7 +2894,7 @@ pub fn organization_page(
                 </table>
             </section>
         };
-        return shell(&org.name, ctx, Nav::Devices, None, body);
+        return console_frame(&org.name, ctx, Nav::Devices, None, None, enhance, body);
     }
     let sites = org
         .sites
@@ -2709,7 +2962,15 @@ pub fn organization_page(
             </table>
         </section>
     };
-    shell(&org.name, ctx, Nav::Organizations, None, body)
+    console_frame(
+        &org.name,
+        ctx,
+        Nav::Organizations,
+        None,
+        None,
+        enhance,
+        body,
+    )
 }
 
 fn organization_desktop_policy(
@@ -4587,6 +4848,7 @@ mod tests {
 
     fn ctx() -> PageCtx {
         PageCtx {
+            user_id: Uuid::nil(),
             user_name: "Ada <script>".into(),
             role: "admin",
             csrf: "tok\"en".into(),

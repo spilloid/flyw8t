@@ -15,6 +15,7 @@ fn now() -> OffsetDateTime {
 
 fn ctx() -> PageCtx {
     PageCtx {
+        user_id: Uuid::nil(),
         user_name: "Ada".into(),
         role: "admin",
         csrf: "csrf".into(),
@@ -89,6 +90,7 @@ fn windows_device(connection: Connection) -> DeviceDetail {
         inventory: None,
         credential: None,
         recent_jobs: Vec::new(),
+        recent_activity: Vec::new(),
         remote_access: "No external provider configured.".into(),
         notes: String::new(),
         site_id: None,
@@ -180,6 +182,46 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
         created_at: now() - Duration::hours(1),
         terminal_at: Some(now() - Duration::hours(1)),
     });
+    // Connection and last inventory have independent clocks. A single sample
+    // must not invent a trend. Each fixed disk has its own units and reading.
+    let mut live = d.clone();
+    live.row.connection = connected();
+    live.row.hostname = "workstation".repeat(20);
+    let inventory = live.inventory.as_mut().unwrap();
+    inventory.received_at = now() - Duration::minutes(24);
+    let mut second = inventory.report.disks[0].clone();
+    second.mount_point = "D:".into();
+    inventory.report.disks.push(second);
+    let mut unknown = live.recent_jobs[0].clone();
+    unknown.state = ExecState::OutcomeUnknown;
+    unknown.verification = Verification::Pending;
+    live.recent_jobs = vec![unknown; 7];
+    let live_html = device_page(
+        &ctx(),
+        live,
+        &[InventorySample {
+            received_at: now() - Duration::minutes(24),
+            memory_used: Some(62),
+            disk_used: vec![],
+        }],
+        true,
+    );
+    assert!(live_html.contains("Connected · live") && live_html.contains("24 min ago"));
+    assert!(
+        live_html.contains("Refresh pending")
+            && live_html.contains("data-refresh-pending=\"true\"")
+    );
+    assert!(live_html.contains("Disk D:") && !live_html.contains("metric-history"));
+    assert_eq!(live_html.matches("class=\"device-event\"").count(), 5);
+    let feed = live_html
+        .split_once("class=\"device-feed\"")
+        .unwrap()
+        .1
+        .split_once("</ul>")
+        .unwrap()
+        .0;
+    assert!(feed.contains("Outcome unknown") && !feed.contains("badge good"));
+
     let page = device_page(
         &ctx(),
         d,
@@ -204,8 +246,12 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
     assert!(position("Front desk") < position("Request control"));
     assert!(
         position("Request control") < position("Refresh data")
-            && position("Refresh data") < position("Sign in with RDP")
-            && position("Run script") < position("Refresh data")
+            && position(r#"data-console-action="terminal""#)
+                < position(r#"data-console-action="script""#)
+            && position("Run script") < position("Sign in with RDP")
+            && position("RDP opens Technician and may lock the local screen")
+                < position("Sign in with RDP")
+            && position("Sign in with RDP") < position("Refresh data")
             && position("Troubleshooting tools") > position(r#"id="device-jobs""#)
     );
     assert!(position(r#"id="device-jobs""#) < position(r#"id="device-reference""#));
@@ -659,7 +705,8 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
         "{release}flyw8t-agent-v{version}-x86_64-pc-windows-msvc.exe"
     )));
     assert!(normal.contains(&format!("{release}SHA256SUMS")));
-    assert!(!normal.contains("<script"));
+    assert!(normal.contains("/static/console.js"));
+    assert!(!normal.contains(flyw8t_web::ENROLLMENT_COPY_JS));
     let html = organization_page(&ctx(), org, vec![], Some(revealed), vec![], None);
     assert!(html.contains("Write-Output 'before &lt;/textarea>&lt;b> after'"));
     assert!(!html.contains("</textarea><b>"));
@@ -669,6 +716,7 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
         "<script>{}</script>",
         flyw8t_web::ENROLLMENT_COPY_JS
     )));
+    assert!(!html.contains("/static/console.js"));
     assert!(html.contains("Copy token") && html.contains("Copy setup commands"));
     assert!(html.contains("href=\"/downloads/Install-Flyw8t.ps1\""));
     assert!(html.contains(r".\Install-Flyw8t.ps1"));

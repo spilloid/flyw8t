@@ -238,6 +238,72 @@ pub async fn device_summary(
     Ok(row.map(|t| device_row(state, t)))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct PaletteDevice {
+    id: Uuid,
+    name: String,
+    hostname: String,
+    organization: OrgRef,
+}
+
+/// Minimal device links for the palette, scoped like the device details page.
+pub(crate) async fn palette_devices(
+    state: &Shared,
+    p: &Principal,
+    q: &str,
+    ids: Option<&[Uuid]>,
+    organization: Option<Uuid>,
+) -> sqlx::Result<Vec<PaletteDevice>> {
+    let (all, orgs) = p.scope();
+    let rows: Vec<(Uuid, String, String, Uuid, String)> = sqlx::query_as(
+        "SELECT d.id, coalesce(d.display_name, d.hostname), d.hostname, o.id, o.name
+           FROM devices d JOIN organizations o ON o.id = d.organization_id
+          WHERE ($1 OR d.organization_id = ANY($2))
+            AND ($3::uuid IS NULL OR d.organization_id = $3)
+            AND CASE
+              WHEN $4::uuid[] IS NOT NULL THEN d.id = ANY($4)
+              ELSE d.retired_at IS NULL AND (
+                lower(d.hostname) LIKE $5 OR lower(d.display_name) LIKE $5 OR EXISTS (
+                  SELECT 1
+                    FROM (
+                      SELECT i.data->'network' AS network
+                        FROM inventory_snapshots i WHERE i.device_id = d.id
+                       ORDER BY i.received_at DESC, i.id DESC LIMIT 1
+                    ) latest
+                    CROSS JOIN jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(latest.network) = 'array' THEN latest.network ELSE '[]' END
+                    ) AS nic(value)
+                    CROSS JOIN jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(nic.value->'addresses') = 'array' THEN nic.value->'addresses' ELSE '[]' END
+                    ) AS address(value)
+                   WHERE jsonb_typeof(address.value) = 'string' AND lower(address.value #>> '{}') LIKE $5
+                )
+              )
+            END
+          ORDER BY lower(coalesce(d.display_name, d.hostname)), d.id LIMIT $6",
+    )
+    .bind(all)
+    .bind(&orgs)
+    .bind(organization)
+    .bind(ids)
+    .bind(like_pattern(q))
+    .bind(ids.map_or(12_i64, |ids| ids.len() as i64))
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, hostname, org_id, org_name)| PaletteDevice {
+            id,
+            name,
+            hostname,
+            organization: OrgRef {
+                id: org_id,
+                name: org_name,
+            },
+        })
+        .collect())
+}
+
 pub struct ActivityCursor(OffsetDateTime, i16, i64);
 
 impl ActivityCursor {
@@ -256,13 +322,12 @@ impl ActivityCursor {
 }
 
 /// Combine durable records using the server's event time. The two tables have independent IDs.
-pub async fn device_activity(
+pub async fn device_activity<const PAGE: usize>(
     state: &Shared,
     p: &Principal,
     device: Uuid,
     before: Option<ActivityCursor>,
 ) -> sqlx::Result<(Vec<DeviceActivityEvent>, Option<ActivityCursor>)> {
-    const PAGE: usize = 50;
     type Row = (
         OffsetDateTime,
         i16,
@@ -680,6 +745,7 @@ pub async fn device(state: &Shared, p: &Principal, id: Uuid) -> sqlx::Result<Opt
         inventory,
         credential,
         recent_jobs,
+        recent_activity: Vec::new(),
         remote_access: state.remote_access.describe(id),
         notes,
         site_id,

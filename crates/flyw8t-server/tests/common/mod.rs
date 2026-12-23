@@ -767,3 +767,39 @@ impl TestServer {
         b
     }
 }
+
+/// Eight readings from a synthetic Windows workstation. Deliberately let the
+/// latest report age independently of whether a test connection is active.
+pub async fn seed_console_inventory(server: &TestServer, windows_device: Uuid) {
+    use serde_json::json;
+    for (index, (memory, disk)) in [
+        (45, 70),
+        (57, 71),
+        (52, 71),
+        (65, 74),
+        (60, 75),
+        (72, 77),
+        (68, 78),
+        (74, 80),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = time::OffsetDateTime::now_utc()
+            - time::Duration::minutes(24)
+            - time::Duration::hours((7 - index as i64) * 6);
+        let snapshot = json!({
+            "collected_at": at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+            "hostname": "workstation.example.test",
+            "os": {"family": "windows", "name": "Windows 11 Pro", "arch": "x86_64"},
+            "hardware": {"cpu_model": "Example CPU", "cpu_logical_cores": 8,
+                         "memory_total_bytes": 100u64 << 28, "memory_available_bytes": (100u64 - memory) << 28},
+            "disks": [{"mount_point": "C:\\", "file_system": "NTFS", "total_bytes": 100u64 << 32,
+                       "available_bytes": (100u64 - disk) << 32, "removable": false}],
+            "network": [{"name": "Ethernet", "addresses": ["192.0.2.12/24"]}],
+            "uptime_secs": index as u64 * 21600 + 3600, "agent_version": "0.1.8",
+        });
+        sqlx::query("INSERT INTO inventory_snapshots (device_id, collected_at, received_at, source, data) VALUES ($1, $2, $2, 'periodic', $3)")
+            .bind(windows_device).bind(at).bind(snapshot).execute(&server.state.db).await.unwrap();
+    }
+}

@@ -27,8 +27,10 @@
     : undefined;
   if (location.protocol !== "https:" || endpoint.origin !== location.origin
     || typeof VideoDecoder === "undefined" || !context) {
-    panel.hidden = false;
-    status.textContent = "The Windows desktop requires HTTPS and browser support for WebCodecs.";
+    if (available) {
+      const hint = document.getElementById("desktop-availability");
+      if (hint) hint.textContent = "The Windows desktop requires HTTPS and browser support for WebCodecs.";
+    }
     return;
   }
   endpoint.protocol = "wss:";

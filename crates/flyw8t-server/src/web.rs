@@ -92,6 +92,7 @@ fn enrollment_copy_policy() -> axum::http::HeaderValue {
 
 pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
     PageCtx {
+        user_id: p.user_id,
         user_name: p.display_name.clone(),
         role: p.role.as_str(),
         csrf: p.csrf.clone(),
@@ -473,6 +474,43 @@ pub async fn devices(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct PaletteDeviceQuery {
+    q: Option<String>,
+    ids: Option<String>,
+    org: Option<Uuid>,
+}
+
+pub(crate) async fn palette_devices(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Query(qs): Query<PaletteDeviceQuery>,
+) -> AppResult<axum::Json<Vec<queries::PaletteDevice>>> {
+    const MAX_FAVORITES: usize = 50;
+    p.require(Permission::ViewDevices)?;
+    let q: String = qs.q.unwrap_or_default().trim().chars().take(100).collect();
+    let ids = qs
+        .ids
+        .map(|ids| {
+            let ids = ids
+                .split(',')
+                .take(MAX_FAVORITES + 1)
+                .map(str::parse::<Uuid>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| AppError::BadRequest("Invalid device ID.".into()))?;
+            if ids.len() > MAX_FAVORITES {
+                return Err(AppError::BadRequest("Too many device IDs.".into()));
+            }
+            Ok(ids)
+        })
+        .transpose()?;
+    if ids.is_none() && q.is_empty() {
+        return Ok(axum::Json(Vec::new()));
+    }
+    let rows = queries::palette_devices(&state, &p, &q, ids.as_deref(), qs.org).await?;
+    Ok(axum::Json(rows))
+}
+
+#[derive(Deserialize)]
 pub struct DeviceDetailQs {
     m: Option<String>,
     refresh: Option<Uuid>,
@@ -489,6 +527,9 @@ pub async fn device(
         let mut d = queries::device(&state, &p, id)
             .await?
             .ok_or(AppError::NotFound)?;
+        if p.can(Permission::ViewDeviceActivity) {
+            d.recent_activity = queries::device_activity::<5>(&state, &p, id, None).await?.0;
+        }
         let history = queries::inventory_history(&state, &p, id).await?;
         let refreshing = d.recent_jobs.iter().any(|job| {
             Some(job.id) == q.refresh
@@ -626,7 +667,7 @@ pub async fn device_activity(
                 })
             })
             .transpose()?;
-        let (events, older) = queries::device_activity(&state, &p, id, before).await?;
+        let (events, older) = queries::device_activity::<50>(&state, &p, id, before).await?;
         html(flyw8t_web::device_activity_page(
             &ctx(&p, None),
             &device,

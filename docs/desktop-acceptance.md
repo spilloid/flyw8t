@@ -29,6 +29,8 @@ The current agent advertises a target only for an unlocked signed-in console. `d
 
 **Simulation follow-up.** The extended Chromium regression at `2e9400e` checked the exact sequence of all 60 press and release events at a simulated enrolled endpoint, including Shift, punctuation and repeated letters. Both browser regressions passed with the pilot feature, and server browser-test Clippy passed with warnings denied. The real VM run preceded the stricter final fixture assertions. No repeat of those assertions on Windows is claimed. The simulated pass leaves the cause of missing Windows characters unresolved.
 
+**Console redesign, simulated endpoint, 2026-12-23.** Both Chromium desktop admission tests passed against the [redesigned device page](console.md) on the isolated Linux worker. The header displayed a live connection beside a 24-minute-old inventory report. The browser exercised passkey return, video decoding, control and reconnect. The T and R shortcuts reached the expected device-specific terminal policy form and script picker with navigation intercepted. VM and physical acceptance remain unchanged.
+
 ### How to use the local candidate
 
 1. On a compatible enrolled Windows x64 workstation, sign in locally and leave the physical desktop unlocked. The installed service must report the current desktop policy and an eligible Windows session. Refresh the device page after a policy change or reconnect. Earlier agents lack this capability.
