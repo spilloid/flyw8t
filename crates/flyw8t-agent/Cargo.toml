@@ -12,6 +12,9 @@ rust-version.workspace = true
 name = "flyw8t-agent"
 path = "src/main.rs"
 
+[features]
+desktop-pilot = ["flyw8t-protocol/desktop-pilot"]
+
 [dependencies]
 flyw8t-protocol.workspace = true
 anyhow.workspace = true

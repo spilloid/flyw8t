@@ -2757,3 +2757,213 @@ async fn approved_update_fetch_binds_enrollment_policy_and_immutable_release() {
     assert!(activity.body.contains("0.3.1"));
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn desktop_receipts_follow_only_the_approved_browser_and_agent_connection() {
+    use axum::http::{header, HeaderMap};
+    use flyw8t_domain::desktop::{
+        Attempt, Binding, EndReason, Endpoint, EndpointReport, PhysicalDesktop, State, Technician,
+    };
+    use flyw8t_domain::support::Capability;
+    use flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS;
+    use flyw8t_server::desktop_receipts::reserve_live;
+
+    async fn observed(rx: &mut tokio::sync::watch::Receiver<State>, expected: State) {
+        tokio::time::timeout(Duration::from_secs(5), rx.changed())
+            .await
+            .expect("desktop receipt deadline")
+            .expect("observer closed");
+        assert_eq!(*rx.borrow_and_update(), expected);
+    }
+
+    // A trust reply proves all earlier frames on the socket have been handled.
+    async fn drain(agent: &mut RawAgent) {
+        agent.send(&AgentMsg::TrustRequest { after: None }).await;
+        assert!(matches!(
+            next(&mut agent.ws).await,
+            ServerMsg::TrustUpdate { .. }
+        ));
+    }
+
+    let server = start_fresh().await;
+    let (admin, organization_id, agent) = enrolled(&server).await;
+    let device_id = agent.device_id;
+    sqlx::query("UPDATE devices SET os_family='windows' WHERE id=$1")
+        .bind(device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::COOKIE, admin.cookie.parse().unwrap());
+    let principal = flyw8t_server::auth::session_principal(&server.state, &headers)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let _legacy = RawAgent::authenticate(&server, &agent).await;
+    wait_connected(&server, device_id).await;
+    let mut attempt = Attempt {
+        endpoint: Endpoint {
+            organization_id,
+            device_id,
+            connection_id: server.state.registry.current_conn(device_id).unwrap(),
+        },
+        binding: Binding {
+            attempt_id: Uuid::new_v4(),
+            technician: Technician {
+                user_id: principal.user_id,
+                browser_session_id: principal.session_id.unwrap(),
+            },
+            desktop: PhysicalDesktop::SignIn,
+            desktop_incarnation: Uuid::new_v4(),
+            capability: Capability::ViewScreen,
+            peer_sha256: [36; 32],
+        },
+        start_before: OffsetDateTime::now_utc() + time::Duration::minutes(1),
+    };
+    assert!(matches!(
+        reserve_live(&server.state, attempt, &principal).await,
+        Err(flyw8t_server::error::AppError::Conflict(_))
+    ));
+    let mut raw =
+        RawAgent::authenticate_with_capabilities(&server, &agent, false, &[CAP_DESKTOP_RECEIPTS])
+            .await;
+    drain(&mut raw).await;
+    attempt.endpoint.connection_id = server.state.registry.current_conn(device_id).unwrap();
+    let first = |binding| AgentMsg::DesktopReceipt {
+        binding,
+        report: EndpointReport::FirstFrameSent,
+    };
+    let end = |binding| AgentMsg::DesktopReceipt {
+        binding,
+        report: EndpointReport::Ended(EndReason::DesktopChanged),
+    };
+    // Even a matching receipt that arrived before reservation cannot be saved up.
+    raw.send(&first(attempt.binding)).await;
+    drain(&mut raw).await;
+    let mut status = reserve_live(&server.state, attempt, &principal)
+        .await
+        .unwrap();
+    raw.send(&end(attempt.binding)).await;
+    raw.send(&first(Binding {
+        peer_sha256: [88; 32],
+        ..attempt.binding
+    }))
+    .await;
+    raw.send(&first(Binding {
+        capability: Capability::ControlInput,
+        ..attempt.binding
+    }))
+    .await;
+    drain(&mut raw).await;
+    assert_eq!(*status.borrow(), State::AwaitingEndpoint);
+
+    raw.send(&first(attempt.binding)).await;
+    observed(&mut status, State::Started).await;
+    raw.send(&first(attempt.binding)).await;
+    raw.send(&end(attempt.binding)).await;
+    raw.ws.close(None).await.unwrap();
+    observed(&mut status, State::Ended(EndReason::DesktopChanged)).await;
+    let completed = attempt.binding;
+    let mut raw =
+        RawAgent::authenticate_with_capabilities(&server, &agent, false, &[CAP_DESKTOP_RECEIPTS])
+            .await;
+    drain(&mut raw).await;
+    attempt.endpoint.connection_id = server.state.registry.current_conn(device_id).unwrap();
+    attempt.binding.attempt_id = Uuid::new_v4();
+    let mut status = reserve_live(&server.state, attempt, &principal)
+        .await
+        .unwrap();
+    raw.send(&first(completed)).await;
+    drain(&mut raw).await;
+    assert_eq!(*status.borrow(), State::AwaitingEndpoint);
+    raw.send(&first(attempt.binding)).await;
+    observed(&mut status, State::Started).await;
+
+    // Replacement cannot inherit the old session or report its end.
+    let mut replacement =
+        RawAgent::authenticate_with_capabilities(&server, &agent, false, &[CAP_DESKTOP_RECEIPTS])
+            .await;
+    replacement.send(&end(attempt.binding)).await;
+    drain(&mut replacement).await;
+    observed(&mut status, State::OutcomeUnknown).await;
+    let lost = attempt.binding;
+    attempt.endpoint.connection_id = server.state.registry.current_conn(device_id).unwrap();
+    attempt.binding.attempt_id = Uuid::new_v4();
+    // A silent endpoint cannot keep the device reserved forever.
+    let mut silent = attempt;
+    silent.binding.attempt_id = Uuid::new_v4();
+    silent.start_before = OffsetDateTime::now_utc() + time::Duration::milliseconds(250);
+    let mut status = reserve_live(&server.state, silent, &principal)
+        .await
+        .unwrap();
+    observed(&mut status, State::OutcomeUnknown).await;
+    replacement.send(&first(silent.binding)).await;
+    drain(&mut replacement).await;
+
+    // A provider that disappears without a receipt cannot imply a clean stop.
+    let mut abandoned = attempt;
+    abandoned.binding.attempt_id = Uuid::new_v4();
+    let status = reserve_live(&server.state, abandoned, &principal)
+        .await
+        .unwrap();
+    drop(status);
+    wait_for("abandoned desktop", Duration::from_secs(5), || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT state = to_jsonb('outcome_unknown'::text) FROM native_desktop_attempts
+             WHERE organization_id = $1 AND device_id = $2 AND attempt_id = $3",
+        )
+        .bind(organization_id)
+        .bind(device_id)
+        .bind(abandoned.binding.attempt_id)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+    })
+    .await;
+
+    let mut status = reserve_live(&server.state, attempt, &principal)
+        .await
+        .unwrap();
+    // The correct session ID with a rotated cookie is no longer the authorized browser.
+    sqlx::query("UPDATE sessions SET token_hash = $2 WHERE id = $1")
+        .bind(principal.session_id.unwrap())
+        .bind(vec![4u8; 32])
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    replacement.send(&first(attempt.binding)).await;
+    observed(&mut status, State::OutcomeUnknown).await;
+
+    let rows: Vec<(String, Value)> = sqlx::query_as(
+        "SELECT action, detail FROM audit_events WHERE organization_id=$1 AND target_id=$2
+         AND action LIKE 'device.native_desktop.%' ORDER BY id",
+    )
+    .bind(organization_id)
+    .bind(device_id)
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 7);
+    for ((action, detail), (expected, binding)) in rows.iter().zip([
+        ("started", completed),
+        ("ended", completed),
+        ("started", lost),
+        ("outcome_unknown", lost),
+        ("outcome_unknown", silent.binding),
+        ("outcome_unknown", abandoned.binding),
+        ("outcome_unknown", attempt.binding),
+    ]) {
+        assert_eq!(action, &format!("device.native_desktop.{expected}"));
+        assert_eq!(detail["attempt_id"], binding.attempt_id.to_string());
+        assert_eq!(detail["technician_id"], principal.user_id.to_string());
+        assert!(detail.get("peer_sha256").is_none());
+    }
+    assert_eq!(rows[1].1["reason"], "desktop_changed");
+    assert_eq!(rows[3].1["start_observed"], true);
+    for (_, detail) in &rows[4..] {
+        assert_eq!(detail["start_observed"], false);
+    }
+    server.stop().await;
+}

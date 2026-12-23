@@ -43,6 +43,14 @@ pub const EDITOR_JS: &str = include_str!("editor.js");
 /// Script for the passkey pages only (registration and sudo mode; ADR-0014), served at `/static/passkey.js`.
 pub const PASSKEY_JS: &str = include_str!("passkey.js");
 
+/// Script for the live lab preview, served at `/static/desktop-pilot.js`.
+#[cfg(feature = "desktop-pilot")]
+pub const DESKTOP_PILOT_JS: &str = include_str!("desktop-pilot.js");
+
+/// Script for the live desktop lab alpha, served at `/static/desktop-alpha.js`.
+#[cfg(feature = "desktop-pilot")]
+pub const DESKTOP_ALPHA_JS: &str = include_str!("desktop-alpha.js");
+
 /// Icon served at `/static/icon.svg` and `/favicon.ico`.
 pub const ICON_SVG: &str = include_str!("icon.svg");
 

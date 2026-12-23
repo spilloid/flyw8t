@@ -22,7 +22,6 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
@@ -38,6 +37,8 @@ pub struct SyntheticVideo {
     pub keyframe: Vec<u8>,
     pub shown_code: oneshot::Sender<String>,
     pub confirmed: oneshot::Receiver<bool>,
+    /// Actual DTLS viewer fingerprint after a successful first sample write.
+    pub first_frame: oneshot::Sender<[u8; 32]>,
 }
 
 /// The window binding and UI belong to the native helper process.
@@ -55,6 +56,7 @@ pub(super) enum Video {
         keyframe: Vec<u8>,
         shown_code: Option<oneshot::Sender<String>>,
         confirmed: Option<oneshot::Receiver<bool>>,
+        first_frame: Option<oneshot::Sender<[u8; 32]>>,
     },
     #[cfg(all(windows, feature = "native-window-media"))]
     Window(Arc<dyn WindowVideo>),
@@ -66,6 +68,7 @@ impl Video {
             keyframe: video.keyframe,
             shown_code: Some(video.shown_code),
             confirmed: Some(video.confirmed),
+            first_frame: Some(video.first_frame),
         }
     }
 
@@ -206,6 +209,7 @@ where
         let mut accepted_answer = false;
         let mut approved = false;
         let mut running = false;
+        let mut first_sample = None;
         loop {
             #[cfg(all(windows, feature = "native-window-media"))]
             if stopped.load(Ordering::Acquire) {
@@ -257,7 +261,8 @@ where
                                 let remote = hash(&der);
                                 let code = verified_code(session, &commitment, &remote, &local)?;
                                 match &mut video {
-                                    Video::Synthetic { shown_code, confirmed, .. } => {
+                                    Video::Synthetic { shown_code, confirmed, first_frame, .. } => {
+                                        first_sample = Some((remote, first_frame.take().context("fixture observer missing")?));
                                         let show_code = shown_code.take().context("fixture code already shown")?;
                                         if show_code.send(code).is_err() { return Ok(Outcome::Declined); }
                                         confirmation = Some(confirmed.take().context("fixture confirmation already attached")?);
@@ -295,6 +300,14 @@ where
                             let sample = Sample { data: access_unit.into(), duration: FRAME_INTERVAL, ..Default::default() };
                             tokio::time::timeout(FRAME_INTERVAL, track.write_sample(&sample)).await??;
                             if !running {
+                                if let Some((verified_peer, notify)) = first_sample.take() {
+                                    let der = transport.get_remote_certificate().await;
+                                    let observed = hash(&der);
+                                    ensure!(!der.is_empty() && observed == verified_peer, "viewer changed during first frame");
+                                    let mut fingerprint = [0; 32];
+                                    hex::decode_to_slice(observed, &mut fingerprint)?;
+                                    ensure!(notify.send(fingerprint).is_ok(), "fixture observer disconnected");
+                                }
                                 send(tx, json!({"type": "media", "state": "connected"})).await?;
                                 running = true;
                             }
@@ -311,15 +324,14 @@ where
             }
         }
     }.await;
-    close(&peer).await;
+    let closed = tokio::time::timeout(Duration::from_secs(1), peer.close()).await;
+    if loopback && result.is_ok() {
+        closed.context("fixture peer did not finish closing")??;
+    }
     if result.is_err() {
         let _ = send(tx, json!({"type": "media", "state": "failed"})).await;
     }
     result
-}
-
-async fn close(peer: &RTCPeerConnection) {
-    let _ = tokio::time::timeout(Duration::from_secs(1), peer.close()).await;
 }
 
 async fn send<T: Sink<Message, Error = Error> + Unpin>(tx: &mut T, value: Value) -> Result<()> {

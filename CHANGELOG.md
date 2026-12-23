@@ -10,6 +10,11 @@ All notable changes to flyw8t. Dates are UTC.
 - Put **Join Session**, **RDP**, **Terminal**, and **Run Script** on the device page. Join Session opens your linked browser support session or offers a device-scoped invitation.
 - Let administrators link enrolled Windows devices to their Guacamole RDP connections. Technicians open the mapped connection in the browser after Flyw8t checks their device scope.
 - Mark the sign-in page and console as **ALPHA** when the deployment opts in.
+- The [internal VM alpha](scripts/desktop-alpha/README.md) adds continuous H.264, keyboard and pointer control, view-only, disconnect and reconnect on an explicitly armed device page. It requires a private hypervisor console and a live lab enrollment. The normal server and agent have no activation path for this adapter.
+
+- A test-only device page can show a short encrypted preview from an explicitly armed, signed-out Windows lab VM. The [acceptance ledger](docs/desktop-acceptance.md) distinguishes VM results from physical pilot requirements.
+
+- The server now accepts first-frame and end receipts over the enrolled agent connection for a previously approved native desktop attempt. Loss of the connection preserves any confirmed start and records which outcome is unknown. An opt-in agent library channel sends evidence on one connection. The installed service still has no browser access to the sign-in desktop.
 
 ## 0.3.1 — 2026-12-05 (native desktop audit prerelease)
 

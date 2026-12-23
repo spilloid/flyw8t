@@ -471,6 +471,32 @@ pub async fn device(
         let can_open_rdp = p.can(Permission::RunControlSessions)
             && !d.row.retired
             && d.os_family.eq_ignore_ascii_case("windows");
+        let context = ctx(&p, flash(q.m.as_deref()));
+        #[cfg(feature = "desktop-pilot")]
+        if p.role == Role::Admin {
+            if state.desktop_alpha.is_armed_for(id)
+                && flyw8t_web::desktop_pilot_visible(&context, &d)
+            {
+                return desktop_lab_html(flyw8t_web::device_page_with_desktop_alpha(
+                    &context,
+                    d,
+                    &history,
+                    refreshing,
+                    state.desktop_alpha.allows_control(id),
+                ));
+            }
+            if state.desktop_pilot.is_armed_for(id)
+                && flyw8t_web::desktop_pilot_visible(&context, &d)
+            {
+                return desktop_lab_html(flyw8t_web::device_page_with_desktop_pilot(
+                    &context,
+                    d,
+                    &history,
+                    refreshing,
+                    state.desktop_pilot.allows_escape(id),
+                ));
+            }
+        }
         let mut response = Html(flyw8t_web::device_page(
             &ctx(&p, flash(q.m.as_deref())),
             d,
@@ -484,6 +510,45 @@ pub async fn device(
         Ok(response)
     })
     .await
+}
+
+#[cfg(feature = "desktop-pilot")]
+fn desktop_lab_html(body: String) -> AppResult<Response> {
+    let mut response = html(body)?;
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        format!(
+            "{}; script-src 'self'; connect-src 'self'",
+            crate::CONSOLE_CSP
+        )
+        .parse()
+        .expect("static desktop lab content security policy"),
+    );
+    Ok(response)
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) async fn desktop_pilot_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        flyw8t_web::DESKTOP_PILOT_JS,
+    )
+        .into_response()
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) async fn desktop_alpha_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        flyw8t_web::DESKTOP_ALPHA_JS,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

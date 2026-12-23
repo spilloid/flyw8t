@@ -638,3 +638,31 @@ The complete acceptance started on the authenticated Flyw8t device page. Chromiu
 At the time of that rehearsal, the HomeLab gateway hostname returned HTTP 404 and the active cluster had no Guacamole deployment. Production rollout requires a working gateway, a mapped RDP connection and verification of the HomeLab sign-in from the device page. The existing Technician launcher remains available for direct Windows tools pending production acceptance and equivalent physical-console support.
 
 On 2026-12-08 the browser-first changes were recovered from the rehearsal record and applied to the 0.3.1 source. The rehearsal above used the 0.3.0 baseline. The recovered candidate requires its own verification.
+
+## Enrolled desktop receipts, 2026-12-22
+
+The server can now route a first frame and confirmed end from the authenticated agent socket to the native audit store. A provider must approve the attempt and keep its observer alive. This change adds no Windows capture, control grant or browser launch action.
+
+On 10t7, workspace formatting, strict Clippy for the affected libraries and protocol integration target, 34 domain tests, 55 protocol tests and four PostgreSQL tests passed. The one-time passkey fixture generator stayed ignored. The WebSocket test uses a hand-driven enrolled agent, synthetic desktop binding and a real browser session credential. Matching only the attempt ID in a disposable copy caused the test to observe a false start. Restoring the full binding comparison passed the rerun.
+
+Independent review, the Windows sender, physical sign-in capture and browser verification remain open. The [pilot sequence](roadmap.md#browser-access-to-the-physical-windows-console) links the last lab build and distinguishes a local frame from browser delivery.
+
+## Enrolled agent and native H.264 viewer, 2026-12-22
+
+The browser integration fixture now connects the real enrolled agent library to the synthetic media sender. The browser's certificate fingerprint matched the sender's actual DTLS peer. There was no first-frame notification before local approval. Chromium presented successive frames at 64×48. A browser-only check verified the expected blue center of the built-in reference frame. Externally supplied samples skip that color check. Revoking the fixture window ended the sender, cleared the viewer and left two matching references in Device Activity. The original reporter rejected sends after the agent socket closed. Inverting the peer comparison caused the wrong-peer assertion to fail. Restoring it passed the browser rerun.
+
+The 10t7 run covered the native-media browser test, the desktop audit test, the receipt and two console protocol tests, 34 domain tests, 55 protocol tests, seven helper tests and 47 agent tests. Four additional agent tests passed for receipt ordering, peer mismatch, connection replacement and a full queue. Two agent process tests first failed because ping exited immediately with no route. Both passed on a temporary internal TEST-NET-1 network. The passkey fixture generator was excluded. Workspace formatting and strict Clippy for the selected Linux libraries and integration targets passed. The current Windows GNU agent and helper passed strict Clippy with native window media enabled.
+
+A separate test-only worktree based on `03278cf` acquired signed-out DXGI frame dimensions on Windows 11 VM 104. An idle-display run returned a 1280×800 presentation without virtual keyboard or mouse input. The browser fixture used generated video. The Windows worker released the frame without reading its pixels. No installed agent or hosted console gained unattended access.
+
+## Windows VM device-page acceptance, 2026-12-23
+
+The [desktop acceptance ledger](desktop-acceptance.md) records the signed-out Windows 11 VM trial, the independent virtual-console baseline, a single approved Escape from the browser, rejection of replay, view-only denials and cancellation on Close and logout. An attempt with the credential panel already showing produced no visual change. The first logout trial left the endpoint outcome unknown. After adding explicit cancellation and waiting for the bound receipt, logout and Close both recorded confirmed ends. The original enrollment was unchanged and the VM returned to its stopped state.
+
+10t7 passed workspace and standalone-probe formatting, strict Clippy for the pilot server library and browser target, Windows GNU agent library and tests and Windows worker, and default-feature checks for the agent and server libraries. Tests passed for 72 server unit cases, 34 domain cases, 55 protocol cases, five selected agent cases, three frame-result cases and four PostgreSQL integration cases. The dedicated VM browser runs are reported separately. This was a development worktree. No signed release or physical pilot was tested.
+
+## Interactive Windows VM alpha, 2026-12-23
+
+The [standalone lab example](../scripts/desktop-alpha/README.md) and the ignored Chromium acceptance test share a single VM provider. The application serves a WebCodecs viewer on an explicitly armed device page. Normal server startup never supplies that provider. The lab operator provides a separate authenticated virtual console and an enrolled foreground agent. The [acceptance ledger](desktop-acceptance.md#interactive-vm-alpha) records browser evidence, cold boots, failure cases, lifecycle and measurement limits.
+
+On 10t7 the repeat build passed workspace formatting, strict Clippy for the pilot server library, browser target and manual example, a linked example build and default-feature checks of the server and agent libraries. The selected tests passed 72 server unit cases, 14 web cases, three keyboard and pointer adapter cases and four PostgreSQL cases. The VM runs are separate. Production delivery still requires the agent-native media and input path, independent endpoint checks, signed artifacts and release verification.

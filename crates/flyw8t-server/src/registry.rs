@@ -4,6 +4,14 @@
 //! a restart forgets every connection (agents reconnect), and the database's `last_seen_at`
 //! is shown as history, never as liveness.
 
+#[cfg(feature = "desktop-pilot")]
+use crate::desktop_pilot::LAST_SEQUENCE;
+use crate::desktop_receipts::Route;
+#[cfg(feature = "desktop-pilot")]
+use flyw8t_domain::desktop::Endpoint;
+use flyw8t_protocol::desktop::{Binding, EndpointReport};
+#[cfg(feature = "desktop-pilot")]
+use flyw8t_protocol::desktop::{Capability, PilotFrame, PilotGrant};
 use flyw8t_protocol::messages::{BackgroundTerminalPolicy, CAP_BACKGROUND_TERMINAL_POLICY};
 use flyw8t_protocol::script::WindowsExecutionAccount;
 use flyw8t_protocol::{PhysicalConsoleState, ServerMsg};
@@ -41,9 +49,15 @@ struct Live {
     conns: HashMap<Uuid, Conn>,
     /// At most one check per device, also bounded across this server instance.
     checks: HashMap<Uuid, PendingCheck>,
+    desktops: HashMap<Uuid, Route>,
+    #[cfg(feature = "desktop-pilot")]
+    desktop_pilots: HashMap<Uuid, PendingPilot>,
+    #[cfg(feature = "desktop-pilot")]
+    desktop_escape: HashMap<Uuid, EscapePreview>,
 }
 
 const MAX_DEVICE_CHECKS: usize = 32;
+const MAX_DESKTOP_OBSERVERS: usize = 32;
 const DEVICE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +91,60 @@ struct PendingCheck {
     request_id: Uuid,
     deadline: Instant,
     reply: Option<oneshot::Sender<CheckReply>>,
+}
+
+#[cfg(feature = "desktop-pilot")]
+struct PendingPilot {
+    connection: Uuid,
+    binding: Binding,
+    sequence: u8,
+    escape: bool,
+    reply: oneshot::Sender<PilotDelivery>,
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) struct PilotDelivery {
+    pub(crate) frame: Box<PilotFrame>,
+    pub(crate) escaped: bool,
+}
+
+#[cfg(feature = "desktop-pilot")]
+struct EscapePreview {
+    endpoint: Endpoint,
+    binding: Binding,
+    deadline: Instant,
+    queued: bool,
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) struct PilotRequest<'a> {
+    registry: &'a Registry,
+    device: Uuid,
+    connection: Uuid,
+    binding: Binding,
+    sequence: u8,
+    frame: oneshot::Receiver<PilotDelivery>,
+}
+
+#[cfg(feature = "desktop-pilot")]
+impl PilotRequest<'_> {
+    pub(crate) async fn frame(mut self) -> Option<PilotDelivery> {
+        (&mut self.frame).await.ok()
+    }
+}
+
+#[cfg(feature = "desktop-pilot")]
+impl Drop for PilotRequest<'_> {
+    fn drop(&mut self) {
+        let mut live = self.registry.live.lock().unwrap();
+        if live.desktop_pilots.get(&self.device).is_some_and(|pilot| {
+            pilot.connection == self.connection
+                && pilot.binding == self.binding
+                && pilot.sequence == self.sequence
+        }) {
+            live.desktop_pilots.remove(&self.device);
+        }
+    }
 }
 
 /// Removing the waiter also covers cancellation of the requesting HTTP handler.
@@ -131,6 +199,12 @@ impl Registry {
         }
         if let Some(old) = live.conns.insert(device_id, conn) {
             live.checks.remove(&device_id);
+            live.desktops.remove(&device_id);
+            #[cfg(feature = "desktop-pilot")]
+            {
+                live.desktop_pilots.remove(&device_id);
+                live.desktop_escape.remove(&device_id);
+            }
             old.close.cancel();
         }
         true
@@ -146,6 +220,12 @@ impl Registry {
         {
             live.conns.remove(&device_id);
             live.checks.remove(&device_id);
+            live.desktops.remove(&device_id);
+            #[cfg(feature = "desktop-pilot")]
+            {
+                live.desktop_pilots.remove(&device_id);
+                live.desktop_escape.remove(&device_id);
+            }
         }
     }
 
@@ -199,6 +279,243 @@ impl Registry {
             .is_some_and(|c| c.tx.try_send(msg).is_ok())
     }
 
+    pub(crate) fn register_desktop(&self, device: Uuid, route: Route) -> bool {
+        let mut live = self.live.lock().unwrap();
+        if live.desktops.len() >= MAX_DESKTOP_OBSERVERS
+            || live.desktops.contains_key(&device)
+            || live.conns.get(&device).map(|c| c.conn_id) != Some(route.connection)
+        {
+            return false;
+        }
+        live.desktops.insert(device, route);
+        true
+    }
+
+    pub(crate) fn remove_desktop(&self, device: Uuid, attempt: Uuid) {
+        let mut live = self.live.lock().unwrap();
+        if live
+            .desktops
+            .get(&device)
+            .is_some_and(|r| r.binding.attempt_id == attempt)
+        {
+            live.desktops.remove(&device);
+            #[cfg(feature = "desktop-pilot")]
+            live.desktop_escape.remove(&device);
+        }
+    }
+
+    pub(crate) async fn desktop_receipt(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+        report: EndpointReport,
+    ) {
+        let done = self
+            .live
+            .lock()
+            .unwrap()
+            .desktops
+            .get(&device)
+            .and_then(|route| route.deliver(connection, binding, report));
+        // Preserve socket ordering: a close directly after an end receipt
+        // must not unregister the sender before the receipt is checked.
+        if let Some(done) = done {
+            let _ = done.await;
+        }
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn open_desktop_escape(
+        &self,
+        endpoint: Endpoint,
+        binding: Binding,
+        deadline: Instant,
+    ) -> bool {
+        let mut live = self.live.lock().unwrap();
+        let device = endpoint.device_id;
+        if binding.capability != Capability::ControlInput
+            || Instant::now() >= deadline
+            || live.desktop_escape.contains_key(&device)
+            || !live.desktops.get(&device).is_some_and(|route| {
+                route.connection == endpoint.connection_id && route.binding == binding
+            })
+        {
+            return false;
+        }
+        live.desktop_escape.insert(
+            device,
+            EscapePreview {
+                endpoint,
+                binding,
+                deadline,
+                queued: false,
+            },
+        );
+        true
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn desktop_escape_target(&self, device: Uuid) -> Option<(Endpoint, Binding)> {
+        let live = self.live.lock().unwrap();
+        let preview = live.desktop_escape.get(&device)?;
+        (Instant::now() < preview.deadline).then_some((preview.endpoint, preview.binding))
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn queue_desktop_escape(&self, endpoint: Endpoint, binding: Binding) -> bool {
+        let mut live = self.live.lock().unwrap();
+        let Some(preview) = live.desktop_escape.get_mut(&endpoint.device_id) else {
+            return false;
+        };
+        if preview.endpoint != endpoint
+            || preview.binding != binding
+            || Instant::now() >= preview.deadline
+            || preview.queued
+        {
+            return false;
+        }
+        preview.queued = true;
+        true
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn close_desktop_escape(&self, device: Uuid, binding: Binding) {
+        let mut live = self.live.lock().unwrap();
+        if live
+            .desktop_escape
+            .get(&device)
+            .is_some_and(|preview| preview.binding == binding)
+        {
+            live.desktop_escape.remove(&device);
+        }
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn request_desktop_pilot(
+        &self,
+        connection: Uuid,
+        grant: PilotGrant,
+        signature: String,
+    ) -> Option<PilotRequest<'_>> {
+        let device = grant.device_id;
+        let binding = grant.binding;
+        self.request_pilot_frame(
+            device,
+            connection,
+            binding,
+            0,
+            ServerMsg::DesktopPilot {
+                grant: Box::new(grant),
+                signature,
+            },
+        )
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn request_next_desktop_pilot(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+        sequence: u8,
+    ) -> Option<PilotRequest<'_>> {
+        self.request_pilot_frame(
+            device,
+            connection,
+            binding,
+            sequence,
+            ServerMsg::DesktopPilotNext {
+                binding,
+                sequence,
+                escape: false,
+            },
+        )
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    fn request_pilot_frame(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+        sequence: u8,
+        mut message: ServerMsg,
+    ) -> Option<PilotRequest<'_>> {
+        let mut live = self.live.lock().unwrap();
+        let conn = live
+            .conns
+            .get(&device)
+            .filter(|c| c.conn_id == connection)?;
+        let route = live.desktops.get(&device)?;
+        if route.connection != connection
+            || route.binding != binding
+            || live.desktop_pilots.contains_key(&device)
+        {
+            return None;
+        }
+        let mut escape = false;
+        if let ServerMsg::DesktopPilotNext { escape: action, .. } = &mut message {
+            escape = live.desktop_escape.get(&device).is_some_and(|preview| {
+                preview.endpoint.connection_id == connection
+                    && preview.binding == binding
+                    && Instant::now() < preview.deadline
+                    && preview.queued
+            });
+            *action = escape;
+        }
+        // Admit the pull and spend its queued action under the same registry lock.
+        conn.tx.try_send(message).ok()?;
+        if sequence == LAST_SEQUENCE || escape {
+            live.desktop_escape.remove(&device);
+        }
+        let (reply, frame) = oneshot::channel();
+        live.desktop_pilots.insert(
+            device,
+            PendingPilot {
+                connection,
+                binding,
+                sequence,
+                escape,
+                reply,
+            },
+        );
+        Some(PilotRequest {
+            registry: self,
+            device,
+            connection,
+            binding,
+            sequence,
+            frame,
+        })
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    pub(crate) fn desktop_pilot_frame(
+        &self,
+        device: Uuid,
+        connection: Uuid,
+        binding: Binding,
+        sequence: u8,
+        delivery: PilotDelivery,
+    ) {
+        let mut live = self.live.lock().unwrap();
+        let std::collections::hash_map::Entry::Occupied(pilot) = live.desktop_pilots.entry(device)
+        else {
+            return;
+        };
+        let pending = pilot.get();
+        if pending.connection == connection
+            && pending.binding == binding
+            && pending.sequence == sequence
+        {
+            let pilot = pilot.remove();
+            if pilot.escape == delivery.escaped {
+                let _ = pilot.reply.send(delivery);
+            }
+        }
+    }
+
     /// Whether the device's connection `conn_id` said it supports `cap`.
     pub fn has_capability(&self, device_id: Uuid, conn_id: Uuid, cap: &str) -> bool {
         self.live
@@ -214,6 +531,12 @@ impl Registry {
         let mut live = self.live.lock().unwrap();
         if let Some(c) = live.conns.remove(&device_id) {
             live.checks.remove(&device_id);
+            live.desktops.remove(&device_id);
+            #[cfg(feature = "desktop-pilot")]
+            {
+                live.desktop_pilots.remove(&device_id);
+                live.desktop_escape.remove(&device_id);
+            }
             c.close.cancel();
         }
     }
@@ -440,6 +763,81 @@ mod tests {
         let id = conn.conn_id;
         assert!(registry.register(device, conn));
         (id, rx)
+    }
+
+    #[cfg(feature = "desktop-pilot")]
+    #[test]
+    fn desktop_pilot_only_delivers_the_requested_sequence_on_the_bound_socket() {
+        use flyw8t_protocol::desktop::{Capability, PhysicalDesktop, Technician};
+
+        let registry = Registry::default();
+        let device = Uuid::new_v4();
+        let (connection, _outgoing) = connect(&registry, device, true);
+        let binding = Binding {
+            attempt_id: Uuid::new_v4(),
+            technician: Technician {
+                user_id: Uuid::new_v4(),
+                browser_session_id: Uuid::new_v4(),
+            },
+            desktop: PhysicalDesktop::SignIn,
+            desktop_incarnation: Uuid::new_v4(),
+            capability: Capability::ViewScreen,
+            peer_sha256: [7; 32],
+        };
+        let start_wait = |escape| {
+            let (reply, incoming) = oneshot::channel();
+            registry.live.lock().unwrap().desktop_pilots.insert(
+                device,
+                PendingPilot {
+                    connection,
+                    binding,
+                    sequence: 2,
+                    escape,
+                    reply,
+                },
+            );
+            incoming
+        };
+        let frame = Box::new(PilotFrame {
+            sender: String::new(),
+            nonce: String::new(),
+            ciphertext: String::from("frame"),
+        });
+
+        let envelope = |escaped| PilotDelivery {
+            frame: frame.clone(),
+            escaped,
+        };
+        let mut incoming = start_wait(false);
+        registry.desktop_pilot_frame(device, connection, binding, 1, envelope(false));
+        registry.desktop_pilot_frame(device, connection, binding, 3, envelope(false));
+        registry.desktop_pilot_frame(device, Uuid::new_v4(), binding, 2, envelope(false));
+        let wrong_binding = Binding {
+            attempt_id: Uuid::new_v4(),
+            ..binding
+        };
+        registry.desktop_pilot_frame(device, connection, wrong_binding, 2, envelope(false));
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        registry.desktop_pilot_frame(device, connection, binding, 2, envelope(false));
+        let received = incoming.try_recv().unwrap();
+        assert_eq!(received.frame, frame);
+        assert!(!received.escaped);
+
+        let mut unexpected = start_wait(false);
+        registry.desktop_pilot_frame(device, connection, binding, 2, envelope(true));
+        assert!(matches!(
+            unexpected.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+
+        let mut requested = start_wait(true);
+        registry.desktop_pilot_frame(device, connection, binding, 2, envelope(true));
+        assert!(requested.try_recv().unwrap().escaped);
+        assert!(registry.live.lock().unwrap().desktop_pilots.is_empty());
     }
 
     #[test]

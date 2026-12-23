@@ -1481,11 +1481,135 @@ pub fn background_terminal_page(
     )
 }
 
+#[cfg(feature = "desktop-pilot")]
+pub fn desktop_pilot_visible(ctx: &PageCtx, device: &DeviceDetail) -> bool {
+    ctx.can_support && !device.row.retired && device.os_family.eq_ignore_ascii_case("windows")
+}
+
+#[cfg(feature = "desktop-pilot")]
+fn desktop_pilot_section(ctx: &PageCtx, device: uuid::Uuid, allow_escape: bool) -> impl IntoView {
+    view! {
+        <section class="device-section" id="desktop-pilot" aria-labelledby="desktop-pilot-title"
+            data-endpoint=format!("/api/devices/{device}/desktop-pilot") data-csrf=ctx.csrf.clone()>
+            <h2 id="desktop-pilot-title">"Live Windows sign-in preview (lab only)"</h2>
+            <p class="muted small">
+                {if allow_escape {
+                    "Single-use local approval for this preview includes one Escape gesture on the signed-out lab VM."
+                } else {
+                    "This view-only preview of the signed-out lab VM requires single-use local approval."
+                }}
+                " The final frame clears after 10 seconds."
+            </p>
+            <div class="device-action-group">
+                <button id="desktop-pilot-open" type="button" aria-controls="desktop-pilot-frame" disabled=true>"Open live lab preview"</button>
+                {allow_escape.then(|| view! {
+                    <button id="desktop-pilot-escape" class="secondary" type="button" disabled=true hidden=true>"Send Escape once"</button>
+                })}
+                <button id="desktop-pilot-close" class="secondary" type="button" aria-controls="desktop-pilot-frame" hidden=true>"Close"</button>
+            </div>
+            <p id="desktop-pilot-status" class="muted small" role="status"></p>
+            <canvas id="desktop-pilot-frame" data-frames="0" data-escaped="false" width="0" height="0"
+                role="img" aria-label="Windows lab sign-in preview" hidden=true></canvas>
+            <noscript><p class="muted small">"The lab preview needs JavaScript."</p></noscript>
+        </section>
+    }
+}
+
 pub fn device_page(
     ctx: &PageCtx,
     d: DeviceDetail,
     history: &[InventorySample],
     refreshing: bool,
+) -> String {
+    render_device_page(ctx, d, history, refreshing, DesktopLab::None)
+}
+
+enum DesktopLab {
+    None,
+    #[cfg(feature = "desktop-pilot")]
+    Pilot {
+        allow_escape: bool,
+    },
+    #[cfg(feature = "desktop-pilot")]
+    Alpha {
+        allow_control: bool,
+    },
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub fn device_page_with_desktop_pilot(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    allow_escape: bool,
+) -> String {
+    render_device_page(
+        ctx,
+        d,
+        history,
+        refreshing,
+        DesktopLab::Pilot { allow_escape },
+    )
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub fn device_page_with_desktop_alpha(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    allow_control: bool,
+) -> String {
+    render_device_page(
+        ctx,
+        d,
+        history,
+        refreshing,
+        DesktopLab::Alpha { allow_control },
+    )
+}
+
+#[cfg(feature = "desktop-pilot")]
+fn desktop_alpha_section(ctx: &PageCtx, device: uuid::Uuid, allow_control: bool) -> impl IntoView {
+    view! {
+        <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title"
+            data-endpoint=format!("/api/devices/{device}/desktop-alpha") data-csrf=ctx.csrf.clone()
+            data-state="idle" data-control="false">
+            <div class="desktop-alpha-header">
+                <h2 id="desktop-alpha-title">"Windows desktop (lab alpha)"</h2>
+                <p id="desktop-alpha-status" role="status">"Choose how to connect to the lab VM."</p>
+            </div>
+            <p class="muted small">"This temporary session controls the isolated Windows VM. "
+                <a href=format!("/sudo?next=/devices/{device}")>"Confirm with your passkey"</a>
+                " before opening a session. Closing the viewer leaves Windows running."
+            </p>
+            <div class="desktop-alpha-actions">
+                <button id="desktop-alpha-view" class="device-button" type="button" disabled=true
+                    aria-controls="desktop-alpha-frame">"Open view-only"</button>
+                <button id="desktop-alpha-control" class="device-button" type="button" disabled=true hidden=!allow_control
+                    aria-controls="desktop-alpha-frame">"Request control"</button>
+                <button id="desktop-alpha-reconnect" class="device-button" type="button" hidden=true
+                    aria-controls="desktop-alpha-frame">"Reconnect"</button>
+                <button id="desktop-alpha-close" class="device-button" type="button" hidden=true
+                    aria-controls="desktop-alpha-frame">"Close session"</button>
+            </div>
+            <p id="desktop-alpha-input-hint" class="muted small" hidden=true>
+                "Focus the desktop to send input. Press Ctrl+Shift+Enter to release input and focus Close session."
+            </p>
+            <canvas id="desktop-alpha-frame" width="0" height="0" tabindex="-1" data-frames="0"
+                role="img" aria-label="Remote Windows desktop" hidden=true></canvas>
+            <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
+        </section>
+    }
+}
+
+fn render_device_page(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    _desktop_lab: DesktopLab,
 ) -> String {
     let now = ctx.now;
     let connected = matches!(d.row.connection, Connection::Connected { .. });
@@ -1548,6 +1672,22 @@ pub fn device_page(
     let title = d.row.name().to_string();
     let manage = manage_section(ctx, &d);
     let desktop = desktop_launch_section(ctx, &d);
+    #[cfg(feature = "desktop-pilot")]
+    let (desktop_lab, script, page_refresh) = match _desktop_lab {
+        DesktopLab::Alpha { allow_control } => (
+            Some(desktop_alpha_section(ctx, d.row.id, allow_control).into_any()),
+            Some("/static/desktop-alpha.js"),
+            false,
+        ),
+        DesktopLab::Pilot { allow_escape } if desktop_pilot_visible(ctx, &d) => (
+            Some(desktop_pilot_section(ctx, d.row.id, allow_escape).into_any()),
+            Some("/static/desktop-pilot.js"),
+            refreshing,
+        ),
+        _ => (None, None, refreshing),
+    };
+    #[cfg(not(feature = "desktop-pilot"))]
+    let (desktop_lab, script, page_refresh) = ((), None, refreshing);
     let windows = d.os_family.eq_ignore_ascii_case("windows");
     let join = ctx.can_support && !d.row.retired;
     let rdp = ctx.can_control && windows && !d.row.retired;
@@ -1632,6 +1772,7 @@ pub fn device_page(
                 {retired_note}
             </header>
             {glance}
+            {desktop_lab}
             <div class="device-columns">
                 <div class="device-operations">
                     {desktop}
@@ -1676,11 +1817,12 @@ pub fn device_page(
             </div>
         </div>
     };
-    shell(
+    shell_with(
         &title,
         ctx,
         Nav::Devices,
-        (refreshing && connected).then_some(3),
+        (page_refresh && connected).then_some(3),
+        script,
         body,
     )
 }

@@ -4,7 +4,9 @@
 //! recheck current authorization before accepting a start, and commit each
 //! returned state and audit event in the same locked transaction.
 
-use crate::support::Capability;
+pub use flyw8t_protocol::desktop::{
+    Binding, EndReason, EndpointReport, PhysicalDesktop, Technician,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -17,33 +19,6 @@ pub struct Endpoint {
     pub connection_id: Uuid,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct Technician {
-    pub user_id: Uuid,
-    pub browser_session_id: Uuid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PhysicalDesktop {
-    SignIn,
-    SignedIn,
-}
-
-/// The binding from the original grant. The desktop incarnation is opaque
-/// outside the endpoint. The peer fingerprint identifies the authorized viewer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct Binding {
-    pub attempt_id: Uuid,
-    pub technician: Technician,
-    pub desktop: PhysicalDesktop,
-    pub desktop_incarnation: Uuid,
-    pub capability: Capability,
-    pub peer_sha256: [u8; 32],
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attempt {
     pub endpoint: Endpoint,
@@ -51,25 +26,6 @@ pub struct Attempt {
     /// A grant admits a start before this deadline. An already observed
     /// session may subsequently end after the deadline.
     pub start_before: OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EndReason {
-    LocalStop,
-    Revoked,
-    DesktopChanged,
-    TransportLost,
-    WorkerExited,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EndpointReport {
-    /// The endpoint started sending frames on the grant's verified peer.
-    /// Capture alone and browser signaling do not produce this report.
-    FirstFrameSent,
-    /// The endpoint observed the session stop and its input and media cleanup.
-    Ended(EndReason),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +170,7 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::Capability;
     use time::Duration;
 
     fn id(n: u128) -> Uuid {

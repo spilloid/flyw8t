@@ -1,0 +1,25 @@
+# flyw8t server image. Build from the repository root:
+#   docker build -f deploy/compose/Dockerfile.flywat -t flywat-alpha .
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY . .
+# .cargo/config.toml defaults to the Windows MSVC target (for the agent); the server image
+# is Linux, so the target is explicit.
+RUN cargo build --release --locked -p flyw8t-server --bin flyw8t-server --features flywat-lab --target x86_64-unknown-linux-gnu
+RUN apt-get update && apt-get install -y --no-install-recommends libvncserver-dev libswscale-dev libavutil-dev libx264-dev
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror scripts/desktop-alpha/console.c -lvncclient -lx264 -lswscale -lavutil -o /console
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates libvncclient1 libswscale6 libx264-164 python3 openssl \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --no-create-home flyw8t
+COPY --from=build /src/target/x86_64-unknown-linux-gnu/release/flyw8t-server /usr/local/bin/flyw8t-server
+COPY --from=build /console /check/bin/console
+COPY scripts/desktop-alpha/hosted_relay.py /check/bin/relay.py
+USER 10001
+ENV FLYW8T_BIND=0.0.0.0:8080
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["/usr/local/bin/flyw8t-server", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/flyw8t-server"]

@@ -57,6 +57,16 @@ Company, site and device custom fields already ship. An administrator defines th
 3. **Run when the device comes online.** Offer an explicit delivery window and show queued work on the device, with its expiration and cancel action. A reconnect can deliver an eligible queued run once. An interrupted or unknown execution stays visible for review.
 4. **Schedule one-time and recurring runs.** Pin the approved revision, target scope, timezone and delivery policy. Deduplicate each occurrence per device across restarts and workers. Show upcoming occurrences, cancellations, missed windows and results under the same device activity. Recheck authorization when materializing a run, including the lifetime and scope of any required signature.
 
+## Browser access to the physical Windows console
+
+The goal is to open an enrolled PC from a separate browser with RDP disabled, see the same sign-in screen as the person at the monitor and continue into the intended Windows session. [Pilot #57](https://github.com/spilloid/flyw8t/issues/57) records the H.264 and practice-board input trials. The current viewer uses browser WebRTC and a Rust sender. The terminal, native RDP handoff and **Check physical console** each solve a different part of remote administration. None proves a sign-in frame reached the browser.
+
+The [desktop acceptance ledger](desktop-acceptance.md) tracks two separate VM paths on the real device page. The enrolled agent delivers the bounded Winlogon preview. The [internal alpha](../scripts/desktop-alpha/README.md) uses the hypervisor for continuous H.264 and general input. Carrying those capabilities through the approved Windows agent and repeating the trial on signed physical machines remain release requirements.
+
+1. **Prove capture first.** The original [worker launch failed](https://github.com/spilloid/flyw8t/issues/75). A local test-only follow-up to [03278cf](https://github.com/spilloid/flyw8t/blob/03278cfbed5f309b1b75648b98af4453ad8d98f0/scripts/windows-secure-desktop-probe/README.md) acquired a 1280×800 DXGI frame on signed-out Windows 11 VM 104. The final trial began with an idle black monitor. It woke without keyboard or pointer input. The worker reported dimensions only. Repeat the check on a physical Windows endpoint. Record the independently observed desktop, build, request ID, exit status and frame dimensions or error. Keep pixels and typed content out of the record.
+2. **Verify one view-only session.** Bind a short-lived grant to the opted-in endpoint, MFA-verified technician, viewer peer and desktop incarnation. Use the enrolled connection for signaling and the [receipt channel](agent-protocol.md#native-desktop-receipts). Verify a decoded frame in the browser independently of the sender report. Compare session references in Device Activity. Test a dropped connection and forced TURN from another network.
+3. **Add input under a separate grant.** Prove local Stop and revocation release held input. On desktop change, end the old attempt and reauthorize the new desktop before resuming. Verify sign-in, lock and user switching without forwarding stale events to another account.
+
 ## Delivery sequence
 
 **Priority accepted 2026-11-15:** after SSO, bring forward a Windows logged-in desktop

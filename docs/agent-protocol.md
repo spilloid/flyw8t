@@ -14,6 +14,20 @@ Live checks use the server instance holding the agent connection. An installatio
 
 Windows reports the session attached to the physical console and identifies its local versus RDP protocol separately. [Physical console session ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid) and [Windows session information classes](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_info_class).
 
+### Native desktop receipts
+
+A provider calls `desktop_receipts::reserve_live` after approving a session and before sending its grant. The agent must have advertised `desktop.receipts.v1` on that connection. A capability announcement alone gives the device no way to create an attempt. The provider keeps the returned receiver until the final outcome. The live registry allows one observer per device and up to 32 per server.
+
+The agent sends `desktop_receipt` with the original `binding` and a typed `report` on the same outbound WebSocket. See the [wire types](../crates/flyw8t-protocol/src/desktop.rs). The gateway checks the device and connection, then compares the attempt, technician session, desktop, incarnation, capability and peer fingerprint against the reservation. It discards mismatches and unsolicited reports. The agent supplies no tenancy or browser credentials.
+
+- Send `"first_frame_sent"` only after sending a frame to the approved peer. The server rechecks the original browser session, enrollment and start deadline under database locks.
+- After stopping media and releasing input, send an end reason such as `{"ended":"desktop_changed"}`. A new desktop requires a fresh attempt. Duplicate starts and premature ends have no effect.
+- The server records loss of observation if the connection closes or is replaced, the provider drops its receiver, or no start arrives before the deadline. A confirmed start remains in Device Activity. Receipt loss cannot prove that the endpoint stopped. Never replay receipts on a new connection.
+
+The observer runs in memory. A server crash or unavailable database can leave an incomplete attempt. The provider must enforce its own authorization and stop policy. The installed Windows service does not advertise this capability. A local provider can use `Agent::run_session_with_receipts` to get a reporter for one connection. Report a first frame only after verifying the peer, enforcing local policy and successfully writing the sample. The reporter checks the observed peer again. Its returned handle retains the same binding and consumes it when the provider confirms cleanup. A closed or full queue is a delivery error.
+
+The opt-in browser test uses a real enrolled agent connection and a separate, consented helper session. The test supplies the approved attempt, compares the browser certificate with the sender's live DTLS peer and connects the helper's first sample to the reporter. It checks two browser frame callbacks and the built-in reference color, revokes the synthetic window, waits for the sender to shut down and verifies the session reference twice in Device Activity. The test uses synthetic H.264 and a synthetic desktop identity. Physical capture and unattended authorization require separate trials.
+
 ## Limits
 
 | Limit | Value | Enforced by |
@@ -103,3 +117,19 @@ One file per job in `<state_dir>/journal/`, replaced atomically (write temp file
 ## Versioning
 
 `protocol_version` is a major version. A server refuses an agent that speaks a different one (`Refused{ProtocolVersion}`), and an agent treats a mismatched server as a retryable error (it cannot update itself yet). Additive changes that old peers can ignore do not need a bump only if both sides would deserialize them. Today neither side ignores unknown variants, so in practice **every message change is a version bump** until a compatibility policy is written (roadmap).
+
+## Private VM preview experiment
+
+The `desktop-pilot` feature and the Windows test runner add a separate experiment for [#57](desktop-acceptance.md). The ordinary service cannot arm the sender. The server starts without a pilot signing key, exposes no arming API over HTTP and must receive a one-use key, device ID and desktop incarnation from the integration test. The test agent independently requires local arming, a protected disposable enrollment and the pinned worker.
+
+The browser posts a fresh P-256 public key to the enrolled device page's preview endpoint. The server requires an admin browser session, CSRF protection, support permissions and recent passkey elevation or verified OIDC MFA. The signed grant names the device, attempt, user, browser session, desktop, incarnation, capability, peer digest and expiry. The VM checks all of these against its local scope or the dedicated signer's assertion. A separate local Escape approval and matching control grant permit one action, only after the first frame. No arbitrary input event or password is part of the protocol.
+
+The first authenticated socket request carries the grant. Subsequent pulls carry the same binding and the next sequence. Each worker encrypts a 640×400 grayscale presentation plus sequence byte for the browser using a new sender key. The trusted server forwards the ciphertext over a streaming HTTP response and checks both the caller and the enrolled connection around every pull. An action response of 202 means queued. A later authenticated endpoint message confirms dispatch separately. A browser test checks the visual outcome independently.
+
+The preview ends after eight presentations or a deadline. A dropped response or failed authorization ends further pulls. The server requests cancellation on the original socket and allows four seconds for the endpoint to report cleanup. A frame already being acquired can finish and be discarded. Missing evidence must remain unknown. This lab workflow uses a trusted relay and an operator-selected VM. It has no production consent, interactive Stop or session transfer path.
+
+## Private VM desktop alpha
+
+The [VM alpha](../scripts/desktop-alpha/README.md) adds no agent wire messages. The broker pins one device ID and its current enrolled socket. The browser opens a same-origin WebSocket under the device page using an administrator session, CSRF token and explicit control flag. The broker checks support permissions, MFA, organization, current credentials and agent connection on open, rechecks access every second, and limits a session to five minutes. View-only input is discarded. The trusted lab adapter exchanges H.264 and input with the virtual console. This places the server and hypervisor inside the trust boundary.
+
+Each attach requires a new lease. A successful start and confirmed end share an attempt ID. If cleanup cannot be confirmed, the lease stays unavailable and the audit records an unknown outcome. Revocation is polled and may take effect after an in-flight message. The VM virtual console spans Windows desktop transitions. The separate Windows agent preview still requires its own signed grant and does not implement this input protocol.

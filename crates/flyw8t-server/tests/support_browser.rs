@@ -9,7 +9,16 @@
 //! Chrome is told to auto-select the tab titled `flyw8t-share-target` in the screen picker;
 //! the participant's Allow click is a trusted input event, as browsers require.
 
+#[cfg(all(unix, feature = "desktop-pilot"))]
+#[path = "support_browser/alpha_acceptance.rs"]
+mod alpha_acceptance;
+#[cfg(all(unix, feature = "desktop-pilot"))]
+#[path = "support_browser/alpha_provider.rs"]
+mod alpha_provider;
 mod common;
+#[cfg(feature = "desktop-pilot")]
+#[path = "support_browser/desktop_pilot.rs"]
+mod desktop_pilot;
 #[cfg(feature = "native-media-test")]
 #[path = "support_browser/native_media.rs"]
 mod native_media;
@@ -49,7 +58,7 @@ impl Cdp {
                 .unwrap();
             let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             if v["id"] == id {
-                assert!(v.get("error").is_none(), "{method}: {}", v["error"]);
+                assert!(v.get("error").is_none(), "CDP call failed for {method}");
                 return v["result"].clone();
             }
         }
