@@ -10,6 +10,9 @@
 //! the participant's Allow click is a trusted input event, as browsers require.
 
 mod common;
+#[cfg(feature = "desktop-pilot")]
+#[path = "support_browser/desktop_pilot.rs"]
+mod desktop_pilot;
 #[cfg(feature = "native-media-test")]
 #[path = "support_browser/native_media.rs"]
 mod native_media;

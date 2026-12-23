@@ -40,7 +40,7 @@ The server can persist a provider-approved native desktop attempt for an enrolle
 
 The activity audit event retains the session reference, desktop type, actor identities and lifecycle evidence. The attempt record retains the full binding for replay checks, including the browser-session ID, desktop incarnation and peer SHA-256 fingerprint.
 
-The physical pre-login provider and its authenticated receipt delivery are tracked in [#75](https://github.com/spilloid/flyw8t/issues/75). The existing browser screen share and Windows window-sharing preview keep their own consent and lifecycle events.
+The [enrolled gateway](agent-protocol.md#native-desktop-receipts) accepts reports from an approved session. The installed Windows pre-login provider and physical streaming trial remain open in [#75](https://github.com/spilloid/flyw8t/issues/75). The existing browser screen share and Windows window-sharing preview keep their own consent and lifecycle events.
 
 ## Components and reuse
 

@@ -17,6 +17,9 @@ pub mod auth;
 pub mod client_ip;
 pub mod config;
 pub mod desktop_audit;
+#[cfg(feature = "desktop-pilot")]
+pub mod desktop_pilot;
+pub mod desktop_receipts;
 pub mod devices;
 pub mod directory;
 pub mod error;
@@ -70,6 +73,8 @@ pub struct AppState {
     pub db: PgPool,
     pub config: Config,
     pub registry: registry::Registry,
+    #[cfg(feature = "desktop-pilot")]
+    pub desktop_pilot: desktop_pilot::Pilot,
     pub limiter: ratelimit::RateLimiter,
     pub remote_access: Box<dyn remote_access::RemoteAccessProvider>,
     pub support: support::SupportHub,
@@ -105,6 +110,8 @@ pub async fn init(config: Config) -> anyhow::Result<Shared> {
         db,
         config,
         registry: Default::default(),
+        #[cfg(feature = "desktop-pilot")]
+        desktop_pilot: Default::default(),
         limiter: Default::default(),
         remote_access: Box::new(remote_access::NotConfigured),
         support: Default::default(),
@@ -157,7 +164,20 @@ async fn bootstrap_admin(state: &Shared) -> anyhow::Result<()> {
 }
 
 pub fn router(state: Shared) -> Router {
-    Router::new()
+    let routes = Router::new();
+    #[cfg(feature = "desktop-pilot")]
+    let routes = routes
+        .route(
+            "/api/devices/{id}/desktop-pilot",
+            post(desktop_pilot::capture).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/devices/{id}/desktop-pilot/escape",
+            post(desktop_pilot::escape).layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route("/static/desktop-pilot.js", get(web::desktop_pilot_script));
+
+    routes
         .merge(scim::routes())
         .merge(hosted::routes())
         .merge(hosted_handoff::routes())

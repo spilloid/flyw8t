@@ -325,6 +325,7 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
 .device-section > p { margin: 0.35rem 0; }
 .device-section dl.facts { grid-template-columns: minmax(6rem, 0.65fr) minmax(0, 1fr); }
 .device-section dl.facts dt { margin: 0; }
+#desktop-pilot-frame { display: block; max-width: 100%; height: auto; margin-top: 0.55rem; }
 .device-diagnostics .action {
   border: 0;
   border-top: 1px solid var(--line);

@@ -72,6 +72,20 @@ pub enum ServerMsg {
     /// The server has durably stored the final report for `job_id`; the agent may stop
     /// re-sending it.
     ReportAck { job_id: Uuid },
+    #[cfg(feature = "desktop-pilot")]
+    DesktopPilot {
+        grant: Box<crate::desktop::PilotGrant>,
+        signature: String,
+    },
+    #[cfg(feature = "desktop-pilot")]
+    DesktopPilotNext {
+        escape: bool,
+        binding: crate::desktop::Binding,
+        sequence: u8,
+    },
+    /// Cancel only this pilot. It cannot authorize a frame or a gesture.
+    #[cfg(feature = "desktop-pilot")]
+    DesktopPilotStop { binding: crate::desktop::Binding },
     /// Read-only observation, sent only when this connection advertised the capability.
     CheckPhysicalConsole { request_id: Uuid },
     /// Inspect the endpoint administrator's setting on this connection.
@@ -221,6 +235,18 @@ pub enum AgentMsg {
     },
     Inventory(Box<InventoryReport>),
     Job(JobReport),
+    #[cfg(feature = "desktop-pilot")]
+    DesktopPilotFrame {
+        escaped: bool,
+        sequence: u8,
+        binding: crate::desktop::Binding,
+        frame: Box<crate::desktop::PilotFrame>,
+    },
+    /// Evidence only. The gateway supplies device and connection identity.
+    DesktopReceipt {
+        binding: crate::desktop::Binding,
+        report: crate::desktop::EndpointReport,
+    },
     /// Reply on the same authenticated socket as the matching check.
     PhysicalConsoleStatus {
         request_id: Uuid,

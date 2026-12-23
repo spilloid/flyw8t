@@ -495,14 +495,45 @@ pub async fn device(
                 && !job.state.is_terminal()
                 && job.state != flyw8t_domain::job::ExecState::OutcomeUnknown
         });
-        html(flyw8t_web::device_page(
-            &ctx(&p, flash(q.m.as_deref())),
-            d,
-            &history,
-            refreshing,
-        ))
+        let context = ctx(&p, flash(q.m.as_deref()));
+        #[cfg(feature = "desktop-pilot")]
+        if p.role == Role::Admin
+            && state.desktop_pilot.is_armed_for(id)
+            && flyw8t_web::desktop_pilot_visible(&context, &d)
+        {
+            let mut response = html(flyw8t_web::device_page_with_desktop_pilot(
+                &context,
+                d,
+                &history,
+                refreshing,
+                state.desktop_pilot.allows_escape(id),
+            ))?;
+            response.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                format!(
+                    "{}; script-src 'self'; connect-src 'self'",
+                    crate::CONSOLE_CSP
+                )
+                .parse()
+                .expect("static lab preview content security policy"),
+            );
+            return Ok(response);
+        }
+        html(flyw8t_web::device_page(&context, d, &history, refreshing))
     })
     .await
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub(crate) async fn desktop_pilot_script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        flyw8t_web::DESKTOP_PILOT_JS,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

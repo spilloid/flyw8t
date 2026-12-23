@@ -6,7 +6,7 @@ flyw8t (pronounced *flyweight*) is a self-hosted remote monitoring and managemen
 
 **0.4.0 hosted handoff prerelease.** A private workspace can hand a support request to a signed-in technician. The participant still has to grant consent. This remains a prerelease.
 
-**Native desktop audit.** The server can store endpoint-confirmed session receipts and display the technician and session reference in Device Activity. Production receipt delivery and physical Windows acceptance remain open. [Receipt details](docs/attended-support.md#native-desktop-receipts-in-device-activity) · [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
+**Native desktop audit.** The server can store endpoint-confirmed session receipts and display the technician and session reference in Device Activity. An enrolled test agent delivered both reports during synthetic Rust-to-Chromium video playback. Physical Windows streaming remains open. [Receipt details](docs/attended-support.md#native-desktop-receipts-in-device-activity) · [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
 
 **Terminal and Scripts.** Open an opted-in Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
 

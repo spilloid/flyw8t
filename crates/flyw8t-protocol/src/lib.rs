@@ -8,6 +8,7 @@
 pub mod agent_update;
 pub mod auth;
 pub mod catalog;
+pub mod desktop;
 pub mod desktop_link;
 pub mod display;
 pub mod enrollment_package;

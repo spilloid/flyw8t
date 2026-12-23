@@ -7,6 +7,7 @@
 pub mod collect;
 pub mod config;
 pub mod connection;
+pub mod desktop_receipts;
 pub mod executor;
 pub mod identity;
 pub mod journal;
@@ -61,3 +62,9 @@ pub const CAPABILITIES: &[&str] = &[
 
 pub use config::AgentConfig;
 pub use connection::{enroll, trust_pin, Agent, Fatal};
+
+#[cfg(all(windows, test, feature = "desktop-pilot"))]
+mod winlogon_probe;
+
+#[cfg(all(test, feature = "desktop-pilot"))]
+mod pilot_grant;

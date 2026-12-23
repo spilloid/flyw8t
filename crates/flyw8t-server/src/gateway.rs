@@ -892,6 +892,27 @@ async fn on_message(
             .await?;
         }
         AgentMsg::Inventory(report) => store_inventory(state, device_id, *report).await?,
+        AgentMsg::DesktopReceipt { binding, report } => {
+            state
+                .registry
+                .desktop_receipt(device_id, conn_id, binding, report)
+                .await;
+        }
+        #[cfg(feature = "desktop-pilot")]
+        AgentMsg::DesktopPilotFrame {
+            binding,
+            sequence,
+            frame,
+            escaped,
+        } => {
+            state.registry.desktop_pilot_frame(
+                device_id,
+                conn_id,
+                binding,
+                sequence,
+                crate::registry::PilotDelivery { frame, escaped },
+            );
+        }
         AgentMsg::PhysicalConsoleStatus {
             request_id,
             state: observed,
@@ -947,6 +968,12 @@ async fn on_message(
         | AgentMsg::AgentUpdateBundleAccept { .. } => {
             let _ = refuse(sink, RefusalCode::BadMessage, "already authenticated").await;
             anyhow::bail!("handshake message on an authenticated connection");
+        }
+        #[cfg(not(feature = "desktop-pilot"))]
+        #[allow(unreachable_patterns)]
+        _ => {
+            let _ = refuse(sink, RefusalCode::BadMessage, "unsupported agent message").await;
+            anyhow::bail!("unsupported agent message");
         }
     }
     Ok(())

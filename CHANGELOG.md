@@ -4,6 +4,10 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- A test-only device page can show a short encrypted preview from an explicitly armed, signed-out Windows lab VM. The [acceptance ledger](docs/desktop-acceptance.md) distinguishes VM results from physical pilot requirements.
+
+- The server now accepts first-frame and end receipts over the enrolled agent connection for a previously approved native desktop attempt. Loss of the connection preserves any confirmed start and records which outcome is unknown. An opt-in agent library channel sends evidence on one connection. The installed service still has no browser access to the sign-in desktop.
+
 ## 0.4.0 — 2026-12-15 (hosted workspace handoff prerelease)
 
 This prerelease includes the native session receipts described in 0.3.1 and adds the following hosted workspace features. Keep public onboarding disabled until deployment-specific identity, grant revocation and device testing are complete.

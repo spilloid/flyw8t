@@ -8,6 +8,9 @@ authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+desktop-pilot = []
+
 [dependencies]
 flyw8t-protocol.workspace = true
 flyw8t-domain.workspace = true

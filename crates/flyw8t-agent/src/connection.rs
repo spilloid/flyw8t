@@ -5,6 +5,7 @@
 //! the latest state of every unacknowledged job) re-sends them on the next connection.
 
 use crate::config::AgentConfig;
+use crate::desktop_receipts::{self, Reporter};
 use crate::identity::DeviceKey;
 use crate::journal::{Accept, Journal, ScriptRef};
 use crate::script::Policy;
@@ -32,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -185,7 +186,7 @@ impl Agent {
         let mut backoff = Duration::from_secs(1);
         loop {
             let began = Instant::now();
-            match self.session(&shutdown).await {
+            match self.session(&shutdown, None).await {
                 Ok(()) => tracing::info!("session ended"),
                 Err(SessionError::Fatal(f)) => {
                     #[cfg(windows)]
@@ -221,7 +222,17 @@ impl Agent {
     /// One connection, from handshake until `stop`, a server close, or an error. Public so
     /// tests can drive disconnect/reconnect deterministically.
     pub async fn run_session(self: &Arc<Self>, stop: &CancellationToken) -> Result<()> {
-        match self.session(stop).await {
+        self.run_session_with_receipts(stop, None).await
+    }
+
+    /// A local desktop provider can request an evidence channel for this
+    /// socket. Ordinary service sessions advertise no desktop capability.
+    pub async fn run_session_with_receipts(
+        self: &Arc<Self>,
+        stop: &CancellationToken,
+        provider: Option<oneshot::Sender<Reporter>>,
+    ) -> Result<()> {
+        match self.session(stop, provider).await {
             Ok(()) => Ok(()),
             Err(SessionError::Fatal(f)) => {
                 #[cfg(windows)]
@@ -232,20 +243,23 @@ impl Agent {
         }
     }
 
-    async fn session(self: &Arc<Self>, stop: &CancellationToken) -> Result<(), SessionError> {
+    async fn session(
+        self: &Arc<Self>,
+        stop: &CancellationToken,
+        provider: Option<oneshot::Sender<Reporter>>,
+    ) -> Result<(), SessionError> {
         let url = self.cfg.ws_url()?;
         let mut ws = connect(&url, self.tls.clone()).await?;
 
         let nonce = expect_challenge(&mut ws).await?;
-        let capabilities: Vec<_> = crate::CAPABILITIES.iter().map(|c| c.to_string()).collect();
+        let mut capabilities: Vec<_> = crate::CAPABILITIES.iter().map(|c| c.to_string()).collect();
+        if provider.is_some() {
+            capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS.to_string());
+        }
         #[cfg(windows)]
-        let capabilities = {
-            let mut capabilities = capabilities;
-            if crate::terminal::signed_in_available() {
-                capabilities.push(flyw8t_protocol::terminal::CAP_SIGNED_IN_TERMINAL.to_string());
-            }
-            capabilities
-        };
+        if crate::terminal::signed_in_available() {
+            capabilities.push(flyw8t_protocol::terminal::CAP_SIGNED_IN_TERMINAL.to_string());
+        }
         send(
             &mut ws,
             &AgentMsg::Authenticate {
@@ -313,10 +327,18 @@ impl Agent {
             send(&mut ws, &AgentMsg::Job(report)).await?;
         }
 
+        let (reporter, mut desktop_rx) = desktop_receipts::channel();
+        if let Some(provider) = provider {
+            let _ = provider.send(reporter);
+        } else {
+            drop(reporter);
+        }
         let heartbeat = Duration::from_secs(heartbeat_secs.into());
         let mut heartbeat_tick = tokio::time::interval(heartbeat);
         let mut inventory_tick = tokio::time::interval(INVENTORY_INTERVAL);
         inventory_tick.tick().await;
+        #[cfg(all(windows, test, feature = "desktop-pilot"))]
+        let mut preview: Option<crate::winlogon_probe::Preview> = None;
         let mut last_heard = Instant::now();
         // Observations belong only to this socket. A stalled check must not hold
         // up heartbeats or build a queue, including across a reconnect.
@@ -345,6 +367,55 @@ impl Agent {
                     };
                     let msg: ServerMsg = serde_json::from_str(text.as_str()).context("malformed server message")?;
                     match msg {
+                        #[cfg(all(windows,test,feature="desktop-pilot"))]
+                        ServerMsg::DesktopPilot { grant, signature } => {
+                            use flyw8t_protocol::desktop::EndpointReport;
+                            let binding = grant.binding;
+                            let mut session = crate::winlogon_probe::Preview::begin(
+                                self.device_id, *grant, &signature,
+                            )?;
+                            let frame = session.capture(binding, 0, false).await?;
+                            send(&mut ws, &AgentMsg::DesktopPilotFrame {
+                                binding, escaped: false, sequence: 0, frame: Box::new(frame),
+                            }).await?;
+                            send(&mut ws, &AgentMsg::DesktopReceipt {
+                                binding, report: EndpointReport::FirstFrameSent,
+                            }).await?;
+                            preview = Some(session);
+                        }
+                        #[cfg(all(windows, test, feature = "desktop-pilot"))]
+                        ServerMsg::DesktopPilotNext { binding, sequence, escape } => {
+                            use flyw8t_protocol::desktop::{EndReason, EndpointReport};
+                            let session = preview.as_mut().context("no authorized preview")?;
+                            let frame = session.capture(binding, sequence, escape).await?;
+                            send(&mut ws, &AgentMsg::DesktopPilotFrame {
+                                binding, escaped: escape, sequence, frame: Box::new(frame),
+                            }).await?;
+                            if sequence == 7 {
+                                drop(preview.take());
+                                send(&mut ws, &AgentMsg::DesktopReceipt {
+                                    binding, report: EndpointReport::Ended(EndReason::WorkerExited),
+                                }).await?;
+                                // Give the lab observer time to commit and recheck the same socket.
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                let _ = ws.close(None).await;
+                                return Ok(());
+                            }
+                        }
+                        #[cfg(all(windows, test, feature = "desktop-pilot"))]
+                        ServerMsg::DesktopPilotStop { binding } => {
+                            use flyw8t_protocol::desktop::{EndReason, EndpointReport};
+                            // Workers finish before we read another pull. The binding check
+                            // prevents a late cancellation from closing another attempt.
+                            if preview.as_ref().is_some_and(|session| session.matches(binding)) {
+                                drop(preview.take());
+                                send(&mut ws, &AgentMsg::DesktopReceipt {
+                                    binding, report: EndpointReport::Ended(EndReason::Revoked),
+                                }).await?;
+                                let _ = ws.close(None).await;
+                                return Ok(());
+                            }
+                        }
                         ServerMsg::CheckPhysicalConsole { request_id } => {
                             if checks.is_empty() {
                                 checks.push(async move {
@@ -405,6 +476,9 @@ impl Agent {
                 }
                 Some(event) = events.recv() => send(&mut ws, &event).await?,
                 Some(event) = terminal_rx.recv() => send(&mut ws, &event).await?,
+                Some((binding, report)) = desktop_rx.recv() => {
+                    send(&mut ws, &AgentMsg::DesktopReceipt { binding, report }).await?;
+                }
                 _ = heartbeat_tick.tick() => {
                     if last_heard.elapsed() > heartbeat * 3 {
                         return Err(anyhow::anyhow!("server silent for {:?}", last_heard.elapsed()).into());

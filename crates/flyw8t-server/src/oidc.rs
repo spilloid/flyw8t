@@ -638,6 +638,8 @@ mod flow_expiry_tests {
                 .unwrap(),
             config,
             registry: Default::default(),
+            #[cfg(feature = "desktop-pilot")]
+            desktop_pilot: Default::default(),
             limiter: Default::default(),
             remote_access: Box::new(crate::remote_access::NotConfigured),
             support: Default::default(),

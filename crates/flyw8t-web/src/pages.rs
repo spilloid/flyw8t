@@ -1439,11 +1439,66 @@ pub fn background_terminal_page(
     )
 }
 
+#[cfg(feature = "desktop-pilot")]
+pub fn desktop_pilot_visible(ctx: &PageCtx, device: &DeviceDetail) -> bool {
+    ctx.can_support && !device.row.retired && device.os_family.eq_ignore_ascii_case("windows")
+}
+
+#[cfg(feature = "desktop-pilot")]
+fn desktop_pilot_section(ctx: &PageCtx, device: uuid::Uuid, allow_escape: bool) -> impl IntoView {
+    view! {
+        <section class="device-section" id="desktop-pilot" aria-labelledby="desktop-pilot-title"
+            data-endpoint=format!("/api/devices/{device}/desktop-pilot") data-csrf=ctx.csrf.clone()>
+            <h2 id="desktop-pilot-title">"Live Windows sign-in preview (lab only)"</h2>
+            <p class="muted small">
+                {if allow_escape {
+                    "Single-use local approval for this preview includes one Escape gesture on the signed-out lab VM."
+                } else {
+                    "This view-only preview of the signed-out lab VM requires single-use local approval."
+                }}
+                " The final frame clears after 10 seconds."
+            </p>
+            <div class="device-action-group">
+                <button id="desktop-pilot-open" type="button" aria-controls="desktop-pilot-frame" disabled=true>"Open live lab preview"</button>
+                {allow_escape.then(|| view! {
+                    <button id="desktop-pilot-escape" class="secondary" type="button" disabled=true hidden=true>"Send Escape once"</button>
+                })}
+                <button id="desktop-pilot-close" class="secondary" type="button" aria-controls="desktop-pilot-frame" hidden=true>"Close"</button>
+            </div>
+            <p id="desktop-pilot-status" class="muted small" role="status"></p>
+            <canvas id="desktop-pilot-frame" data-frames="0" data-escaped="false" width="0" height="0"
+                role="img" aria-label="Windows lab sign-in preview" hidden=true></canvas>
+            <noscript><p class="muted small">"The lab preview needs JavaScript."</p></noscript>
+        </section>
+    }
+}
+
 pub fn device_page(
     ctx: &PageCtx,
     d: DeviceDetail,
     history: &[InventorySample],
     refreshing: bool,
+) -> String {
+    render_device_page(ctx, d, history, refreshing, None)
+}
+
+#[cfg(feature = "desktop-pilot")]
+pub fn device_page_with_desktop_pilot(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    allow_escape: bool,
+) -> String {
+    render_device_page(ctx, d, history, refreshing, Some(allow_escape))
+}
+
+fn render_device_page(
+    ctx: &PageCtx,
+    d: DeviceDetail,
+    history: &[InventorySample],
+    refreshing: bool,
+    _desktop_pilot_escape: Option<bool>,
 ) -> String {
     let now = ctx.now;
     let connected = matches!(d.row.connection, Connection::Connected { .. });
@@ -1506,6 +1561,16 @@ pub fn device_page(
     let title = d.row.name().to_string();
     let manage = manage_section(ctx, &d);
     let desktop = desktop_launch_section(ctx, &d);
+    #[cfg(feature = "desktop-pilot")]
+    let (desktop_pilot, script) = {
+        let desktop_pilot = _desktop_pilot_escape
+            .filter(|_| desktop_pilot_visible(ctx, &d))
+            .map(|allow_escape| desktop_pilot_section(ctx, d.row.id, allow_escape));
+        let script = desktop_pilot.as_ref().map(|_| "/static/desktop-pilot.js");
+        (desktop_pilot, script)
+    };
+    #[cfg(not(feature = "desktop-pilot"))]
+    let (desktop_pilot, script) = ((), None);
     let windows = d.os_family.eq_ignore_ascii_case("windows");
     let run_scripts = ctx.can_run_scripts && windows && !d.row.retired;
     let terminal = (ctx.can_support || ctx.can_control) && windows && !d.row.retired;
@@ -1579,6 +1644,7 @@ pub fn device_page(
             <div class="device-columns">
                 <div class="device-operations">
                     {desktop}
+                    {desktop_pilot}
                     <section id="device-jobs" class="device-section">
                         <h2>"Job history"</h2>
                         {job_table(d.recent_jobs.clone(), now, false)}
@@ -1617,11 +1683,12 @@ pub fn device_page(
             </div>
         </div>
     };
-    shell(
+    shell_with(
         &title,
         ctx,
         Nav::Devices,
         (refreshing && connected).then_some(3),
+        script,
         body,
     )
 }
