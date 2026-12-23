@@ -54,7 +54,11 @@
   let lastRequestedControl;
   let needsReauthentication = false;
   const endMessages = new Map([
-    ["access_revoked", "Desktop access ended because your authorization changed."],
+    ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
+    ["verification_unavailable", "Flywat could not complete the access check. Reconnect to try again."],
+    ["transport_lost", "The desktop lost its connection to the Windows agent. Reconnect when the agent is online."],
+    ["worker_exited", "The Windows desktop helper exited. Check that Windows is unlocked and reconnect."],
+    ["endpoint_stopped", "The Windows agent ended this desktop session. Reconnect to request a new session."],
     ["reauthenticate", "Desktop authorization expired. Reauthenticate to request access again."],
     ["denied", "The person at the workstation denied this request."],
     ["timeout", "The workstation did not approve this request before it expired."],
@@ -250,7 +254,7 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        needsReauthentication = message.reason === "reauthenticate" || message.reason === "access_revoked";
+        needsReauthentication = message.reason === "reauthenticate";
         const text = message.reason === "timeout" && active.approval === false
           ? "The workstation could not display the connection notice in time."
           : endMessages.get(message.reason);

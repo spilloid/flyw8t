@@ -135,7 +135,15 @@ pub(crate) async fn run(
         return;
     }
     let reason = live.relay(&mut ws, &mut rx, &mut evidence).await;
+    // An endpoint can acknowledge our Stop as Revoked even after a transport
+    // failure. Keep the relay outcome separate from that cleanup receipt.
     live.stop_sent = live.input(DesktopInput::Stop);
+    tracing::info!(
+        attempt_id = %binding.attempt_id,
+        reason,
+        elapsed_ms = live.start.elapsed().as_millis() as u64,
+        "desktop relay ended"
+    );
     ended(&mut ws, reason).await;
     // A Stop request is not evidence of endpoint cleanup. Leave unknown outcomes
     // to the durable observer if the device never acknowledges the stop.
@@ -177,15 +185,16 @@ impl Live {
         let mut ready = false;
         loop {
             if self.state.registry.current_conn(r.device) != Some(r.connection) {
-                return "access_revoked";
+                return "transport_lost";
             }
             let observed = *proof.borrow_and_update();
             match observed {
                 State::Ended(EndReason::LocalStop) => return "local_stop",
                 State::Ended(EndReason::DesktopChanged) => return "session_changed",
-                State::Ended(_) | State::Stopping | State::OutcomeUnknown => {
-                    return "access_revoked"
-                }
+                State::Ended(EndReason::TransportLost) => return "transport_lost",
+                State::Ended(EndReason::WorkerExited) => return "worker_exited",
+                State::Ended(EndReason::Revoked) => return "endpoint_stopped",
+                State::Stopping | State::OutcomeUnknown => return "unavailable",
                 _ => {}
             }
             tokio::select! {

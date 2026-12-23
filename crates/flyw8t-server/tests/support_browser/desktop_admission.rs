@@ -781,6 +781,58 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     })
     .await
     .expect("timed out receiving the complete keyboard trial");
+    // A single browser task avoids the pacing of DevTools round trips. End
+    // with a held key and verify blur releases it before the viewer closes.
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            r#"(() => {
+        const frame = document.querySelector('#desktop-alpha-frame');
+        if (document.activeElement !== frame) return false;
+        const key = (type, code) => frame.dispatchEvent(new KeyboardEvent(type, {
+            code, bubbles: true, cancelable: true
+        }));
+        for (let i = 0; i < 30; i++) {
+            const code = i % 2 ? "KeyT" : "KeyR";
+            key("keydown", code);
+            key("keyup", code);
+        }
+        key("keydown", "ShiftLeft");
+        frame.blur();
+        return document.activeElement !== frame;
+    })()"#
+        )
+        .await,
+        true
+    );
+    tokio::time::timeout(WAIT, async {
+        for i in 0..30 {
+            let code = if i % 2 == 0 { "KeyR" } else { "KeyT" };
+            for down in [true, false] {
+                assert_eq!(
+                    next_input(&mut endpoint, control).await,
+                    DesktopInput::Key {
+                        code: code.into(),
+                        down
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            next_input(&mut endpoint, control).await,
+            DesktopInput::Key {
+                code: "ShiftLeft".into(),
+                down: true
+            }
+        );
+        assert_eq!(
+            next_input(&mut endpoint, control).await,
+            DesktopInput::Release
+        );
+    })
+    .await
+    .expect("ordered key burst and blur release");
+
     cdp.click(&tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, control))

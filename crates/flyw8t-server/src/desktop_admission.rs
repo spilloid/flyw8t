@@ -295,6 +295,9 @@ pub(crate) async fn recheck(
                 Err("reauthenticate")
             }
         }
+        Err(_) | Ok(Err(AppError::Internal(_) | AppError::RateLimited)) => {
+            Err("verification_unavailable")
+        }
         _ => Err("access_revoked"),
     }
 }

@@ -82,14 +82,16 @@ pub async fn reserve_live(
         let (progress, viewer) = watch::channel(State::AwaitingEndpoint);
         let _ = ready.send(Ok(viewer));
         let outcome = follow(&state, &attempt, technician, incoming, &progress).await;
+        // Publish a confirmed endpoint reason before dropping the frame sender.
+        // Otherwise the browser can see a closed channel before the reason.
+        if let Ok(Some(reason)) = &outcome {
+            progress.send_replace(State::Ended(*reason));
+        }
         state
             .registry
             .remove_desktop(endpoint.device_id, attempt.binding.attempt_id);
         match outcome {
-            Ok(Some(reason)) => {
-                progress.send_replace(State::Ended(reason));
-                return;
-            }
+            Ok(Some(_)) => return,
             Err(error) => error.log(),
             Ok(None) => {}
         }

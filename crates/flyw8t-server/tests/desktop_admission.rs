@@ -523,6 +523,45 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "local_stop");
 
+    // A lock removes all targets. An unlock creates a new incarnation even
+    // when the same Windows user, device and authenticated socket survive.
+    let (mut before_lock, old) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut before_lock, old, connection).await;
+    let pending = admit(&server, &admin, &path, origin, true, Some(target), None).await;
+    assert_eq!(pending.status, StatusCode::OK);
+    receipt_end(&server, old, connection, EndReason::DesktopChanged).await;
+    assert_eq!(message(&mut before_lock).await["reason"], "session_changed");
+    assert_eq!(input_command(&mut agent, old).await, DesktopInput::Stop);
+    assert!(server
+        .state
+        .registry
+        .apply_desktop_status(device, connection, status(vec![])));
+    assert_eq!(
+        admit(&server, &admin, &path, origin, true, None, None)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let unlocked = Uuid::new_v4();
+    assert!(server
+        .state
+        .registry
+        .apply_desktop_status(device, connection, status(vec![unlocked])));
+    let mut stale_socket = connect(&server, &admin, &path).await.unwrap();
+    send(&mut stale_socket, json!({"type":"open", "csrf":admin.csrf, "control":true, "ticket":pending.json()["ticket"]})).await;
+    assert_eq!(message(&mut stale_socket).await["reason"], "access_revoked");
+    expect_closed(&mut stale_socket).await;
+    let (mut after_unlock, new) = open(&server, &admin, &path, unlocked, true, &mut agent).await;
+    assert_eq!(new.binding.desktop_incarnation, unlocked);
+    assert_ne!(new.binding.attempt_id, old.binding.attempt_id);
+    assert!(!server
+        .state
+        .registry
+        .desktop_event(device, connection, old.binding, frame()));
+    confirmed_frame(&server, &mut after_unlock, new, connection).await;
+    receipt_end(&server, new, connection, EndReason::LocalStop).await;
+    assert_eq!(message(&mut after_unlock).await["reason"], "local_stop");
+
     let enabled = admin
         .post(
             &server,
@@ -634,10 +673,75 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         DesktopInput::Stop
     );
     receipt_end(&server, unattended_grant, connection, EndReason::Revoked).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
     let invitations: i64 = sqlx::query_scalar("SELECT count(*) FROM support_sessions")
         .fetch_one(&server.state.db)
         .await
         .unwrap();
     assert_eq!(invitations, 0);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn live_desktop_distinguishes_endpoint_failures_and_verification_timeout() {
+    let server = start_fresh().await;
+    let (admin, _, endpoint) = enrolled(&server).await;
+    let device = endpoint.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let path = format!("/api/devices/{device}/desktop");
+    let (connection, mut agent) = register(&server, device);
+    let target = Uuid::new_v4();
+    assert!(server.state.registry.apply_desktop_status(
+        device,
+        connection,
+        DesktopStatus {
+            policy: AppliedPolicy {
+                revision: 0,
+                mode: ConsentMode::AskFirst,
+            },
+            opted_in: false,
+            targets: vec![target],
+        },
+    ));
+
+    for (reason, browser_reason) in [
+        (EndReason::TransportLost, "transport_lost"),
+        (EndReason::WorkerExited, "worker_exited"),
+    ] {
+        let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+        confirmed_frame(&server, &mut socket, grant, connection).await;
+        receipt_end(&server, grant, connection, reason).await;
+        assert_eq!(
+            message(&mut socket).await,
+            json!({"type": "ended", "reason": browser_reason})
+        );
+        assert_eq!(input_command(&mut agent, grant).await, DesktopInput::Stop);
+        expect_closed(&mut socket).await;
+    }
+
+    let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut socket, grant, connection).await;
+    let mut lock = server.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(grant.binding.technician.browser_session_id)
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    // Keep the row locked until the relay reports its timeout.
+    let ended = message(&mut socket).await;
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        ended,
+        json!({"type": "ended", "reason": "verification_unavailable"})
+    );
+    assert_eq!(input_command(&mut agent, grant).await, DesktopInput::Stop);
+    receipt_end(&server, grant, connection, EndReason::Revoked).await;
+    expect_closed(&mut socket).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
     server.stop().await;
 }
