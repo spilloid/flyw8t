@@ -174,7 +174,7 @@ impl LocalConsentUi {
         let (send_events, events) = mpsc::channel(2);
         let open = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
-        let (commands, input) = mpsc::channel(32);
+        let (commands, input) = mpsc::channel(crate::desktop_media::INPUT_BUFFER);
         let (cleaned, released) = std::sync::mpsc::channel();
         let lease = Arc::new(Mutex::new(Instant::now()));
         let link = Link {

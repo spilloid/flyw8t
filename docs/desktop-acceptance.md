@@ -1,6 +1,20 @@
 # Windows console acceptance ledger
 
-[Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trial below was limited to VM 104. No production endpoint received it.
+[Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trials below used VM 104 and VM 107. No production endpoint received it.
+
+## VM 107 signed-in native desktop, 2026-12-23
+
+**Passed on the isolated test server.** This test used the Flywat 0.3.1 line recorded at `f94d6db`. The successful sudo return ran before the final cancel-link correction. The simulated Chromium suite then passed both desktop admission tests including cancellation. Chromium on 10t7 used the device page and a software passkey. A second enrolled Windows service on FLYWAT-ALPHA used an unsigned x64 development build with SHA-256 `e0152f66627d8be7ae43a9b062a0282a154d4615b430304ce1c2137b9fb7a4df`. The Windows session was already signed in. The test had a separate database, enrollment and TLS listener. The operator added a shared LAN adapter. The Proxmox console bridge stayed disconnected. The Windows agent supplied display and input.
+
+| Check | Evidence |
+| --- | --- |
+| Workstation policy | Endpoint opt-in plus an administrator policy change allowed a visible notice with Stop and no local approval prompt. The test reverted its policy to Ask first. Both changes were audited. |
+| Separate browser | First visible frames arrived after 1,866 ms in view-only, 2,641 ms on control and 2,433 ms on reconnect. These are launch times including authentication, not input latency. |
+| Expired sudo | The browser prompted before opening the control socket, verified the software passkey, returned to the device and resumed control once. |
+| Interaction | The browser clicked the editor and typed “The factory is still running.” at 35 ms per key event. The operator confirmed the exact sentence and period in Notepad and its survival after reconnect. One paced trial does not establish burst reliability. |
+| Local Stop | The operator pressed Stop. The viewer closed, cleared frames and disabled control. The fixture verified start and end receipts including `local_stop`, no unknown outcomes and zero support invitations. |
+
+This trial does not establish hosted passkey acceptance, native pre-login, lock recovery, UAC, physical Windows support or release readiness. Simulated media and the VM 104 hypervisor run are separate evidence.
 
 ## Enrolled Windows desktop candidate
 
@@ -60,7 +74,7 @@ The optimized helper test took 0.54 seconds for two 24-buffer synthetic streams 
 
 The final worker runs passed 233 library tests across the agent, domain, protocol, server and web crates, 18 fleet tests, 21 PostgreSQL integration tests and both desktop browser cases. Two unrelated library cases were ignored. The default browser case was repeated with the lab feature enabled. Windows agent and Linux server/web Clippy checks passed with warnings denied. The existing workspace manifest warning about an unused server dependency remains. An isolated network initially broke the executor ping timeout fixtures. Both passed on the worker's normal container network. A discarded temporary database interrupted an intermediate run. The full database and browser checks passed on a fresh instance.
 
-**Next acceptance run.** Repeat the full sentence with a stable foreground editor and compare aggregate input counts at the browser, relay and participant without storing keys or screen contents. Verify held-key release, Notify with Stop, policy tightening and UAC separately. Repeat the cold-boot case from Edge when a supported sign-in provider exists. Test both physical PCs and both network paths independently.
+**Next acceptance run.** Repeat the full sentence at several typing rates with a stable foreground editor and compare aggregate input counts at the browser, relay and participant without storing keys or screen contents. Verify held-key release, Notify with Stop, policy tightening and UAC separately. Repeat the cold-boot case from Edge when a supported sign-in provider exists. Test both physical PCs and both network paths independently.
 
 The regression tests are in `crates/flyw8t-server/tests/support_browser/desktop_admission.rs`. The simulated relay test runs without the pilot feature. The mock passkey test and the manual installed-agent fixture require `desktop-pilot`. Select individual ignored tests. Never run the complete ignored suite against a live installation.
 

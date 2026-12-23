@@ -14,6 +14,9 @@ use tokio::sync::mpsc as async_queue;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
+// Absorb short input bursts while the worker is encoding a frame.
+pub(crate) const INPUT_BUFFER: usize = 128;
+
 pub(crate) struct Media {
     commands: mpsc::SyncSender<DesktopInput>,
     pictures: async_queue::Receiver<Vec<u8>>,
@@ -22,7 +25,7 @@ pub(crate) struct Media {
 
 impl Media {
     pub fn start(capability: Capability, session: u32) -> Result<Self> {
-        let (commands, rx) = mpsc::sync_channel(32);
+        let (commands, rx) = mpsc::sync_channel(INPUT_BUFFER);
         let (tx, pictures) = async_queue::channel(2);
         let worker = std::thread::Builder::new()
             .name("flyw8t-user-display".into())
@@ -97,6 +100,9 @@ fn run(
         match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(DesktopInput::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(input) => {
+                if pictures.is_closed() {
+                    break;
+                }
                 ensure!(
                     capability == Capability::ControlInput
                         && ordinary_desktop(session)

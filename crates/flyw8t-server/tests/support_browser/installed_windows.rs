@@ -1,11 +1,44 @@
 //! Manual acceptance with an installed Windows agent and a person at the PC.
-//! No provider is armed. Only the isolated admin, browser and TLS listener are fixtures.
+//! The default VM 104 mode expects FLYW8T-LAB at 10.0.2.100 and exercises Ask first.
+//! FLYW8T_INSTALLED_WINDOWS_VM=107 selects FLYWAT-ALPHA. Set FLYW8T_TEST_AGENT_TLS_IP for the private TLS listener.
+//! Both use a disposable database, enrollment, browser passkey and localhost:19445 TLS listener.
+//! In VM 107 mode, opt in locally on VM 107 and use the handoff in /check/private.
+//! The browser enables the matching workstation policy and waits for the agent to apply it.
+//! Write commands atomically to /check/private/action and read /check/private/status.
+//! Use view, close, expired-control, notepad, typing-confirmed, close, reconnect, local Stop,
+//! policy-demote, and finish in that order, waiting for the reported state after each action.
+//! For typing-confirmed, first verify that Notepad on Windows displays the complete test sentence.
+//! Use the Windows notice's Stop button for local Stop. No provider is armed.
 use super::*;
 use crate::common::ADMIN_EMAIL;
 use crate::desktop_pilot::{sign_in, wait_for_windows};
 use flyw8t_protocol::desktop::{CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS};
 use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 use tokio::time::{sleep, Instant};
+
+#[derive(Clone, Copy)]
+enum InstalledVm {
+    AskFirst104,
+    Notify107,
+}
+
+impl InstalledVm {
+    fn selected() -> Self {
+        match std::env::var("FLYW8T_INSTALLED_WINDOWS_VM") {
+            Err(std::env::VarError::NotPresent) => Self::AskFirst104,
+            Ok(value) if value == "107" => Self::Notify107,
+            Ok(value) if value == "104" => Self::AskFirst104,
+            _ => panic!("FLYW8T_INSTALLED_WINDOWS_VM must be 104 or 107"),
+        }
+    }
+
+    fn identity(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::AskFirst104 => ("FLYW8T-LAB", "10.0.2.100", "VM 104 installed agent"),
+            Self::Notify107 => ("FLYWAT-ALPHA", "10.107.0.100", "VM 107 installed agent"),
+        }
+    }
+}
 
 const LONG: Duration = Duration::from_secs(900);
 
@@ -25,6 +58,7 @@ async fn snapshot(cdp: &mut Cdp, tab: &str) -> Value {
         available:document.querySelector('#desktop-alpha-control')?.disabled===false,
         sockets:Number(sessionStorage.getItem('openedDesktopSockets')||0),
         support:sessionStorage.getItem('visitedSupport')==='yes',
+        approval:sessionStorage.getItem('installedDesktopApproval'),
         denied:status?.includes('denied')===true,
         stopped:status?.includes('stopped the session')===true,
         timeout:status?.includes('did not approve')===true,
@@ -53,9 +87,85 @@ async fn pointer(cdp: &mut Cdp, tab: &str) {
     }
 }
 
+async fn set_workstation_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled: bool) {
+    navigate(cdp, tab, &format!("{base}/sudo?next={path}")).await;
+    wait_for_sudo(cdp, tab).await;
+    cdp.click(tab, CONFIRM).await;
+    let on_device = format!("location.pathname === '{path}'");
+    cdp.wait_for(
+        tab,
+        "workstation policy form",
+        &format!(
+            "{on_device} && !!document.querySelector('#desktop-policy input[name=policy]:enabled')"
+        ),
+        WAIT,
+    )
+    .await;
+    cdp.eval(
+        tab,
+        &format!(
+            r#"(() => {{
+          const toggle = document.querySelector('#desktop-policy input[name=policy]');
+          toggle.checked = {enabled};
+          toggle.form.requestSubmit();
+        }})()"#
+        ),
+    )
+    .await;
+    cdp.wait_for(
+        tab,
+        "workstation policy saved",
+        &format!("{on_device} && location.search === '?m=desktop-policy-saved'"),
+        WAIT,
+    )
+    .await;
+    let applied = if enabled {
+        "Unattended access is enabled on this workstation for authorized administrators."
+    } else {
+        "Ask first · Default policy"
+    };
+    let wait = Instant::now() + WAIT;
+    loop {
+        let policy = cdp
+            .eval(
+                tab,
+                "document.querySelector('#desktop-policy')?.textContent",
+            )
+            .await;
+        if policy
+            .as_str()
+            .is_some_and(|text| text.contains(applied) && text.contains("Applied by the agent."))
+        {
+            return;
+        }
+        assert!(Instant::now() < wait, "workstation policy was not applied");
+        sleep(Duration::from_millis(500)).await;
+        navigate(cdp, tab, &format!("{base}{path}")).await;
+        cdp.wait_for(
+            tab,
+            "workstation policy page",
+            &format!("{on_device} && !!document.querySelector('#desktop-policy')"),
+            WAIT,
+        )
+        .await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "dedicated VM 104, isolated network, human approval and disposable PostgreSQL only"]
+#[ignore = "dedicated VM 104 or opt-in VM 107, isolated network, human approval and disposable PostgreSQL only"]
 async fn installed_windows_console() {
+    let vm = InstalledVm::selected();
+    let notify_mode = matches!(vm, InstalledVm::Notify107);
+    let (hostname, ip, org_name) = vm.identity();
+    let ip = match std::env::var("FLYW8T_TEST_AGENT_TLS_IP") {
+        Ok(value) if notify_mode => {
+            let address: std::net::Ipv4Addr = value.parse().expect("private test IPv4 address");
+            assert!(address.is_private());
+            address.to_string()
+        }
+        Err(std::env::VarError::NotPresent) => ip.to_owned(),
+        _ => panic!("explicit TLS address is for the isolated VM 107 fixture only"),
+    };
     let dir = Path::new("/check/private");
     let meta = fs::symlink_metadata(dir).unwrap();
     assert!(meta.is_dir() && meta.permissions().mode() & 0o077 == 0);
@@ -63,8 +173,7 @@ async fn installed_windows_console() {
         assert!(!dir.join(name).exists());
     }
     let base = "https://localhost:19445";
-    let cert =
-        rcgen::generate_simple_self_signed(vec!["localhost".into(), "10.0.2.100".into()]).unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), ip]).unwrap();
     let pem = cert.cert.pem();
     let pin = STANDARD.encode(digest(&SHA256, &cert.key_pair.public_key_der()));
     let tls = tempfile::tempdir().unwrap();
@@ -82,6 +191,32 @@ async fn installed_windows_console() {
     let server = start(config).await;
     let (admin, _factor) = sign_in(&server, &password).await;
     let (mut cdp, tab, mut child, _profile) = open_browser(base, &pin, &admin).await;
+    if notify_mode {
+        cdp.call(
+            Some(&tab),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": r#"
+                    const InstalledDesktopSocket = window.WebSocket;
+                    window.WebSocket = class extends InstalledDesktopSocket {
+                        constructor(url, ...options) {
+                            super(url, ...options);
+                            if (!/^\/api\/devices\/[^/]+\/desktop$/.test(new URL(url, location.href).pathname)) return;
+                            sessionStorage.removeItem("installedDesktopApproval");
+                            this.addEventListener("message", ({data}) => {
+                                if (typeof data !== "string") return;
+                                const message = JSON.parse(data);
+                                if (message.type === "waiting") {
+                                    sessionStorage.setItem("installedDesktopApproval", String(message.approval));
+                                }
+                            });
+                        }
+                    };
+                "#
+            }),
+        )
+        .await;
+    }
     cdp.call(Some(&tab), "WebAuthn.enable", json!({})).await;
     cdp.call(
         Some(&tab),
@@ -113,7 +248,7 @@ async fn installed_windows_console() {
         WAIT,
     )
     .await;
-    let org = admin.create_org(&server, "VM 104 installed agent").await;
+    let org = admin.create_org(&server, org_name).await;
     let token = admin.enrollment_token(&server, org, "15", "1").await;
     let mut handoff = tempfile::NamedTempFile::new_in(dir).unwrap();
     serde_json::to_writer(&mut handoff, &json!({"token":token,"ca_cert_pem":pem})).unwrap();
@@ -130,7 +265,7 @@ async fn installed_windows_console() {
         .fetch_one(&server.state.db)
         .await
         .unwrap();
-    assert!(name.eq_ignore_ascii_case("FLYW8T-LAB"));
+    assert!(name.eq_ignore_ascii_case(hostname));
     assert!(
         !server.state.desktop_alpha.is_armed_for(device)
             && !server.state.desktop_pilot.is_armed_for(device)
@@ -144,6 +279,10 @@ async fn installed_windows_console() {
     }
     let path = format!("/devices/{device}");
     let url = format!("{base}{path}");
+    if notify_mode {
+        set_workstation_policy(&mut cdp, &tab, base, &path, true).await;
+        println!("LAB Notify with Stop policy applied");
+    }
     navigate(&mut cdp, &tab, &url).await;
     cdp.wait_for(
         &tab,
@@ -162,6 +301,8 @@ async fn installed_windows_console() {
     let mut prompted = false;
     let mut requested = String::new();
     let mut submitted = 0;
+    let mut typing_confirmed = false;
+    let mut policy_demoted = false;
     let mut launch = None;
     let mut expected_control = false;
     let mut sudo_pending = false;
@@ -191,6 +332,9 @@ async fn installed_windows_console() {
         }
         if frames > 0 && state["visible"] == true {
             if let Some(started) = launch.take() {
+                if notify_mode {
+                    assert_eq!(state["approval"], "false", "desktop prompted for approval");
+                }
                 assert_eq!(state["control"], expected_control);
                 assert_eq!(state["sockets"], requested_sockets);
                 assert_eq!(cdp.eval(&tab, "location.pathname").await, path);
@@ -227,8 +371,22 @@ async fn installed_windows_console() {
             let action = input.trim();
             match action {
                 "refresh" if state["visible"] == false => navigate(&mut cdp, &tab, &url).await,
+                "status" => println!("LAB {state}"),
+                "typing-confirmed" if notify_mode && submitted > 0 => {
+                    typing_confirmed = true;
+                    println!("LAB operator confirmed Notepad text");
+                }
+                "policy-demote"
+                    if notify_mode
+                        && saw_stop
+                        && matches!(state["state"].as_str(), Some("closed" | "idle" | "error")) =>
+                {
+                    set_workstation_policy(&mut cdp, &tab, base, &path, false).await;
+                    policy_demoted = true;
+                    println!("LAB Ask first policy applied");
+                }
                 "control" | "view" | "reconnect" | "expired-control"
-                    if state["visible"] == false =>
+                    if state["visible"] == false && !policy_demoted =>
                 {
                     if action == "expired-control" {
                         sqlx::query("UPDATE sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE revoked_at IS NULL").execute(&server.state.db).await.unwrap();
@@ -297,11 +455,42 @@ async fn installed_windows_console() {
         .await
         .unwrap();
     assert_eq!(invitations, 0);
+    if notify_mode {
+        let audit: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT action, detail FROM audit_events
+             WHERE organization_id = $1 AND target_id = $2
+               AND (action LIKE 'device.native_desktop.%' OR action = 'device.desktop_policy')
+             ORDER BY id",
+        )
+        .bind(org)
+        .bind(device)
+        .fetch_all(&server.state.db)
+        .await
+        .unwrap();
+        let audited = |event: &str| audit.iter().filter(|(action, _)| action == event).count();
+        assert!(audited("device.native_desktop.started") >= 3);
+        assert!(audited("device.native_desktop.ended") >= 3);
+        assert_eq!(audited("device.native_desktop.outcome_unknown"), 0);
+        assert!(audit
+            .iter()
+            .any(|(action, detail)| action == "device.native_desktop.ended"
+                && detail["reason"] == "local_stop"));
+        let changes: Vec<_> = audit
+            .iter()
+            .filter(|(action, _)| action == "device.desktop_policy")
+            .map(|(_, detail)| detail["to_unattended_allowed"].clone())
+            .collect();
+        assert_eq!(changes, [json!(true), json!(false)]);
+        assert!(
+            typing_confirmed && policy_demoted,
+            "incomplete VM 107 operator checks"
+        );
+    }
     println!("LAB observations {observed}, invitations {invitations}");
     server.stop().await;
     // Delivery and text fidelity still require independent observation on Windows.
     assert!(
-        saw_denial && saw_view && saw_stop,
+        (notify_mode || saw_denial) && saw_view && saw_stop,
         "incomplete local consent checks"
     );
     assert!(
