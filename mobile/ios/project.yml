@@ -1,0 +1,51 @@
+name: Flywat
+options:
+  deploymentTarget:
+    iOS: '26.0'
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 159.0.0
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    TARGETED_DEVICE_FAMILY: '1'
+    FLYWAT_HOST: support.example.invalid
+    FLYWAT_BUNDLE: org.example.flywat
+    SUPPORTS_MACCATALYST: NO
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '1'
+targets:
+  Flywat:
+    platform: iOS
+    type: application
+    sources: [Shared, Host]
+    dependencies:
+      - target: Broadcast
+        embed: true
+      - package: WebRTC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FLYWAT_BUNDLE)
+        INFOPLIST_FILE: Host/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Host/Host.entitlements
+  Broadcast:
+    platform: iOS
+    type: app-extension
+    sources: [Shared, Broadcast]
+    dependencies:
+      - package: WebRTC
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FLYWAT_BUNDLE).broadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../../Frameworks'
+schemes:
+  Flywat:
+    build:
+      targets:
+        Flywat: all

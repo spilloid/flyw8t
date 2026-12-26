@@ -1,0 +1,41 @@
+name: iOS participant checks
+
+on:
+  push:
+    branches: [pilot/ios-build]
+    paths: ['mobile/ios/**', '.github/workflows/pilot-ios.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  device:
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mobile/ios
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Check invitation, transport and expiry policy
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swiftc Shared/Policy.swift Tests/PolicyTests.swift -o "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check"
+      - name: Compile unsigned iPhone app and Broadcast Upload Extension
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -quiet -scheme Flywat -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios" CODE_SIGNING_ALLOWED=NO build
+          app="$RUNNER_TEMP/ios/Build/Products/Release-iphoneos/Flywat.app"
+          extension="$app/PlugIns/Broadcast.appex"
+          lipo -verify_arch arm64 "$app/Flywat"
+          lipo -verify_arch arm64 "$extension/Broadcast"
+          test -e "$app/Frameworks/WebRTC.framework/WebRTC"
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$extension/Info.plist")" = com.apple.broadcast-services-upload
