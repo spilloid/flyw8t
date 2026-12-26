@@ -8,7 +8,7 @@ Adoption of corporate-strategy `standards/STD-*.md`, as of 2026-10-29.
 | STD-002 PR template | adopted | `.github/PULL_REQUEST_TEMPLATE.md`, checked by the `standards` CI job. |
 | STD-003 Documentation freshness | adopted | README states the Cargo workspace version and `CHANGELOG.md`'s latest entry matches it, both checked in CI; dated quarantine list in `CLAUDE.md`. |
 | STD-004 Identity architecture | adopted (partial) | Local accounts, TOTP, passkeys and prefixed scoped bearer tokens (`fw8_`, hashed, revocable) are built; **OIDC remains open**, required by roadmap 0.7 before the 0.8 feature freeze. Devices have a separate Ed25519 plane (ADR-0002) that cannot satisfy user checks, and vice versa. |
-| STD-005 Agent-facing surface | partial | API authorization and tenancy match the console. The MCP preview supports attended screenshots with a dedicated token scope, participant grant and request receipts. The proposed diagnostic tools still require the replay and attribution work below. |
+| STD-005 Agent-facing surface | partial | API authorization and tenancy match the console. The MCP preview supports attended screenshots with a dedicated token scope, participant grant and request receipts. The [MCP release contract](mcp-parity.md) measures executable coverage. Diagnostic submission still needs replay and attribution work. |
 | STD-006 Secret handling | adopted (a, b) | (a) no deployment secrets committed; `.env` is git-ignored, `.env.example` holds placeholders, stated in `SECURITY.md`. (b) passwords Argon2id; session, API and enrollment tokens and support invitations SHA-256 only, shown once with `Cache-Control: no-store`; device private keys never leave devices. |
 | STD-007 Repo metadata | adopted | MIT `LICENSE` (`Joseph Spillers`); `CHANGELOG.md`. AI attribution: none, per the operator's standing preference. |
 | STD-008 UI capture & overflow validation | adopted, **mechanism deviates** | `crates/flyw8t-server/tests/ui_capture.rs` drives headless Chrome over DevTools from Rust (as PortGlass does): 16 pages × 3 widths × 2 themes, failing on horizontal overflow or browser errors; plus `support_browser.rs` for the attended-support flow. Wired into CI. `standards/check.sh` looks for `docs/scripts/capture-*.mjs` and will not detect this shape. |
@@ -19,7 +19,7 @@ Implementation review, 2026-11-18, against preview `2a3a0b8`, kvm-it 0.7.0 and t
 
 Ship a small Rust executable, `flyw8t-mcp`, alongside the technician tools. A local MCP client launches it over stdio. The operator selects one flyw8t server and authorizes a revocable technician credential through a local profile. Keep secrets out of tool arguments, client command lines and stdout. The adapter calls the control plane over HTTPS. The enrolled agent continues using its authenticated outbound connection, including behind NAT. The GUI and MCP share server-side authorization, jobs and audit. This follows the ownership model in kvm-it, where the GUI and MCP use the same console controller. [MCP stdio transport](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
-The screenshot adapter and its browser integration are implemented in this preview. The management tools below are proposed. [Connect an MCP client](mcp.md)
+The screenshot adapter and its browser integration are implemented in this preview. The sections below describe the original target. Consult the [current coverage](mcp-parity.md) for implemented diagnostics and remaining gaps. [Connect an MCP client](mcp.md)
 
 ### Proposed management tools
 
@@ -35,7 +35,7 @@ The server already owns these operations. Preserve its execution state, verifica
 
 - Add an authenticated effective-capabilities response for the configured principal. Filter discovery by role and credential scope. Check current authorization, organization and target on every call, including calls from a cached catalog. When capabilities cannot be retrieved, return an actionable connection or authentication status.
 - Bind MCP attribution to a server-issued credential purpose or authenticated MCP entry point. Today bearer calls record `api`. Carry principal, credential identifier, organization, tool/version, request ID and decision into the audit record. Keep the existing transaction boundary for accepted jobs. [Principal](../crates/flyw8t-server/src/auth.rs) · [Audit](../crates/flyw8t-server/src/audit.rs)
-- Fix create replay before exposing diagnostic starts. Today the replay check compares device and action and omits the effective timeout. Two matching creates can race and one can receive a unique-key conflict. Identical concurrent requests should return the same authorized receipt. A change to device, action parameters or effective timeout should produce a conflict without disclosing the previous job. [Job creation](../crates/flyw8t-server/src/jobs.rs)
+- Fix create replay before expanding diagnostic starts. Today the replay check compares device and action and omits the effective timeout. Two matching creates can race and one can receive a unique-key conflict. Identical concurrent requests should return the same authorized receipt. A change to device, action parameters or effective timeout should produce a conflict without disclosing the previous job. [Job creation](../crates/flyw8t-server/src/jobs.rs)
 
 ### Desktop integration
 

@@ -1,5 +1,7 @@
 # MCP tools for attended support
 
+See the [MCP parity contract and current gaps](mcp-parity.md). Discovery reflects the credential's role and scopes when listed. Enabling diagnostics locally is also required for device tools. Upgrade the server with the adapter. Older servers that omit device capability flags leave those tools undiscoverable. The server authorizes every call again, including cached tools. A participant's screenshot grant never authorizes enrolled device control.
+
 `flyw8t-mcp` is a local stdio executable. `support_screenshot` returns one PNG from the screen, window or tab a participant is sharing in the web viewer. Both browser pages must remain connected. The tool reads the decoded video in the technician's browser and supports the same direct and relayed media paths as that viewer.
 
 ## Set up the client

@@ -9,6 +9,9 @@ permissions:
   contents: read
 
 jobs:
+  parity:
+    uses: ./.github/workflows/mcp-parity.yml
+
   windows:
     name: Windows (agent target) - fmt, clippy, unit tests, model test
     runs-on: windows-latest
@@ -88,10 +91,10 @@ jobs:
       - run: rustup show
       - name: Trust vectors match the independent reference encoder (ADR-0015)
         run: python3 -I docs/spec/trust_vectors.py | diff - crates/flyw8t-protocol/tests/vectors/trust.json
-      - run: cargo clippy --workspace --all-targets --target $TARGET -- -D warnings
+      - run: cargo clippy --workspace --all-targets --target "$TARGET" -- -D warnings
       - name: Build the MCP adapter for the attended browser test
-        run: cargo build --locked -p flyw8t-mcp --target $TARGET
-      - run: dbus-run-session -- cargo test --workspace --target $TARGET -- --include-ignored --skip console_renders_cleanly_everywhere --nocapture
+        run: cargo build --locked -p flyw8t-mcp --target "$TARGET"
+      - run: dbus-run-session -- cargo test --workspace --target "$TARGET" -- --include-ignored --skip console_renders_cleanly_everywhere --skip stdio_mcp_parity --nocapture
       # The default suite exercises the enrolled relay. Opt in to just the
       # simulated passkey case here. Other pilot cases require a private lab.
       - name: Desktop passkey cancellation and single-use return
@@ -103,12 +106,12 @@ jobs:
             | tee "$RUNNER_TEMP/desktop-passkey.log"
           grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/desktop-passkey.log"
       - name: STD-008 UI capture (headless Chrome)
-        run: dbus-run-session -- cargo test -p flyw8t-server --test ui_capture --target $TARGET -- --ignored
+        run: dbus-run-session -- cargo test -p flyw8t-server --test ui_capture --target "$TARGET" -- --ignored
       - name: Consented screenshot through the stdio MCP executable
         env:
           FLYW8T_TEST_SYNTHETIC_CAPTURE: "1"
           FLYW8T_TEST_MCP_BINARY: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/debug/flyw8t-mcp
-        run: dbus-run-session -- cargo test -p flyw8t-server --test support_browser --target $TARGET -- --ignored
+        run: dbus-run-session -- cargo test -p flyw8t-server --test support_browser --target "$TARGET" -- --ignored
       - uses: actions/upload-artifact@v5
         if: always()
         with:

@@ -1,22 +1,13 @@
 //! Exercise the shipped stdio executable across an authenticated, attended browser session.
 use super::{common::*, Cdp};
+use crate::common::mcp::Mcp;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
-use std::{ffi::OsString, path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdout, Command},
-};
+use std::{ffi::OsString, path::Path, time::Duration};
 use uuid::Uuid;
 
-pub(super) struct Mcp {
-    child: Child,
-    replies: Lines<BufReader<ChildStdout>>,
-    id: u32,
-}
-
 impl Mcp {
-    async fn start(binary: OsString, server: &TestServer) -> Self {
+    async fn start_screenshot(binary: OsString, server: &TestServer) -> Self {
         let admin = server.admin_sudo().await;
         let reveal = admin
             .post(
@@ -36,36 +27,8 @@ impl Mcp {
         );
         let token =
             extract(&reveal.body, r"(fw8_[A-Za-z0-9_-]{43})").expect("new fixture credential");
-        let mut child = Command::new(binary)
-            .env("FLYW8T_SERVER_URL", server.url())
-            .env("FLYW8T_MCP_TOKEN", token)
-            .env_remove("FLYW8T_MCP_TOKEN_FILE")
-            .env_remove("FLYW8T_MCP_CA_FILE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start flyw8t-mcp");
-        let replies = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut client = Self {
-            child,
-            replies,
-            id: 0,
-        };
-        let init = client
-            .call(
-                "initialize",
-                json!({
-                    "protocolVersion":"2025-11-25", "capabilities":{},
-                    "clientInfo":{"name":"flyw8t-browser-test","version":"1"}
-                }),
-            )
-            .await;
-        assert_eq!(init["serverInfo"]["name"], "flyw8t-mcp");
-        client
-            .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
-            .await;
+        let mut client = Self::start(binary, server, token, false);
+        client.initialize().await;
         let list = client.call("tools/list", json!({})).await;
         for name in ["support_screenshot", "support_session_status"] {
             assert!(list["tools"]
@@ -75,33 +38,6 @@ impl Mcp {
                 .any(|t| t["name"] == name));
         }
         client
-    }
-
-    async fn send(&mut self, message: Value) {
-        let stdin = self.child.stdin.as_mut().unwrap();
-        stdin
-            .write_all(format!("{message}\n").as_bytes())
-            .await
-            .unwrap();
-        stdin.flush().await.unwrap();
-    }
-
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        self.id += 1;
-        self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))
-            .await;
-        let line = tokio::time::timeout(Duration::from_secs(35), self.replies.next_line())
-            .await
-            .expect("MCP reply timeout")
-            .unwrap()
-            .expect("adapter exited");
-        let reply: Value = serde_json::from_str(&line).expect("JSON-RPC response");
-        assert_eq!(reply["id"], self.id);
-        assert!(
-            reply["result"].is_object(),
-            "missing tool result for {method}"
-        );
-        reply["result"].clone()
     }
 
     async fn shot(&mut self, session_id: &str, request_id: Uuid) -> Value {
@@ -134,7 +70,7 @@ pub(super) async fn exercise(
     out: &Path,
     binary: OsString,
 ) -> Mcp {
-    let mut mcp = Mcp::start(binary, server).await;
+    let mut mcp = Mcp::start_screenshot(binary, server).await;
     let request = Uuid::new_v4();
     let status = mcp
         .call(
@@ -336,10 +272,5 @@ pub(super) async fn after_end(mut mcp: Mcp, session_id: &str) {
         json!({"session_id":session_id,"state":"closed","screenshot_access":"unavailable"})
     );
     assert_no_image(&mcp.shot(session_id, Uuid::new_v4()).await);
-    drop(mcp.child.stdin.take());
-    let exit = tokio::time::timeout(Duration::from_secs(5), mcp.child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(exit.success());
+    mcp.stop().await;
 }

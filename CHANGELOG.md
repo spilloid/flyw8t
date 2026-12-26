@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Device MCP discovery now follows the credential's current permissions and local diagnostics opt-in. The [release check](docs/mcp-parity.md) compares production actions, typed schemas and executable PostgreSQL and browser evidence.
+
 - The [technician console](docs/console.md) brings device actions, connection state, the age of the latest report and recent activity together. Search authorized devices by name or address with **Cmd/Ctrl + K**. Star a device for quick access in this browser.
 
 - The Windows device header offers **Request control** and **View only**. A stale passkey confirmation returns to the same device and mode once. Support invitations and RDP stay separate. The Windows x64 service candidate handles the signed-in physical console. It cannot connect at sign-in, while locked or at a UAC prompt.

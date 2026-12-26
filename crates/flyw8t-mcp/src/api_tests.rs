@@ -130,6 +130,8 @@ fn servers_with_only_the_screenshot_capability_still_work() {
     assert!(capabilities.support_screenshot);
     assert!(!capabilities.support_session_status);
     assert!(!capabilities.background_terminal_status);
+    assert!(!capabilities.device_read);
+    assert!(!capabilities.device_run_diagnostics);
 }
 
 #[tokio::test]
@@ -141,21 +143,17 @@ async fn advertises_diagnostics_only_after_opt_in() {
             json!({"support_screenshot":true}),
             vec!["support_screenshot"],
         ),
+        (true, "404 Not Found", json!({}), vec![]),
         (
             true,
-            "404 Not Found",
-            json!({}),
-            vec![
-                "device_list",
-                "device_system_info",
-                "device_system_info_status",
-                "device_terminal_handoff",
-            ],
+            "200 OK",
+            json!({"support_screenshot":true,"background_terminal_status":true}),
+            vec!["support_screenshot", "device_terminal_status"],
         ),
         (
             true,
             "200 OK",
-            json!({"support_screenshot":false,"background_terminal_status":true}),
+            json!({"support_screenshot":false,"background_terminal_status":true,"device_read":true,"device_run_diagnostics":true}),
             vec![
                 "device_list",
                 "device_system_info",

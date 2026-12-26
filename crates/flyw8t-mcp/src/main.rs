@@ -117,10 +117,12 @@ impl Server {
                     tools.push(screenshot_schema());
                 }
                 if api.device_diagnostics {
-                    tools.extend(device::Tool::ALL.into_iter().map(device::Tool::schema));
-                    if capabilities.background_terminal_status {
-                        tools.push(device::Tool::TerminalStatus.schema());
-                    }
+                    tools.extend(
+                        device::Tool::ALL
+                            .into_iter()
+                            .filter(|tool| tool.visible(&capabilities))
+                            .map(device::Tool::schema),
+                    );
                 }
                 json!({"tools":tools})
             }

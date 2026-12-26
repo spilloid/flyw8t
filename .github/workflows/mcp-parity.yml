@@ -1,0 +1,53 @@
+name: MCP parity
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: MCP parity release invariant
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: flyw8t
+          POSTGRES_PASSWORD: ci-only-password
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U flyw8t" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare against the trusted pre-change contract
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=${PR_BASE:?}
+          elif [[ "$GITHUB_REF" == refs/tags/* || "$BEFORE" =~ ^0{40}$ ]]; then
+            base=refs/remotes/origin/main
+          else
+            base=${BEFORE:?}
+          fi
+          base=$(git rev-parse --verify --end-of-options "$base^{commit}")
+          echo "PARITY_BASE=$base" >> "$GITHUB_ENV"
+          if git cat-file -e "$base:docs/mcp-operations.json" 2>/dev/null; then
+            git show "$base:scripts/mcp_ratchet.py" > "$RUNNER_TEMP/mcp_ratchet.py"
+            python3 -I "$RUNNER_TEMP/mcp_ratchet.py" "$base"
+          fi
+      - name: Verify mapped operations and real stdio calls
+        env:
+          FLYW8T_TEST_DATABASE_URL: postgres://flyw8t:ci-only-password@127.0.0.1:5432/postgres
+        run: dbus-run-session -- bash scripts/check-mcp-parity.sh "$PARITY_BASE"

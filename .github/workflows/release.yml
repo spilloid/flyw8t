@@ -17,7 +17,11 @@ permissions:
   contents: read
 
 jobs:
+  parity:
+    uses: ./.github/workflows/mcp-parity.yml
+
   build:
+    needs: parity
     # The `release` environment holds the signing identity; only this workflow and the signing
     # check may use it.
     environment: release
@@ -160,7 +164,7 @@ jobs:
         run: |
           cp release-metadata/SHA256SUMS dist/
           python3 scripts/release-assets.py "$GITHUB_REF_NAME" dist
-          printf '\n### Server image\n`%s` (unsigned; pin the digest)\n' "$IMAGE_REF" >> release-metadata/notes.md
+          printf '\n### Server image\n\x60%s\x60 (unsigned; pin the digest)\n' "$IMAGE_REF" >> release-metadata/notes.md
         env:
           IMAGE_REF: ${{ needs.image.outputs.ref }}
       - name: Publish pre-release

@@ -4,6 +4,8 @@
 
 ## How it was checked
 
+- [ ] Which [operation](../docs/mcp-parity.md) changed, where is the corresponding typed MCP call, and what test independently proves the outcome? Cite any reviewed human boundary.
+
 - [ ] `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --workspace -- --include-ignored` against PostgreSQL (`FLYW8T_TEST_DATABASE_URL`)
 - [ ] Touches the job lifecycle, protocol, journal, gateway or auth: reviewed adversarially per `CLAUDE.md` routing and logged in `docs/dev-process.md`; the model test still passes with `PROPTEST_CASES=5000`

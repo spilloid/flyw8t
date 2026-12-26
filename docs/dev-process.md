@@ -1,5 +1,11 @@
 # Development process log
 
+## 2026-12-26 · Desktop QA and MCP coverage
+
+Same-family implementation and review. Desktop QA reran 64 synthetic trials, four verifier checks, browser relay typing and passkey return on Linux. Installed Windows observation remains pending. The MCP review found a role-blind listing and a schema that omitted accepted null queries. Credential-specific discovery and exact schema comparisons now cover both. The source review found orphan product actions and reused evidence could slip through. Added reverse ownership checks and a new-call requirement. Review still needs to assess runtime reachability and semantics inside a handler.
+
+The [initial audit](mcp-parity.md) classified 280 operations with 201 open executable gaps. The gate passed 23 structural and comparison tests, 16 adapter tests, both server feature profiles and the consented browser path on 10t7. Temporary adapter mutations removed query, exposed jobs to read scope and hid the diagnostic from admin. Each failed the executable test. The restored binary passed. No remote CI or release review is claimed.
+
 Method: corporate-strategy `standards/STD-001-adversarial-review.md`. The orchestrator writes the contract and tests, adjudicates every finding, and owns the final diff. Reviewers are consultants. A finding is accepted only after it is reproduced or confirmed by reading; a fix is accepted only after a test that would fail without it.
 
 Every round is logged here, including the ones that went badly.

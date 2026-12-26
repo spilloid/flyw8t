@@ -1,5 +1,7 @@
 # flyw8t: guidance for AI agents
 
+Follow [AGENTS.md](AGENTS.md) and the [MCP release contract](docs/mcp-parity.md). Test and inspect what we expect. MCP parity is a release invariant.
+
 flyw8t is a self-hosted Rust RMM. Its rule: an operation succeeds **with evidence**, fails **with an explanation**, or reports its outcome as **unknown**. Company memory lives in `../corporate-strategy` (standards, decision log, `state/products/flyw8t.md`).
 
 Read [`docs/architecture.md`](docs/architecture.md), [`docs/job-lifecycle.md`](docs/job-lifecycle.md) and [`docs/threat-model.md`](docs/threat-model.md) before any unit of work.

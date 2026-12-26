@@ -1,5 +1,7 @@
 # Roadmap and release gates
 
+Every candidate must pass the [MCP parity release invariant](mcp-parity.md) for the revision being published. Keep existing debt visible. Block new gaps, lost evidence and authority beyond the caller's grants.
+
 **Accepted by the operator on 2026-11-12.** These milestones track the evidence required for supported releases.
 
 On 2026-11-26 the operator scoped the **0.2.0 pre-release** to Windows agent setup and enrollment, including silent deployment of a site package. Broader foundation checks remain listed below with their own evidence requirements.

@@ -54,6 +54,10 @@ pub struct Capabilities {
     pub support_session_status: bool,
     #[serde(default)]
     pub background_terminal_status: bool,
+    #[serde(default)]
+    pub device_read: bool,
+    #[serde(default)]
+    pub device_run_diagnostics: bool,
 }
 
 #[derive(Deserialize, serde::Serialize)]
