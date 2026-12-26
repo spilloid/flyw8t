@@ -38,6 +38,7 @@ pub(crate) struct Request {
 
 struct Pending {
     request: Request,
+    received: Instant,
     expires: Instant,
     id: Uuid,
     phase: Phase,
@@ -70,10 +71,24 @@ impl Requests {
             map.remove(&session);
         }
     }
-    fn issue(&self, request: Request, resume: Option<Uuid>, fresh: bool) -> AppResult<Response> {
+    fn issue(
+        &self,
+        request: Request,
+        resume: Option<Uuid>,
+        fresh: bool,
+        received: Instant,
+    ) -> AppResult<Response> {
         let mut map = self.0.lock().unwrap();
         let now = Instant::now();
         map.retain(|_, p| p.expires > now);
+        // HTTP cancellation can arrive after the database work has started.
+        // An older completion cannot replace a newer ticket or MFA ceremony.
+        if map
+            .get(&request.session)
+            .is_some_and(|p| p.received > received)
+        {
+            return Err(expired());
+        }
         if let Some(resume) = resume {
             let p = map
                 .get(&request.session)
@@ -114,6 +129,7 @@ impl Requests {
             request.session,
             Pending {
                 request,
+                received,
                 expires: now + Duration::from_secs(ttl),
                 id,
                 phase,
@@ -213,10 +229,10 @@ pub(crate) fn check_signer(
     device: Uuid,
     connection: Uuid,
 ) -> Result<(), &'static str> {
-    let supports = |cap| state.registry.has_capability(device, connection, cap);
+    let supports = |cap: &str| state.registry.has_capability(device, connection, cap);
     let pinned = supports(flyw8t_protocol::desktop::CAP_SIGNED_DESKTOP);
-    match &state.config.desktop_signer {
-        Some(key) if pinned && supports(&key.capability()) => Ok(()),
+    match state.config.desktop_signer.as_ref().filter(|s| s.applies_to(device)) {
+        Some(key) if pinned && key.capability().is_some_and(|id| supports(&id)) => Ok(()),
         None if !pinned => Ok(()),
         _ => Err("Desktop authorization is unavailable. Check the server signing key and this enrollment’s desktop key."),
     }
@@ -367,6 +383,7 @@ pub(crate) async fn admit(
     headers: HeaderMap,
     Json(start): Json<Start>,
 ) -> AppResult<Response> {
+    let received = Instant::now();
     let p = principal(&state, &headers).await?;
     if p.csrf.is_empty() || !web::constant_time_eq(start.csrf.as_bytes(), p.csrf.as_bytes()) {
         return Err(AppError::Forbidden);
@@ -399,7 +416,7 @@ pub(crate) async fn admit(
     }
     let mut response = state
         .desktop_requests
-        .issue(c.request, start.resume, c.fresh)?;
+        .issue(c.request, start.resume, c.fresh, received)?;
     response
         .headers_mut()
         .insert("cache-control", "no-store".parse().unwrap());
@@ -462,4 +479,43 @@ pub(crate) async fn socket(
             }
             crate::desktop_live::run(socket, state, viewer, request, ticket).await;
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_admission_cannot_overwrite_a_later_ticket_or_challenge() {
+        let requests = Requests::default();
+        let request = Request {
+            device: Uuid::new_v4(),
+            organization: Uuid::new_v4(),
+            connection: Uuid::new_v4(),
+            control: false,
+            policy: EffectivePolicy {
+                revision: 1,
+                source: flyw8t_web::model::DesktopPolicySource::Company,
+            },
+            target: Uuid::new_v4(),
+            consent: ConsentMode::AskFirst,
+            session: Uuid::new_v4(),
+            user: Uuid::new_v4(),
+            lab: false,
+        };
+        let earlier = Instant::now();
+        for fresh in [false, true] {
+            let later = earlier + Duration::from_millis(1);
+            let _ = requests.issue(request, None, fresh, later).unwrap();
+            let id = requests.0.lock().unwrap()[&request.session].id;
+            let stale = Request {
+                control: true,
+                ..request
+            };
+            assert!(requests.issue(stale, None, true, earlier).is_err());
+            let map = requests.0.lock().unwrap();
+            assert_eq!(map[&request.session].id, id);
+            assert!(!map[&request.session].request.control);
+        }
+    }
 }

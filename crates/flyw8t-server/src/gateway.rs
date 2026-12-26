@@ -880,9 +880,23 @@ async fn on_message(
 ) -> anyhow::Result<()> {
     match msg {
         AgentMsg::DesktopStatus { status } => {
-            state
+            let console = status.console;
+            let targets = status.targets.len();
+            let opted_in = status.opted_in;
+            if state
                 .registry
-                .apply_desktop_status(device_id, conn_id, status);
+                .apply_desktop_status(device_id, conn_id, status)
+                && state.config.is_alpha
+                && state
+                    .config
+                    .desktop_signer
+                    .as_ref()
+                    .is_some_and(|s| s.applies_to(device_id))
+            {
+                let signer_matches =
+                    crate::desktop_admission::check_signer(state, device_id, conn_id).is_ok();
+                tracing::info!(%device_id, %conn_id, ?console, targets, opted_in, signer_matches, "desktop status accepted");
+            }
         }
         AgentMsg::DesktopEvent { binding, event } => {
             state

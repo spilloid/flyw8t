@@ -435,8 +435,24 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
         .await
         .unwrap();
 
-    press(&mut cdp, &tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
     wait_for_sudo(&mut cdp, &tab).await;
+    let reconnect = cdp
+        .eval(
+            &tab,
+            &format!("JSON.parse(sessionStorage.getItem('{RESUME_KEY}'))"),
+        )
+        .await;
+    assert_eq!(reconnect["control"], true);
+    assert_eq!(
+        reconnect["target"],
+        server
+            .state
+            .registry
+            .current_conn(device)
+            .unwrap()
+            .to_string(),
+    );
     assert_eq!(
         cdp.eval(&tab, "sessionStorage.getItem('openedDesktopSockets')")
             .await,
@@ -875,11 +891,84 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         "an unbound retry would silently choose the next available Windows logon"
     );
 
+    // Closing an admission also discards a response whose body parsing was
+    // already in flight. Deliver it while the replacement is waiting.
+    cdp.eval(
+        &tab,
+        r#"(() => {
+            const original = window.fetch;
+            window.fetch = function(url, ...args) {
+                if (new URL(url, location.href).pathname.endsWith('/desktop/admit')) {
+                    window.fetch = original;
+                    return Promise.resolve({
+                        ok: false, status: 409,
+                        json: () => new Promise(resolve => {
+                            window.deliverRetiredAdmission = () => resolve({
+                                targets: [{id: crypto.randomUUID(), label: 'Retired choice'}]
+                            });
+                        })
+                    });
+                }
+                return original.call(this, url, ...args);
+            };
+            const BrowserDecoder = window.VideoDecoder;
+            window.VideoDecoder = class extends BrowserDecoder {
+                static isConfigSupported(config) {
+                    return BrowserDecoder.isConfigSupported(config);
+                }
+                constructor({output, error}) {
+                    super({output: frame => {
+                        if (!window.holdDesktopFrame) {
+                            output(frame);
+                            return;
+                        }
+                        window.holdDesktopFrame = false;
+                        window.deliverRetiredDesktopFrame = () => {
+                            output(frame);
+                            return frame.displayWidth === 0;
+                        };
+                    }, error});
+                }
+            };
+        })()"#,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
+    cdp.wait_for(
+        &tab,
+        "deferred admission response",
+        "typeof window.deliverRetiredAdmission === 'function'",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
+
     press(&mut cdp, &tab, "#desktop-alpha-control").await;
     let control = next_grant(&mut endpoint).await;
     assert_eq!(control.device_id, device);
     assert_eq!(control.organization_id, org);
     assert_eq!(control.binding.desktop_incarnation, target);
+    cdp.wait_for(
+        &tab,
+        "replacement waiting for approval",
+        "document.querySelector('#desktop-alpha').dataset.state === 'waiting'",
+        WAIT,
+    )
+    .await;
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            r#"(async () => {
+                window.deliverRetiredAdmission();
+                await new Promise(resolve => setTimeout(resolve, 0));
+                return document.querySelector('#desktop-alpha-target-form').hidden
+                    && document.querySelector('#desktop-alpha').dataset.state === 'waiting'
+                    && sessionStorage.getItem('openedDesktopSockets') === '1';
+            })()"#,
+        )
+        .await,
+        true,
+    );
     approve_and_render(
         &mut endpoint,
         control,
@@ -1006,13 +1095,46 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     .await
     .expect("ordered key burst and blur release");
 
-    press(&mut cdp, &tab, "#desktop-alpha-close").await;
+    cdp.eval(&tab, "window.holdDesktopFrame = true").await;
+    endpoint
+        .send(AgentMsg::DesktopEvent {
+            binding: control.binding,
+            event: DesktopEvent::Frame {
+                annex_b: STANDARD.encode(hex::decode(BLUE_FRAME).unwrap()),
+            },
+        })
+        .await;
+    cdp.wait_for(
+        &tab,
+        "deferred decoded frame",
+        "typeof window.deliverRetiredDesktopFrame === 'function'",
+        WAIT,
+    )
+    .await;
+    cdp.eval(
+        &tab,
+        "document.querySelector('#desktop-alpha-frame').focus()",
+    )
+    .await;
+    send_key(&mut cdp, &tab, true).await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
             .await
             .unwrap(),
-        DesktopInput::Stop,
+        DesktopInput::Key {
+            code: "KeyA".into(),
+            down: true,
+        },
     );
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
+    for input in [DesktopInput::Release, DesktopInput::Stop] {
+        assert_eq!(
+            tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
+                .await
+                .unwrap(),
+            input,
+        );
+    }
     endpoint
         .send(AgentMsg::DesktopReceipt {
             binding: control.binding,
@@ -1025,6 +1147,27 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     assert_eq!(reconnect.device_id, device);
     assert_eq!(reconnect.binding.desktop_incarnation, target);
     assert_ne!(reconnect.binding.attempt_id, control.binding.attempt_id);
+    cdp.wait_for(
+        &tab,
+        "reconnect waiting for approval",
+        "document.querySelector('#desktop-alpha').dataset.state === 'waiting'",
+        WAIT,
+    )
+    .await;
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            r#"(() => {
+                const canvas = document.querySelector('#desktop-alpha-frame');
+                return window.deliverRetiredDesktopFrame()
+                    && canvas.hidden && canvas.dataset.frames === '0'
+                    && document.querySelector('#desktop-alpha').dataset.control === 'false';
+            })()"#,
+        )
+        .await,
+        true,
+        "a decoded frame from a retired attempt must be closed without being displayed",
+    );
     approve_and_render(
         &mut endpoint,
         reconnect,
@@ -1034,6 +1177,40 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         ConsentMode::AskFirst,
     )
     .await;
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            r#"(() => {
+                const canvas = document.querySelector('#desktop-alpha-frame');
+                canvas.focus();
+                if (!document.hasFocus() || document.activeElement !== canvas) return false;
+                canvas.dispatchEvent(new KeyboardEvent('keydown', {code: 'KeyA', repeat: true}));
+                canvas.dispatchEvent(new KeyboardEvent('keyup', {code: 'KeyA'}));
+                canvas.dispatchEvent(new PointerEvent('pointermove', {
+                    isPrimary: true, pointerId: 1, buttons: 1,
+                }));
+                canvas.dispatchEvent(new PointerEvent('pointerup', {
+                    isPrimary: true, pointerId: 1, buttons: 0,
+                }));
+                return true;
+            })()"#,
+        )
+        .await,
+        true,
+    );
+    for down in [true, false] {
+        send_key(&mut cdp, &tab, down).await;
+        assert_eq!(
+            tokio::time::timeout(WAIT, next_input(&mut endpoint, reconnect))
+                .await
+                .unwrap(),
+            DesktopInput::Key {
+                code: "KeyA".into(),
+                down,
+            },
+            "input held before reconnect must not reach the replacement attempt",
+        );
+    }
     endpoint
         .send(AgentMsg::DesktopReceipt {
             binding: reconnect.binding,

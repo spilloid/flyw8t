@@ -608,6 +608,13 @@ fn main() -> Result<()> {
                     enable
                 }
             };
+            if matches!(action, DesktopPolicyCmd::Status) {
+                match flyw8t_agent::desktop_policy::desktop_signing_status(&state_dir) {
+                    Ok(Some(id)) => println!("Pinned desktop signer: {id}"),
+                    Ok(None) => println!("No desktop signer pinned."),
+                    Err(_) => println!("Desktop signer unavailable."),
+                }
+            }
             if enabled {
                 println!("Local unattended desktop opt-in is enabled. The company and workstation policy must also allow unattended access.");
             } else {

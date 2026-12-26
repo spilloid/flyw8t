@@ -1,5 +1,9 @@
 # Development process log
 
+## 2026-12-26 · #57 VM 107 runtime sprint
+
+On the isolated Flywat lineage, Sol implemented the viewer and Windows transition guards. Astra checked the dedicated guest and staged native verification. Same-family review. The server selects a dedicated signer for the enrolled device. The existing Windows status command reports the independently installed pin. Local approval stays independent. Regression cases cover delayed admission, retired video callbacks, held keys, loss of console identity and Stop during active media. The VM trial uses the installed service, preserves the opt-in and keeps a protected rollback copy. Browser simulation and hosted observations are recorded separately.
+
 ## Flywat alpha Windows desktop port · 2026-12-26
 
 The [#57](https://github.com/spilloid/flyw8t/issues/57) candidate ports the signed-in Windows console, effective consent, authenticated prompt outcomes, pinned desktop grants and target-bound reconnect to the alpha image lineage. The viewer and relay end stalled sessions. The endpoint fails closed if the authorization clock moves backwards. The alpha browser approval, Guacamole handoff, per-console Windows installation and lab provider stay available through their existing paths.

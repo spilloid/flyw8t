@@ -7,7 +7,10 @@ use std::{
     collections::BTreeSet,
     mem::size_of,
     ptr::null_mut,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
@@ -18,6 +21,75 @@ use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMes
 // Absorb short input bursts while the worker is encoding a frame.
 pub(crate) const INPUT_BUFFER: usize = 128;
 pub(crate) const MAX_GRANT_LIFETIME: Duration = Duration::from_secs(305);
+
+/// Shared by the notice, participant and media worker. Neither Stop nor a
+/// lost desktop can be undone for this participant.
+#[derive(Clone)]
+pub(crate) struct DesktopPermit {
+    session: u32,
+    state: Arc<DesktopState>,
+}
+
+#[derive(Default)]
+struct DesktopState {
+    stopped: AtomicBool,
+    changed: AtomicBool,
+    local_stop: AtomicBool,
+}
+
+impl DesktopPermit {
+    pub(crate) fn new(session: u32) -> Self {
+        Self {
+            session,
+            state: Arc::new(DesktopState::default()),
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.stopped.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn stop_locally(&self) {
+        self.state.local_stop.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    pub(crate) fn stopped_locally(&self) -> bool {
+        self.state.local_stop.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_changed(&self) {
+        self.state.changed.store(true, Ordering::Release);
+        self.stop();
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        self.state.changed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        let stopped = || self.state.stopped.load(Ordering::Acquire) || self.stopped_locally();
+        ensure!(
+            !stopped() && self.current() && !stopped(),
+            "desktop unavailable"
+        );
+        Ok(())
+    }
+
+    fn current(&self) -> bool {
+        self.verify_desktop(|| ordinary_desktop(self.session))
+    }
+
+    fn verify_desktop(&self, observed: impl FnOnce() -> bool) -> bool {
+        if self.changed() {
+            return false;
+        }
+        if !observed() {
+            self.mark_changed();
+        }
+        !self.changed()
+    }
+}
 
 /// Stop at the signed UTC deadline or the original elapsed-time limit,
 /// whichever comes first. A wall-clock adjustment cannot extend the limit.
@@ -70,23 +142,30 @@ pub(crate) struct Media {
     commands: mpsc::SyncSender<DesktopInput>,
     pictures: async_queue::Receiver<Vec<u8>>,
     worker: Option<std::thread::JoinHandle<bool>>,
+    desktop: DesktopPermit,
 }
 
 impl Media {
-    pub fn start(capability: Capability, session: u32, deadline: GrantDeadline) -> Result<Self> {
+    pub fn start(
+        capability: Capability,
+        desktop: DesktopPermit,
+        deadline: GrantDeadline,
+    ) -> Result<Self> {
         let (commands, rx) = mpsc::sync_channel(INPUT_BUFFER);
         let (tx, pictures) = async_queue::channel(2);
+        let worker_desktop = desktop.clone();
         let worker = std::thread::Builder::new()
             .name("flyw8t-user-display".into())
             .spawn(move || {
                 let mut held = Held::default();
-                let _ = run(session, capability, rx, tx, &mut held, deadline);
-                held.release(session)
+                let _ = run(&worker_desktop, capability, rx, tx, &mut held, deadline);
+                held.release(&worker_desktop)
             })?;
         Ok(Self {
             commands,
             pictures,
             worker: Some(worker),
+            desktop,
         })
     }
     pub async fn next(&mut self) -> Option<Vec<u8>> {
@@ -101,6 +180,7 @@ impl Media {
         self.finish()
     }
     fn finish(&mut self) -> bool {
+        self.desktop.stop();
         self.pictures.close();
         let _ = self.commands.try_send(DesktopInput::Stop);
         self.worker
@@ -115,14 +195,14 @@ impl Drop for Media {
 }
 
 fn run(
-    session: u32,
+    desktop: &DesktopPermit,
     capability: Capability,
     commands: mpsc::Receiver<DesktopInput>,
     pictures: async_queue::Sender<Vec<u8>>,
     held: &mut Held,
     deadline: GrantDeadline,
 ) -> Result<()> {
-    ensure!(ordinary_desktop(session), "desktop unavailable");
+    desktop.check()?;
     deadline.check()?;
     // SAFETY: only changes DPI awareness of this short-lived worker thread.
     unsafe {
@@ -135,16 +215,18 @@ fn run(
     while !pictures.is_closed() {
         deadline.check()?;
         if Instant::now() >= next {
-            ensure!(ordinary_desktop(session), "desktop changed");
+            desktop.check()?;
             next = Instant::now() + Duration::from_millis(125);
             deadline.check()?;
-            for (keyframe, unit) in encoder.encode(screen.read()?)? {
+            let pixels = screen.read()?;
+            desktop.check()?;
+            for (keyframe, unit) in encoder.encode(pixels)? {
                 ensure!(
                     !first || keyframe,
                     "first frame not independently decodable"
                 );
                 first = false;
-                ensure!(ordinary_desktop(session), "desktop changed");
+                desktop.check()?;
                 deadline.check()?;
                 pictures
                     .try_send(unit)
@@ -161,12 +243,11 @@ fn run(
                     break;
                 }
                 ensure!(
-                    capability == Capability::ControlInput
-                        && ordinary_desktop(session)
-                        && screen.same_size(),
+                    capability == Capability::ControlInput && screen.same_size(),
                     "input unavailable"
                 );
-                deadline.while_active(|| held.apply(input, &screen, session))?;
+                desktop.check()?;
+                deadline.while_active(|| held.apply(input, &screen, desktop))?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -317,7 +398,12 @@ const BUTTONS: [(u8, u32, u32); 3] = [
 ];
 
 impl Held {
-    fn apply(&mut self, input: DesktopInput, screen: &Display, session: u32) -> Result<()> {
+    fn apply(
+        &mut self,
+        input: DesktopInput,
+        screen: &Display,
+        desktop: &DesktopPermit,
+    ) -> Result<()> {
         match input {
             DesktopInput::Key { code, down } => {
                 let Some(key) = virtual_key(&code) else {
@@ -365,20 +451,21 @@ impl Held {
                     && mouse(MOUSEEVENTF_WHEEL, 0, 0, (i32::from(delta) * 120) as u32),
                 "invalid scroll"
             ),
-            DesktopInput::Release => ensure!(self.release(session), "input release failed"),
+            DesktopInput::Release => ensure!(self.release(desktop), "input release failed"),
             DesktopInput::Stop => {}
         }
         Ok(())
     }
-    fn release(&mut self, session: u32) -> bool {
+    fn release(&mut self, desktop: &DesktopPermit) -> bool {
         if !self.keys.is_empty() || self.buttons != 0 {
             // Never replay a release into a replacement or secure desktop.
-            if !ordinary_desktop(session) {
+            if !desktop.current() {
                 return false;
             }
-            self.keys.retain(|key| !keyboard(*key, false));
+            self.keys
+                .retain(|key| desktop.changed() || !keyboard(*key, false));
             for (bit, _, up) in BUTTONS {
-                if self.buttons & bit != 0 && mouse(up, 0, 0, 0) {
+                if !desktop.changed() && self.buttons & bit != 0 && mouse(up, 0, 0, 0) {
                     self.buttons &= !bit
                 }
             }
@@ -509,6 +596,31 @@ fn virtual_key(code: &str) -> Option<(u16, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_stop_revokes_the_media_workers_copy_of_the_permit() {
+        let notice = DesktopPermit::new(7);
+        let worker = notice.clone();
+        assert!(worker.verify_desktop(|| true));
+        notice.stop_locally();
+        assert!(worker.stopped_locally());
+        assert!(worker.check().is_err());
+        assert!(!worker.changed());
+    }
+
+    #[test]
+    fn desktop_loss_blocks_recovery_and_release_into_a_replacement() {
+        let notice = DesktopPermit::new(7);
+        let worker = notice.clone();
+        assert!(worker.verify_desktop(|| true));
+        assert!(!notice.verify_desktop(|| false));
+        assert!(!worker.verify_desktop(|| true));
+
+        let mut held = Held::default();
+        held.keys.insert((VK_W, false));
+        assert!(!held.release(&worker));
+        assert!(held.keys.contains(&(VK_W, false)));
+    }
 
     #[test]
     fn queued_input_cannot_apply_after_the_monotonic_deadline() {

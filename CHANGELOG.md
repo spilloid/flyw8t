@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Administrators can pin a desktop signing key for one Windows enrollment without changing its local consent policy. The viewer retains its selected logon while reconnecting and rejects late video, held key repeats and delayed admission responses from previous attempts. Windows invalidates the old target after a session change or uncertain identity check. Local Stop also revokes permission at the media worker.
+
 - Windows participants reject altered technician labels, size the notice for the full identity and access description, and discard pending input at grant expiry. A backward clock change cannot restore a pruned desktop authorization.
 
 - Flywat reports whether the Windows console is available and separates the saved desktop policy from confirmed workstation opt-in. Device Activity records confirmed prompt declines and timeouts.

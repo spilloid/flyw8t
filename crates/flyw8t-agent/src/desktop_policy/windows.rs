@@ -65,19 +65,35 @@ pub(crate) fn desktop_authority(state: &Path, org: Uuid, device: Uuid) -> super:
             enrollment.organization_id == org && enrollment.device_id == device,
             "enrollment changed"
         );
-        let path = dir.join("desktop-grant-v1.json");
-        if !checked_marker(&path)? {
-            return Ok(DesktopAuthority::LegacySignedIn);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
-        let mut bytes = Vec::new();
-        file.take(1025).read_to_end(&mut bytes)?;
-        DesktopAuthority::from_record(&bytes, org, device)
+        read_pin_at(&dir, org, device)
     };
     read().unwrap_or(DesktopAuthority::Unavailable)
+}
+
+fn read_pin_at(dir: &Path, org: Uuid, device: Uuid) -> Result<super::DesktopAuthority> {
+    use super::DesktopAuthority;
+    let path = dir.join("desktop-grant-v1.json");
+    if !checked_marker(&path)? {
+        return Ok(DesktopAuthority::LegacySignedIn);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.take(1025).read_to_end(&mut bytes)?;
+    DesktopAuthority::from_record(&bytes, org, device)
+}
+
+pub fn desktop_signing_status(state: &Path) -> Result<Option<String>> {
+    let (_, enrollment) = protected_enrollment(state)?;
+    match desktop_authority(state, enrollment.organization_id, enrollment.device_id) {
+        super::DesktopAuthority::Pinned(key) => {
+            Ok(Some(flyw8t_protocol::desktop::signer_capability(&key)))
+        }
+        super::DesktopAuthority::LegacySignedIn => Ok(None),
+        super::DesktopAuthority::Unavailable => anyhow::bail!("desktop signing key unavailable"),
+    }
 }
 
 fn checked_marker(path: &Path) -> Result<bool> {
@@ -170,6 +186,38 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         assert!(configure_local_opt_in(temp.path(), true).is_err());
         assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an elevated Windows x64 test account and NTFS"]
+    fn private_pin_is_enrollment_bound_and_never_enables_consent() {
+        use crate::winsec::{create_dir, Created, PRIVATE};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("private");
+        assert_eq!(create_dir(&state, PRIVATE).unwrap(), Created::New);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes();
+        let path = state.join("desktop-grant-v1.json");
+        let e = enrollment();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "organization_id": e.organization_id,
+            "device_id": e.device_id,
+            "public_key": STANDARD.encode(key),
+        }))
+        .unwrap();
+        assert!(publish_private_file_once(&path, &bytes).unwrap());
+        check_private_file(&path).unwrap();
+        assert!(
+            read_pin_at(&state, e.organization_id, e.device_id).unwrap()
+                == super::super::DesktopAuthority::Pinned(key)
+        );
+        assert!(read_pin_at(&state, e.organization_id, Uuid::new_v4()).is_err());
+        assert!(read_pin_at(&state, Uuid::new_v4(), e.device_id).is_err());
+        fs::write(&path, b"invalid").unwrap();
+        assert!(read_pin_at(&state, e.organization_id, e.device_id).is_err());
+        assert_eq!(read_at(&state, e).unwrap(), LocalOptIn::Disabled);
     }
 
     #[test]
