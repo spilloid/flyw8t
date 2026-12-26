@@ -257,7 +257,23 @@ impl Agent {
         let native = crate::desktop_live::available(&self.cfg);
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         let native = false;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let authority = self
+            .cfg
+            .enrollment_scope
+            .as_ref()
+            .filter(|_| native)
+            .map(|scope| {
+                crate::desktop_policy::desktop_authority(
+                    &self.cfg.state_dir,
+                    scope.organization_id,
+                    self.device_id,
+                )
+            })
+            .unwrap_or(crate::desktop_policy::DesktopAuthority::Unavailable);
         if native {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            authority.advertise(&mut capabilities);
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_LIVE.to_string());
             capabilities.push(flyw8t_protocol::desktop::CAP_CONSOLE_STATE.to_string());
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_PROMPT_OUTCOME.to_string());
@@ -349,8 +365,13 @@ impl Agent {
         #[cfg(all(windows, test, feature = "desktop-pilot"))]
         let mut preview: Option<crate::winlogon_probe::Preview> = None;
         #[cfg(all(windows, target_arch = "x86_64"))]
-        let mut desktop =
-            crate::desktop_live::Desktop::new(&self.cfg, self.device_id, organization_id, native);
+        let mut desktop = crate::desktop_live::Desktop::new(
+            &self.cfg,
+            self.device_id,
+            organization_id,
+            native,
+            authority,
+        );
         let mut last_heard = Instant::now();
         // Observations belong only to this socket. A stalled check must not hold
         // up heartbeats or build a queue, including across a reconnect.

@@ -93,6 +93,8 @@ pub enum ServerMsg {
     DesktopOpen {
         grant: Box<crate::desktop::ConsentGrant>,
         technician: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
     },
     DesktopKeepAlive {
         binding: crate::desktop::Binding,

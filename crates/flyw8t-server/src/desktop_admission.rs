@@ -93,7 +93,7 @@ impl Requests {
             (
                 Phase::Ticket,
                 20,
-                Json(json!({"ticket":id})).into_response(),
+                Json(json!({"ticket":id,"target":request.target})).into_response(),
             )
         } else {
             let next = format!(
@@ -206,6 +206,22 @@ pub(crate) fn resolve(
     })
 }
 
+/// Require agreement in both directions. A server with a key never falls back
+/// to unsigned opens. A pinned endpoint must advertise the matching key ID.
+pub(crate) fn check_signer(
+    state: &Shared,
+    device: Uuid,
+    connection: Uuid,
+) -> Result<(), &'static str> {
+    let supports = |cap| state.registry.has_capability(device, connection, cap);
+    let pinned = supports(flyw8t_protocol::desktop::CAP_SIGNED_DESKTOP);
+    match &state.config.desktop_signer {
+        Some(key) if pinned && supports(&key.capability()) => Ok(()),
+        None if !pinned => Ok(()),
+        _ => Err("Desktop authorization is unavailable. Check the server signing key and this enrollment’s desktop key."),
+    }
+}
+
 pub(crate) const WAITING: &str =
     "Waiting for a compatible Windows agent to apply the desktop policy.";
 
@@ -272,6 +288,7 @@ async fn check(
             .registry
             .desktop_status(device)
             .ok_or_else(|| AppError::Conflict(WAITING.into()))?;
+        check_signer(state, device, connection).map_err(|msg| AppError::Conflict(msg.into()))?;
         let consent = resolve(p, policy, &status).map_err(|msg| AppError::Conflict(msg.into()))?;
         if !state
             .registry

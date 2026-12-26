@@ -20,6 +20,25 @@ pub enum PhysicalDesktop {
     SignedIn,
 }
 
+/// Capability values fit the gateway's 64-character limit. Only a public
+/// fingerprint travels here. The verification key always comes from local state.
+pub const CAP_SIGNED_DESKTOP: &str = "desktop.grant.v1";
+
+pub fn signer_capability(public: &[u8]) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let hash = ring::digest::digest(&ring::digest::SHA256, public);
+    format!(
+        "{CAP_SIGNED_DESKTOP}.{}",
+        URL_SAFE_NO_PAD.encode(hash.as_ref())
+    )
+}
+
+/// Sign the exact typed authorization and the identity shown on the local
+/// notice. A fresh endpoint target is scoped to one enrollment connection.
+pub fn grant_message(grant: &ConsentGrant, technician: &str) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&("flyw8t/desktop/open/v1", grant, technician))
+}
+
 /// The binding from the original grant. The desktop incarnation is opaque
 /// outside the endpoint. The peer fingerprint identifies the authorized viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

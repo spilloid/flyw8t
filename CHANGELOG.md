@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Desktop Reconnect and renewal retain the selected Windows logon. A replacement session requires a fresh request. The enrolled signed-in relay supports [independently pinned desktop grants](docs/agent-protocol.md#signed-desktop-opens). Windows sign-in control remains unavailable.
+
 - Device Activity distinguishes an explicit native desktop denial and a displayed prompt timeout when a capable agent confirms the event. Older ambiguous events and lost observation remain unknown.
 
 - MCP clients with scoped read access can inspect device status, latest inventory observations, recent jobs and individual outcome evidence with [three read tools](docs/mcp.md#inspect-a-device-and-recent-work).

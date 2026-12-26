@@ -1150,3 +1150,81 @@ async fn console_observation_does_not_authorize_a_desktop() {
     assert!(page.body.contains(r#"data-available="false""#));
     server.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn desktop_key_mismatch_never_creates_an_unsigned_fallback() {
+    use flyw8t_agent::desktop_policy::DesktopAuthority;
+    use ring::signature::Ed25519KeyPair;
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    file.write_all(private.as_ref()).unwrap();
+    let signer = flyw8t_server::config::DesktopSigner::load(file.path()).unwrap();
+    drop(file);
+    for configured in [None, Some(signer)] {
+        let mut config = common::test_config(&common::fresh_database().await);
+        let signing = configured.is_some();
+        config.desktop_signer = configured;
+        let server = common::start(config).await;
+        let (admin, _, endpoint) = enrolled(&server).await;
+        let device = endpoint.device_id;
+        sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+            .bind(device)
+            .execute(&server.state.db)
+            .await
+            .unwrap();
+        let path = format!("/api/devices/{device}/desktop");
+        for authority in [
+            DesktopAuthority::Pinned([4; 32]),
+            DesktopAuthority::Unavailable,
+            DesktopAuthority::LegacySignedIn,
+        ] {
+            if !signing && authority == DesktopAuthority::LegacySignedIn {
+                continue;
+            }
+            let mut caps = vec![CAP_DESKTOP_LIVE.into(), CAP_DESKTOP_RECEIPTS.into()];
+            authority.advertise(&mut caps);
+            let (connection, mut agent) = register_with(&server, device, caps);
+            let target = Uuid::new_v4();
+            assert!(server.state.registry.apply_desktop_status(
+                device,
+                connection,
+                DesktopStatus {
+                    policy: AppliedPolicy {
+                        revision: 0,
+                        mode: ConsentMode::AskFirst
+                    },
+                    opted_in: true,
+                    targets: vec![target],
+                    console: None,
+                }
+            ));
+            let page = admin.get(&server, &format!("/devices/{device}")).await;
+            assert!(page.body.contains("Connected · live"));
+            assert!(page.body.contains("server signing key"));
+            assert!(page.body.contains(r#"data-available="false""#));
+            for control in [false, true] {
+                let response = admit(
+                    &server,
+                    &admin,
+                    &path,
+                    &server.state.config.public_url,
+                    control,
+                    Some(target),
+                    None,
+                )
+                .await;
+                assert_eq!(response.status, StatusCode::CONFLICT);
+                assert!(response.body.contains("server signing key"));
+            }
+            assert!(agent.try_recv().is_err());
+        }
+        let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM native_desktop_attempts")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 0);
+        server.stop().await;
+    }
+}

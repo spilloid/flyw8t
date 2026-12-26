@@ -229,7 +229,9 @@ async fn wait_for_connection(cdp: &mut Cdp, tab: &str, device_path: &str, contro
     .await;
 }
 
-async fn start_tls_server() -> (TestServer, String, String, String) {
+async fn start_tls_server(
+    signer: Option<flyw8t_server::config::DesktopSigner>,
+) -> (TestServer, String, String, String) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -248,6 +250,7 @@ async fn start_tls_server() -> (TestServer, String, String, String) {
     config.bind = format!("127.0.0.1:{port}").parse().unwrap();
     config.public_url = base.clone();
     config.tls = Some((cert_path, key_path));
+    config.desktop_signer = signer;
     let server = start(config).await;
     (server, base, cert_pem, spki_pin)
 }
@@ -326,7 +329,7 @@ async fn open_browser(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium and PostgreSQL"]
 async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
-    let (server, base, cert_pem, spki_pin) = start_tls_server().await;
+    let (server, base, cert_pem, spki_pin) = start_tls_server(None).await;
     let admin = server.admin().await;
     let (mut cdp, tab, mut child, _profile) = open_browser(&base, &spki_pin, &admin).await;
     cdp.call(Some(&tab), "WebAuthn.enable", json!({})).await;
@@ -513,7 +516,10 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
 
 // Exercise the same TLS connection and policy negotiation as the installed agent.
 // Only the observations and the synthetic H.264 picture originate in the fixture.
-struct Endpoint(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>);
+struct Endpoint(
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    flyw8t_agent::desktop_policy::DesktopAuthority,
+);
 impl Endpoint {
     async fn send(&mut self, msg: AgentMsg) {
         self.0
@@ -531,7 +537,13 @@ impl Endpoint {
         }
         None
     }
-    async fn handshake(cfg: &AgentConfig, device: Uuid, org: Uuid, target: Uuid) -> Self {
+    async fn handshake(
+        cfg: &AgentConfig,
+        device: Uuid,
+        org: Uuid,
+        target: Uuid,
+        authority: flyw8t_agent::desktop_policy::DesktopAuthority,
+    ) -> Self {
         let tls = flyw8t_agent::tls::client_config(cfg.ca_cert_pem.as_deref()).unwrap();
         let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
             cfg.ws_url().unwrap(),
@@ -541,7 +553,7 @@ impl Endpoint {
         )
         .await
         .unwrap();
-        let mut endpoint = Self(socket);
+        let mut endpoint = Self(socket, authority);
         let Some(ServerMsg::Challenge { nonce, .. }) = endpoint.recv().await else {
             panic!("missing challenge")
         };
@@ -556,12 +568,16 @@ impl Endpoint {
                 )),
                 agent_version: "desktop-fixture".into(),
                 physical_console_check: false,
-                capabilities: vec![
-                    CAP_DESKTOP_LIVE.into(),
-                    CAP_DESKTOP_RECEIPTS.into(),
-                    CAP_CONSOLE_STATE.into(),
-                    CAP_DESKTOP_PROMPT_OUTCOME.into(),
-                ],
+                capabilities: {
+                    let mut caps = vec![
+                        CAP_DESKTOP_LIVE.into(),
+                        CAP_DESKTOP_RECEIPTS.into(),
+                        CAP_CONSOLE_STATE.into(),
+                        CAP_DESKTOP_PROMPT_OUTCOME.into(),
+                    ];
+                    authority.advertise(&mut caps);
+                    caps
+                },
             })
             .await;
         assert!(
@@ -617,7 +633,18 @@ impl Endpoint {
 async fn next_grant(endpoint: &mut Endpoint) -> ConsentGrant {
     tokio::time::timeout(WAIT, async {
         while let Some(message) = endpoint.recv().await {
-            if let ServerMsg::DesktopOpen { grant, .. } = message {
+            if let ServerMsg::DesktopOpen {
+                grant,
+                technician,
+                signature,
+            } = message
+            {
+                assert!(
+                    endpoint
+                        .1
+                        .verifies(&grant, &technician, signature.as_deref()),
+                    "the endpoint must verify the live signed grant"
+                );
                 return *grant;
             }
         }
@@ -774,7 +801,18 @@ async fn approve_and_render(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium with H.264 WebCodecs and PostgreSQL"]
 async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
-    let (server, base, cert_pem, spki_pin) = start_tls_server().await;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+    let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+    let authority = flyw8t_agent::desktop_policy::DesktopAuthority::Pinned(
+        key.public_key().as_ref().try_into().unwrap(),
+    );
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(private.as_ref()).unwrap();
+    let signer = flyw8t_server::config::DesktopSigner::load(file.path()).unwrap();
+    drop(file);
+    let (server, base, cert_pem, spki_pin) = start_tls_server(Some(signer)).await;
     let admin = server.admin_sudo().await;
     let org = admin
         .create_org(&server, "Enrolled desktop browser relay")
@@ -803,9 +841,12 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
 
     let target = Uuid::new_v4();
     let cfg = AgentConfig::load(dir.path()).unwrap();
-    let mut endpoint = tokio::time::timeout(WAIT, Endpoint::handshake(&cfg, device, org, target))
-        .await
-        .unwrap();
+    let mut endpoint = tokio::time::timeout(
+        WAIT,
+        Endpoint::handshake(&cfg, device, org, target, authority),
+    )
+    .await
+    .unwrap();
     let (mut cdp, tab, mut child, _profile) = open_browser(&base, &spki_pin, &admin).await;
     let device_path = format!("/devices/{device}");
     navigate(&mut cdp, &tab, &format!("{base}{device_path}")).await;
@@ -1018,6 +1059,63 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         .await;
     cleared(&mut cdp, &tab, "stopped the session").await;
 
+    // The same enrolled device can now have a different Windows logon.
+    // Reconnect must never silently select it even when it is the only choice.
+    let target = Uuid::new_v4();
+    endpoint
+        .send(AgentMsg::DesktopStatus {
+            status: DesktopStatus {
+                policy: reconnect.policy,
+                opted_in: false,
+                targets: vec![target],
+                console: Some(ConsoleState::Unlocked),
+            },
+        })
+        .await;
+    // Ordered heartbeat response proves the gateway has processed the change.
+    endpoint
+        .send(AgentMsg::Heartbeat {
+            agent_version: "desktop-fixture".into(),
+            uptime_secs: 8,
+            running_jobs: 0,
+        })
+        .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match endpoint.recv().await {
+                Some(ServerMsg::DesktopPolicy { .. }) => break,
+                Some(_) => (),
+                None => panic!("lost endpoint"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let sockets = "sessionStorage.getItem('openedDesktopSockets')";
+    let before = cdp.eval(&tab, sockets).await;
+    let attempts = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM native_desktop_attempts WHERE device_id = $1",
+        )
+        .bind(device)
+        .fetch_one(&server.state.db)
+    };
+    let count = attempts().await.unwrap();
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
+    cdp.wait_for(
+        &tab,
+        "reconnect stopped or requested approval",
+        "['error','waiting'].includes(document.querySelector('#desktop-alpha').dataset.state)",
+        WAIT,
+    )
+    .await;
+    assert_eq!(
+        cdp.eval(&tab, sockets).await,
+        before,
+        "Reconnect crossed into a replacement desktop"
+    );
+    cleared(&mut cdp, &tab, "expired or changed").await;
+    assert_eq!(attempts().await.unwrap(), count);
     press(&mut cdp, &tab, "#desktop-alpha-view").await;
     let view = next_grant(&mut endpoint).await;
     assert_eq!(view.binding.desktop_incarnation, target);

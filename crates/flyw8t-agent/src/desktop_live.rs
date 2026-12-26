@@ -2,8 +2,9 @@
 //! capture or input itself. Its signed-in participant owns all desktop resources.
 use crate::config::AgentConfig;
 use crate::desktop_policy::{
-    read_local_opt_in, ConsentAttempt, ConsentTracker, Current, LocalConsentUi, LocalDecision,
-    LocalDesktop, LocalOptIn, LocalUiEvent, SignedInConsole, State,
+    desktop_authority, read_local_opt_in, ConsentAttempt, ConsentTracker, Current,
+    DesktopAuthority, LocalConsentUi, LocalDecision, LocalDesktop, LocalOptIn, LocalUiEvent,
+    SignedInConsole, State,
 };
 use flyw8t_protocol::desktop::{
     AppliedPolicy, Binding, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
@@ -36,6 +37,7 @@ pub(crate) struct Desktop {
     console: Option<(SignedInConsole, Uuid)>,
     report_console: bool,
     last_opt_in: Option<LocalOptIn>,
+    authority: DesktopAuthority,
     tracker: ConsentTracker,
     session: Option<Live>,
     tick: Interval,
@@ -48,6 +50,7 @@ impl Desktop {
         device: Uuid,
         organization: Option<Uuid>,
         enabled: bool,
+        authority: DesktopAuthority,
     ) -> Self {
         let org = organization.filter(|o| {
             enabled
@@ -66,6 +69,7 @@ impl Desktop {
             console: None,
             report_console: false,
             last_opt_in: None,
+            authority,
             tracker: ConsentTracker::default(),
             session: None,
             tick,
@@ -95,7 +99,13 @@ impl Desktop {
     }
     fn refresh(&mut self) -> Option<AgentMsg> {
         let policy = self.policy?;
-        let observed = SignedInConsole::observe().ok();
+        // A change requires a new connection and capability negotiation.
+        if !self.authority_current() {
+            self.authority = DesktopAuthority::Unavailable;
+        }
+        let observed = (self.authority != DesktopAuthority::Unavailable)
+            .then(SignedInConsole::observe)
+            .and_then(Result::ok);
         let opt_in = read_local_opt_in(&self.dir, self.org?, self.device);
         // A new opt-in generation invalidates tickets even after a fast off/on cycle.
         if self.last_opt_in.replace(opt_in) != Some(opt_in)
@@ -121,9 +131,22 @@ impl Desktop {
         self.status = Some(status.clone());
         Some(AgentMsg::DesktopStatus { status })
     }
-    fn open(&mut self, grant: ConsentGrant, technician: String) -> Option<Live> {
+    fn authority_current(&self) -> bool {
+        self.authority != DesktopAuthority::Unavailable
+            && self
+                .org
+                .is_some_and(|org| desktop_authority(&self.dir, org, self.device) == self.authority)
+    }
+
+    fn open(
+        &mut self,
+        grant: ConsentGrant,
+        technician: String,
+        signature: Option<&str>,
+    ) -> Option<Live> {
         let current = self.current()?;
         if self.session.is_some()
+            || !self.authority_current()
             || self.last_opt_in != Some(current.local_opt_in)
             || grant.binding.desktop != PhysicalDesktop::SignedIn
             || grant.binding.attempt_id.is_nil()
@@ -135,7 +158,10 @@ impl Desktop {
         {
             return None;
         }
-        let attempt = self.tracker.begin(grant, current).ok()?;
+        let attempt = self
+            .tracker
+            .admit(self.authority, grant, &technician, signature, current)
+            .ok()?;
         let ui = LocalConsentUi::launch(
             &self.console.as_ref()?.0,
             technician,
@@ -176,9 +202,13 @@ impl Desktop {
                 }
                 self.refresh()
             }
-            ServerMsg::DesktopOpen { grant, technician } => {
+            ServerMsg::DesktopOpen {
+                grant,
+                technician,
+                signature,
+            } => {
                 let binding = grant.binding;
-                if let Some(session) = self.open(*grant, technician) {
+                if let Some(session) = self.open(*grant, technician, signature.as_deref()) {
                     self.session = Some(session);
                     None
                 } else {
@@ -218,6 +248,9 @@ impl Desktop {
     }
     fn check(&mut self) -> Option<AgentMsg> {
         self.session.as_ref()?;
+        if !self.authority_current() {
+            return self.stop(EndReason::Revoked);
+        }
         let current = self.current()?;
         let s = self.session.as_mut()?;
         if s.last.elapsed() > Duration::from_secs(4) {

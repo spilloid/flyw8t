@@ -125,7 +125,19 @@ pub(crate) async fn run(
         ended(&mut ws, reason).await;
         return;
     }
+    let Ok(signature) = live
+        .state
+        .config
+        .desktop_signer
+        .as_ref()
+        .map(|key| key.sign(&grant, &live.viewer.email))
+        .transpose()
+    else {
+        ended(&mut ws, "unavailable").await;
+        return;
+    };
     let open = ServerMsg::DesktopOpen {
+        signature,
         grant: Box::new(grant),
         technician: live.viewer.email.clone(),
     };

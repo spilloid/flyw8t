@@ -1,5 +1,11 @@
 # Development process log
 
+## 2026-12-26 · #57 desktop grants and session replacement
+
+Local review of the installed Windows service, admission route, relay, participant and browser. The optional signer binds the visible technician and the grant. The signed-in participant retains its ordinary-desktop guard. The viewer previously dropped its selected target on Reconnect. A replacement on the same connection produced a third socket. Binding reconnect and renewal to the earlier target kept the count at two with no extra database attempt. A new selection succeeded.
+
+The [acceptance matrix](desktop-acceptance.md#windows-console-feasibility-and-evidence) separates Windows limitations, provider work and physical trials. Linux workspace Clippy, formatting, Windows x64 GNU build and agent Clippy passed on 10t7. The compiled parity gate passed against the pre-sprint inventory plus the desktop changes, with existing gaps unchanged. The separate job-management edits were excluded. The installed guest, production key provisioning, independent review, sign-in interaction and signed physical acceptance remain pending. No deployment or release.
+
 ## 2026-12-26 · Parity gate verification
 
 The initial inventory in `f8e195c` and the working contract were compared using disposable Git history on 10t7. The pre-inventory bootstrap and trusted comparator accepted the three bounded read closures. Committing a counterfeit missing job operation into the candidate inventory failed with `new MCP debt jobs.counterfeit`. Restoring the candidate passed. The checked-in negative tests also exercise unmapped actions, changed exceptions, role visibility, schema drift, denial evidence and retirement. The gate now reconciles successful runtime calls with every discovered tool and requires the browser and native-boundary assertions to finish. A 41-job fixture returned precisely the newest 40 with truncation disclosed.

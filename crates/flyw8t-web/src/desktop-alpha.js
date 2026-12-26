@@ -53,6 +53,9 @@
   const physicalCodePattern = /^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|F(?:[1-9]|1[0-2]))$/;
   let session;
   let lastRequestedControl;
+  // Reconnect and renewal continue the selected Windows logon only.
+  // Explicit Request control or View only starts a fresh selection.
+  let lastTarget;
   let needsReauthentication = false;
   const endMessages = new Map([
     ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
@@ -297,7 +300,11 @@
     });
     const result = await response.json().catch(() => ({}));
     if (session !== active) return;
-    if (response.ok && typeof result.ticket === "string") return result.ticket;
+    if (response.ok && typeof result.ticket === "string" && typeof result.target === "string"
+      && (!target || target === result.target)) {
+      lastTarget = result.target;
+      return result.ticket;
+    }
     if (response.status === 428 && !resume
       && typeof result.resume === "string" && typeof result.next === "string") {
       const next = new URL(result.next, location.href);
@@ -368,6 +375,7 @@
     window.clearTimeout(refresh);
     clearCanvas();
     lastRequestedControl = requestedControl;
+    lastTarget = options.target;
     needsReauthentication = false;
     const active = {
       requestedControl,
@@ -453,14 +461,16 @@
 
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
-  reconnect.addEventListener("click", () => connect(lastRequestedControl));
-  reauthenticate.addEventListener("click", () => connect(lastRequestedControl));
+  const resumeTarget = () => connect(lastRequestedControl, { target: lastTarget });
+  reconnect.addEventListener("click", resumeTarget);
+  reauthenticate.addEventListener("click", resumeTarget);
   targetForm.addEventListener("submit", event => {
     event.preventDefault();
     if (!session || targetForm.hidden || !targetSelect.value) return;
     targetForm.hidden = true;
     close.focus();
-    void open(session, { target: targetSelect.value });
+    lastTarget = targetSelect.value;
+    void open(session, { target: lastTarget });
   });
   close.addEventListener("click", () => {
     if (session) finish(session, "closed", "Desktop session closed.", true);
