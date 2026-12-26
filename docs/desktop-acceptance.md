@@ -12,6 +12,12 @@ See the [pinned reference comparison and implementation order](research/windows-
 
 **Evidence limits.** A measured rectangle cannot prove the notice appeared on the interactive desktop. No actual participant, held input, new installed agent, human consent or Windows authentication was exercised here. The current provider still refuses a locked or signed-out console. The authorized alpha server deployment does not distribute an agent, provision a signer or enroll an endpoint.
 
+## Hosted Flywat alpha · 2026-12-26 UTC
+
+The server and viewer port [e75e116](https://github.com/spilloid/flyw8t/commit/e75e116c7c1ee3618f654e035d9d70ef523d7db6) retained the alpha migrations, delivery workflow and existing enrollment command. The [image checks](https://github.com/spilloid/flyw8t/actions/runs/51962166536) passed. The [promotion](https://github.com/spilloid/HomeLab_ac/actions/runs/51963162321) verified provenance and [pinned the image](https://github.com/spilloid/HomeLab_ac/commit/1a7c9b35790a4f106dfa0effd3c6d4fffe3267b7). Flux applied that commit. The ready pod reported the verified digest `sha256:fdca1e90846b76abdb6945c6bb2fa793aec0610cf50469081180608b57e9420f` with zero restarts. At 14:46 UTC HTTPS readiness returned 200 with build `alpha-e75e116c7c1ee3618f654e035d9d70ef523d7db6-1`. The served viewer matched the committed SHA-256 `4ecaaae8ed9e78fc3ecd353234ee6c194611f0f6db8e2ec5a6241d68fcb2fea3`. Unauthenticated devices returned 303, login returned 200 and stable readiness stayed at 200.
+
+The new pod recorded the existing canary agent reconnect. This verifies management connectivity only. The Flywat desktop grant signer remains unconfigured. We left endpoint pins and installed agents unchanged. No temporary authorization, authenticated hosted desktop session, live consent or interactive Windows sign-in was exercised. The physical gates below still apply.
+
 ## Windows console feasibility and evidence
 
 **2026-12-26 UTC · #57 open.** The installed agent cannot complete the reboot-to-desktop story. The first missing capability is a supervised Windows participant that can present a trusted notice and a working local Stop at sign-in, provide continuous video and accept authorized control there. The installed service still refuses this desktop. No Windows security settings, guest accounts, enrolled services, RDP settings or hosted deployments changed in this round.

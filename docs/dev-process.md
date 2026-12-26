@@ -1,5 +1,9 @@
 # Development process log
 
+## 2026-12-26 · #57 Flywat deployment
+
+Ported the scoped desktop commits to the existing alpha lineage. A fleet regression exposed a missing alpha enrollment command. Corrected it and checked all 18 fleet cases with fresh sources and the enrolled Chromium scenario again. The alpha workspace and Windows agent passed strict Clippy. The [deployment record](desktop-acceptance.md#hosted-flywat-alpha--2026-12-26-utc) includes hosted CI, provenance, the running digest and limits. No ARC listener was available. The assigned hosted jobs ran on GitHub. The [architecture review](research/windows-console-continuity.md) covers the five lifetimes and the ordered gaps. Implementation and review were same-family.
+
 ## 2026-12-26 · #57 independent expiry and recovery
 
 Reviewed the preserved desktop patch at `83cc36e` separately from unrelated job edits. On 10t7 the isolated original desktop patch passed 489 default workspace checks with the UI and compiled parity cases run separately. Workspace and Windows GNU agent Clippy passed. Independent same-family review found the signed label could be shortened, queued input could exceed grant expiry and a delayed socket write could renew a stalled relay. The participant now measures the full notice, rejects altered names and limits queued work by UTC and elapsed time. The relay checks proof and time around asynchronous writes. A busy video stream shares selection with Stop and input.

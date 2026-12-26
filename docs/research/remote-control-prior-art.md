@@ -1,5 +1,7 @@
 # Remote control: what others publish about how they do it
 
+For #57, use the [pinned RustDesk source comparison and Windows plan](windows-console-continuity.md). The survey below records earlier proposals. The current enrolled relay terminates media at the server and direct and forced TURN remain acceptance gates.
+
 **Date:** 2026-11-07 · **For:** the `flyw8t-desktop` engine (ADR-0012 next step) and the agent's desktop component (ADR-0013)
 
 We looked at ScreenConnect, NinjaOne Remote and Splashtop (closed source; they publish little about mechanics), plus MeshCentral and RustDesk (open source; MeshCentral publishes a real design document). Vendor statements are their claims, not verified. "Community" means forum posts, not documentation.

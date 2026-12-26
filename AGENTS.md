@@ -1,5 +1,7 @@
 # Flyw8t engineering convention
 
+Treat a push to `alpha/flywat` as a deployment request for [Flywat](https://flywat.spillerstech.us). Require explicit deployment authorization. Keep the alpha lineage, migrations, parity checks and image provenance intact. Verify the running build ID and digest after promotion. Release publication requires separate authorization.
+
 **MCP parity is a release invariant.** New or changed technician and administrator workflows ship with equivalent typed MCP behavior, discovery and call tests in the same change. Both interfaces share domain operations, authorization, tenant boundaries, validation, consent, audit and outcome semantics. Every intentional human step is explicit. Every existing gap is visible. CI rejects unaccounted changes and regressions.
 
 Use the [canonical parity contract](docs/mcp-parity.md). Define the operation, allowed caller, expected result, failure and recovery. Exercise real protocol discovery and calls through the built adapter. Independently inspect the resulting state or receipt and add regression coverage. Preserve existing exclusions and require separate review for new human boundaries.
