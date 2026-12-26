@@ -33,13 +33,18 @@ async fn configured_products_are_plain_links_in_the_frame_of_every_page() {
             assert_eq!(page.status, StatusCode::OK, "{path}");
         }
         assert!(page.body.contains(">Products<"), "{path}");
-        assert!(
-            page.body.contains(
-                r#"<a href="https://desk.example.com/" rel="noopener noreferrer" class="family">AnchorDesk</a>"#
-            ),
-            "{path}: {}",
-            page.body
-        );
+        // Check the link and its accessible name independently of sidebar layout and icons.
+        let link = page
+            .body
+            .split("<a ")
+            .skip(1)
+            .filter_map(|part| part.split_once("</a>"))
+            .map(|(link, _)| link)
+            .find(|link| link.contains(r#"href="https://desk.example.com/""#))
+            .unwrap_or_else(|| panic!("missing product link on {path}"));
+        assert!(link.contains(r#"rel="noopener noreferrer""#), "{path}");
+        assert!(link.contains(r#"aria-label="AnchorDesk""#), "{path}");
+        assert!(link.contains(">AnchorDesk<"), "{path}");
         // A label is text and an address is an attribute: neither becomes markup.
         assert!(page.body.contains("Port&lt;Glass&gt;"), "{path}");
         assert!(
