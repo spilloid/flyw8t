@@ -26,11 +26,18 @@ import Foundation
         var lease = Lease(now: start)
         precondition(!lease.active(now: start + .seconds(15)))
         precondition(!lease.acknowledge(remaining: 3000, now: start + .seconds(16)))
-        precondition(lease.acknowledge(remaining: 900_000, now: start + .seconds(5)))
-        precondition(lease.deadline == start + .seconds(900))
+        precondition(lease.acknowledge(remaining: 7_200_000, now: start + .seconds(5)))
+        precondition(lease.deadline == start + .seconds(7200))
         precondition(lease.acknowledge(remaining: 2000, now: start + .seconds(6)))
-        precondition(lease.acknowledge(remaining: 900_000, now: start + .seconds(7)))
+        precondition(lease.acknowledge(remaining: 7_200_000, now: start + .seconds(7)))
         precondition(!lease.active(now: start + .seconds(8)))
+        var full = Lease(now: start)
+        for second in stride(from: 4, to: 7200, by: 4) {
+            precondition(full.acknowledge(remaining: 7_200_000, now: start + .seconds(second)))
+        }
+        precondition(full.active(now: start + .seconds(7199)))
+        precondition(!full.active(now: start + .seconds(7200)))
+        precondition(!full.acknowledge(remaining: 1, now: start + .seconds(7200)))
         print("Invitation, video, comparison code, watchdog and deadline checks passed.")
     }
 }

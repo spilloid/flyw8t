@@ -39,7 +39,7 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/ios" CODE_SIGNING_ALLOWED=NO build
           app="$RUNNER_TEMP/ios/Build/Products/Release-iphoneos/Flywat.app"
           extension="$app/PlugIns/Broadcast.appex"
-          lipo -verify_arch arm64 "$app/Flywat"
-          lipo -verify_arch arm64 "$extension/Broadcast"
+          lipo "$app/Flywat" -verify_arch arm64
+          lipo "$extension/Broadcast" -verify_arch arm64
           test -e "$app/Frameworks/WebRTC.framework/WebRTC"
           test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$extension/Info.plist")" = com.apple.broadcast-services-upload

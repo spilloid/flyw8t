@@ -43,14 +43,14 @@ struct Lease {
     private(set) var deadline: ContinuousClock.Instant
     private var heartbeat: ContinuousClock.Instant
     init(now: ContinuousClock.Instant = .now) {
-        deadline = now + .seconds(900)
+        deadline = now + .seconds(7200)
         heartbeat = now
     }
     mutating func acknowledge(remaining: Int?, now: ContinuousClock.Instant = .now) -> Bool {
         guard active(now: now) else { return false }
         heartbeat = now
         if let remaining {
-            guard (1...900_000).contains(remaining) else { return false }
+            guard (1...7_200_000).contains(remaining) else { return false }
             deadline = min(deadline, now + .milliseconds(remaining))
         }
         return true

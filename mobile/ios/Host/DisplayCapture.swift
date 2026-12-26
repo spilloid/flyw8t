@@ -1,7 +1,6 @@
 #if FLYWAT_CAPTUREKIT
 import ScreenCaptureKit
 import CoreMedia
-import CoreVideo
 import WebRTC
 
 /// iOS 27 runs full-display capture in the host's screen-capture background mode.
@@ -58,13 +57,10 @@ final class DisplayCapture: NSObject, SCContentSharingPickerObserver, SCStreamOu
                   ContinuousClock.now < self.expires else { return self.stop("Screen selection ended.") }
             let config = SCStreamConfiguration()
             config.capturesAudio = false
-            config.captureMicrophone = false
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
-            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            config.queueDepth = 3
+            // iOS controls the source format. Request only screen output.
             let capture = SCStream(filter: filter, configuration: config, delegate: self)
             self.stream = capture
-            Task { @MainActor in
+            Task { @MainActor [self] in
                 do {
                     try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
                     try await capture.startCapture()

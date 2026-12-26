@@ -51,7 +51,7 @@ been verified, open the installed app and use the nine-digit code.
    changing frame count on the receiving browser. Include mobile data with
    the browser on another network. Keep screen data and links out of reports.
 4. Repeat with new invitations for decline, cancellation, network loss,
-   technician End, local Stop, system stop and uninterrupted expiry.
+   technician End, local Stop, system stop and uninterrupted two-hour expiry.
    Check for a blank viewer and rejected reuse each time.
 
 The [ReplayKit extension](https://developer.apple.com/documentation/replaykit/rpbroadcastsamplehandler)

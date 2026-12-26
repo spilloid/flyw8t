@@ -32,13 +32,14 @@ private struct Support: View {
                 if let invitation = model.invitation {
                     Text(verbatim: invitation.technician).font(.title2.bold())
                     Text(verbatim: invitation.organization)
-                    Text("This person can see your screen for up to 15 minutes. They cannot control your phone. Notifications may be visible. Close anything private. Some protected screens may appear blank.")
+                    Text("This person can see your screen for up to two hours. They cannot control your phone. Notifications may be visible. Close anything private. Some protected screens may appear blank.")
                     Button("Share screen") { model.approve() }.buttonStyle(.borderedProminent)
                     Button("Decline", role: .cancel) { model.stop() }.buttonStyle(.bordered)
                 } else if model.waiting || model.progress != nil {
                     if let progress = model.progress {
                         Text(progress.message).font(.title2.bold())
-                        Text(String(format: "%d:%02d remaining", progress.seconds / 60, progress.seconds % 60))
+                        Text(String(format: "%d:%02d:%02d remaining", progress.seconds / 3600,
+                                    progress.seconds / 60 % 60, progress.seconds % 60))
                             .font(.title.monospacedDigit())
                         if let code = progress.code {
                             Text("Read this security code aloud. Stop if it does not match.")
