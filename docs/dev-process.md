@@ -1,5 +1,9 @@
 # Development process log
 
+## Flywat alpha promotion · 2026-12-26
+
+The alpha image workflow checks the server, adapter and compiled MCP browser workflow before publication. It uses the full parity runner when present. Each successful build records a GitHub provenance attestation against the image digest. Only the Flywat Dockerfile supplies the compile-time build ID returned on successful database readiness. The deployment controller must compare that ID to the intended build and verify the image digest separately. A ready response cannot prove Windows agent behavior.
+
 Method: corporate-strategy `standards/STD-001-adversarial-review.md`. The orchestrator writes the contract and tests, adjudicates every finding, and owns the final diff. Reviewers are consultants. A finding is accepted only after it is reproduced or confirmed by reading; a fix is accepted only after a test that would fail without it.
 
 Every round is logged here, including the ones that went badly.

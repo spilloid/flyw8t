@@ -3,6 +3,7 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
+ARG FLYWAT_BUILD_ID
 # .cargo/config.toml defaults to the Windows MSVC target (for the agent); the server image
 # is Linux, so the target is explicit.
 RUN cargo build --release --locked -p flyw8t-server --bin flyw8t-server --target x86_64-unknown-linux-gnu

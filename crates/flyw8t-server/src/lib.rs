@@ -623,12 +623,25 @@ async fn stylesheet() -> Response {
 /// Ready means the database answers; liveness (`/healthz`) means only that the process does.
 async fn readyz(State(state): State<Shared>) -> Response {
     match sqlx::query("SELECT 1").execute(&state.db).await {
-        Ok(_) => "ready".into_response(),
+        Ok(_) => ready_response(option_env!("FLYWAT_BUILD_ID")),
         Err(e) => {
             tracing::warn!(error = %e, "readiness check failed");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
         }
     }
+}
+
+fn ready_response(build: Option<&str>) -> Response {
+    let mut response = "ready".into_response();
+    if let Some(id) = build.filter(|id| !id.is_empty()) {
+        if let Ok(value) = HeaderValue::from_str(id) {
+            response.headers_mut().insert("x-flywat-build", value);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+    }
+    response
 }
 
 async fn metrics_handler(State(state): State<Shared>) -> Response {
@@ -974,6 +987,19 @@ fn canonical_origin(url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn flywat_build_identity_only_on_configured_ready_response() {
+        for build in [None, Some(""), Some("invalid\nvalue")] {
+            assert!(!ready_response(build)
+                .headers()
+                .contains_key("x-flywat-build"));
+        }
+        let response = ready_response(Some("alpha-test-1"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-flywat-build"], "alpha-test-1");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
 
     #[test]
     fn only_the_script_editor_gets_the_larger_body_limit() {
