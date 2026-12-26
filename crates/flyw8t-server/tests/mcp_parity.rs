@@ -484,7 +484,55 @@ async fn stdio_mcp_parity() {
     )
     .await;
     assert_eq!(job_count(&server).await, 3);
+    // Populate older, already-terminal history without dispatching work.
+    sqlx::query(
+        "INSERT INTO jobs
+         SELECT (jsonb_populate_record(j, jsonb_build_object(
+             'id', gen_random_uuid(), 'created_at', j.created_at - make_interval(mins => n)))).*
+         FROM jobs j, generate_series(1, 39) n WHERE j.id = $1",
+    )
+    .bind(diagnostic)
+    .execute(&server.state.db)
+    .await
+    .unwrap();
+    let history = success(
+        &mut readonly_client,
+        "device_jobs",
+        json!({"device_id":home.device_id}),
+    )
+    .await;
+    let recorded: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE device_id = $1 ORDER BY created_at DESC, id DESC",
+    )
+    .bind(home.device_id)
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(recorded.len(), 41);
+    assert_eq!(history["truncated"], true);
+    let received: Vec<Uuid> = history["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+        .collect();
+    assert_eq!(received, recorded[..40]);
 
+    // Compare executed, successful calls against every advertised tool.
+    // The participant-granted calls have their own browser fixture.
+    let browser_tools = contract["profiles"]["screenshot"].as_array().unwrap();
+    let expected: BTreeSet<_> = contract["tools"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|name| {
+            !browser_tools
+                .iter()
+                .any(|tool| tool.as_str() == Some(name.as_str()))
+        })
+        .cloned()
+        .collect();
+    let mut called = BTreeSet::new();
     for client in [
         admin_client,
         tech_client,
@@ -494,8 +542,12 @@ async fn stdio_mcp_parity() {
         support_client,
         default_client,
     ] {
+        called.extend(client.successful_calls.iter().cloned());
         client.stop().await;
     }
+    assert!(!expected.is_empty());
+    assert_eq!(called, expected, "missing successful stdio call");
+    println!("MCP device calls verified");
     stop.cancel();
     running.await.unwrap().unwrap();
     server.stop().await;

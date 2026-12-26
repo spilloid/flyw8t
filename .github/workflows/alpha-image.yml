@@ -29,7 +29,7 @@ jobs:
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER}/flyw8t-server:alpha-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          docker build -f deploy/compose/Dockerfile \
+          docker build -f deploy/compose/Dockerfile.flywat \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${version}" \

@@ -1,5 +1,13 @@
 # Development process log
 
+## 2026-12-26 · Parity gate verification
+
+The initial inventory in `f8e195c` and the working contract were compared using disposable Git history on 10t7. The pre-inventory bootstrap and trusted comparator accepted the three bounded read closures. Committing a counterfeit missing job operation into the candidate inventory failed with `new MCP debt jobs.counterfeit`. Restoring the candidate passed. The checked-in negative tests also exercise unmapped actions, changed exceptions, role visibility, schema drift, denial evidence and retirement. The gate now reconciles successful runtime calls with every discovered tool and requires the browser and native-boundary assertions to finish. A 41-job fixture returned precisely the newest 40 with truncation disclosed.
+
+The audit now separates missing test references from absent MCP execution. Fourteen operations lack a cited product test. The same-family review checked the alpha publisher against `f94d6dbb` and retained its dedicated server Dockerfile. Actionlint passed all four workflows. Remote execution, settings and publication were outside this run.
+
+On Linux the broad suite exposed a stale sidebar markup assertion. It now verifies the destination, rel, visible label and accessible name. A disposable database ran out of memory and was replaced with disk-backed storage. The next workspace run recorded 484 passes and a Chrome launch failure at the worker process limit. The complete six-test browser target passed serially. The separate UI capture passed and the Windows device, activity and consent views were inspected. Formatting, strict workspace and pilot browser Clippy, Windows GNU agent Clippy and the model with `PROPTEST_CASES=5000` passed. The installed Windows observer and new prompt still need VM verification.
+
 ## 2026-12-26 · Native consent receipt review
 
 Same-family review of the agent participant, live relay, durable transitions and permission checks. Two findings changed the implementation. A window close or old timer cannot attest a Deny click or displayed prompt expiry. Explicit outcomes now require a capability on the matching connection. A committed refusal could also leave its route busy during reconnect. The relay removes the attempt-owned registration before announcing closure. Rechecked the ordinary input desktop at the click, kept the original authorization deadline and tested legacy ambiguity, notice-only sessions, confirmed end and receipt isolation. See [runtime evidence and limitations](desktop-acceptance.md).

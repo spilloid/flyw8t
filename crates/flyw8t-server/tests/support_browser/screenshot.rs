@@ -239,5 +239,19 @@ pub(super) async fn after_end(mut mcp: Mcp, session_id: &str) {
         json!({"session_id":session_id,"state":"closed","screenshot_access":"unavailable"})
     );
     assert_no_image(&mcp.shot(session_id, Uuid::new_v4()).await);
+    let contract: Value =
+        serde_json::from_str(include_str!("../../../../docs/mcp-parity-contract.json")).unwrap();
+    let expected = contract["profiles"]["screenshot"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        mcp.successful_calls, expected,
+        "missing successful browser call"
+    );
     mcp.stop().await;
+    println!("MCP browser calls verified");
 }

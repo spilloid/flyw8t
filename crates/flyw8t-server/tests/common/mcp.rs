@@ -10,6 +10,7 @@ pub struct Mcp {
     child: Child,
     replies: Lines<BufReader<ChildStdout>>,
     id: u32,
+    pub successful_calls: std::collections::BTreeSet<String>,
 }
 
 impl Mcp {
@@ -65,6 +66,7 @@ impl Mcp {
             child,
             replies,
             id: 0,
+            successful_calls: Default::default(),
         }
     }
 
@@ -110,7 +112,11 @@ impl Mcp {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        let tool = params["name"].as_str().map(str::to_owned);
         let reply = self.rpc(method, params).await;
+        if method == "tools/call" && reply["result"]["isError"] == false {
+            self.successful_calls.insert(tool.expect("tool name"));
+        }
         assert!(
             reply["result"].is_object(),
             "missing tool result for {method}"

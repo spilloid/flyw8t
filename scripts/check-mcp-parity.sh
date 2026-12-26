@@ -24,7 +24,10 @@ check_one() {
   grep -Fq 'test result: ok. 1 passed' "$log"
 }
 check_one mcp_parity stdio_mcp_parity
+grep -Fq 'MCP device calls verified' "$log"
 check_one mcp_parity stdio_mcp_parity --features desktop-pilot
+grep -Fq 'MCP device calls verified' "$log"
 check_one support_browser two_browsers_pair_consent_and_share_a_tab
+grep -Fq 'MCP browser calls verified' "$log"
 check_one desktop_admission enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_socket
 grep -Fq 'MCP rejected all native desktop receipt IDs' "$log"

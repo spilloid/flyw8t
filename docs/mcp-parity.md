@@ -28,51 +28,51 @@ The design follows [AnchorDesk at 1f8640d](https://github.com/Spillers-Technolog
 
 ## Measured coverage
 
-Open includes Partial, Handoff and Missing. Unverified counts mapped operations without executable call evidence. Missing rows have no call. Human-required and Internal stay outside the executable denominator. A cited product test alone cannot establish MCP equivalence.
+Open includes Partial, Handoff and Missing. Unverified counts mapped operations without executable call evidence. Missing rows have no call. Human-required and Internal stay outside the executable denominator. No cited test counts rows without even a product test reference. Citations include review targets outside routine Linux CI. A citation alone cannot establish MCP equivalence or platform acceptance.
 
-| Area | Equivalent | Partial | Handoff | Missing | Human-required | Internal | Open | Unverified |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Account | 0 | 0 | 0 | 8 | 10 | 0 | 8 | 0 |
-| Administration | 0 | 0 | 0 | 15 | 0 | 0 | 15 | 0 |
-| Agent | 0 | 0 | 0 | 15 | 6 | 2 | 15 | 0 |
-| Approvals | 0 | 0 | 0 | 9 | 0 | 0 | 9 | 0 |
-| Audit | 0 | 0 | 0 | 2 | 0 | 0 | 2 | 0 |
-| Bulk work | 0 | 0 | 0 | 7 | 0 | 0 | 7 | 0 |
-| Desktop | 0 | 0 | 0 | 15 | 2 | 0 | 15 | 0 |
-| Desktop lab | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 |
-| Devices | 1 | 1 | 0 | 11 | 0 | 0 | 12 | 0 |
-| Diagnostics | 0 | 1 | 0 | 4 | 0 | 0 | 5 | 0 |
-| Directory | 0 | 0 | 0 | 5 | 0 | 0 | 5 | 0 |
-| Directory sync | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 |
-| Enrollment | 0 | 0 | 0 | 8 | 0 | 0 | 8 | 0 |
-| Fields | 0 | 0 | 0 | 9 | 0 | 0 | 9 | 0 |
-| Hosted | 0 | 0 | 0 | 5 | 0 | 5 | 5 | 0 |
-| Infrastructure | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 |
-| Jobs | 2 | 1 | 0 | 5 | 0 | 0 | 6 | 0 |
-| Native technician | 0 | 0 | 0 | 14 | 0 | 1 | 14 | 0 |
-| Network | 0 | 0 | 0 | 7 | 0 | 2 | 7 | 0 |
-| Offline signing | 0 | 0 | 0 | 8 | 7 | 0 | 8 | 0 |
-| Organizations | 0 | 0 | 0 | 7 | 0 | 0 | 7 | 0 |
-| Schedules | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 |
-| Scripts | 0 | 0 | 0 | 11 | 0 | 1 | 11 | 0 |
-| Support | 2 | 0 | 0 | 7 | 9 | 5 | 7 | 0 |
-| Terminal | 1 | 0 | 1 | 11 | 1 | 0 | 12 | 0 |
-| Updates | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 0 |
-| All | 6 | 3 | 1 | 194 | 35 | 41 | 198 | 0 |
+| Area | Equivalent | Partial | Handoff | Missing | Human-required | Internal | Open | Unverified | No cited test |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Account | 0 | 0 | 0 | 8 | 10 | 0 | 8 | 0 | 0 |
+| Administration | 0 | 0 | 0 | 15 | 0 | 0 | 15 | 0 | 0 |
+| Agent | 0 | 0 | 0 | 15 | 6 | 2 | 15 | 0 | 3 |
+| Approvals | 0 | 0 | 0 | 9 | 0 | 0 | 9 | 0 | 1 |
+| Audit | 0 | 0 | 0 | 2 | 0 | 0 | 2 | 0 | 0 |
+| Bulk work | 0 | 0 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
+| Desktop | 0 | 0 | 0 | 15 | 2 | 0 | 15 | 0 | 0 |
+| Desktop lab | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
+| Devices | 1 | 1 | 0 | 11 | 0 | 0 | 12 | 0 | 0 |
+| Diagnostics | 0 | 1 | 0 | 4 | 0 | 0 | 5 | 0 | 0 |
+| Directory | 0 | 0 | 0 | 5 | 0 | 0 | 5 | 0 | 0 |
+| Directory sync | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 |
+| Enrollment | 0 | 0 | 0 | 8 | 0 | 0 | 8 | 0 | 0 |
+| Fields | 0 | 0 | 0 | 9 | 0 | 0 | 9 | 0 | 0 |
+| Hosted | 0 | 0 | 0 | 5 | 0 | 5 | 5 | 0 | 0 |
+| Infrastructure | 0 | 0 | 0 | 0 | 0 | 12 | 0 | 0 | 7 |
+| Jobs | 2 | 1 | 0 | 5 | 0 | 0 | 6 | 0 | 0 |
+| Native technician | 0 | 0 | 0 | 14 | 0 | 1 | 14 | 0 | 2 |
+| Network | 0 | 0 | 0 | 7 | 0 | 2 | 7 | 0 | 0 |
+| Offline signing | 0 | 0 | 0 | 8 | 7 | 0 | 8 | 0 | 0 |
+| Organizations | 0 | 0 | 0 | 7 | 0 | 0 | 7 | 0 | 0 |
+| Schedules | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
+| Scripts | 0 | 0 | 0 | 11 | 0 | 1 | 11 | 0 | 1 |
+| Support | 2 | 0 | 0 | 7 | 9 | 5 | 7 | 0 | 0 |
+| Terminal | 1 | 0 | 1 | 11 | 1 | 0 | 12 | 0 | 0 |
+| Updates | 0 | 0 | 0 | 3 | 0 | 0 | 3 | 0 | 0 |
+| All | 6 | 3 | 1 | 194 | 35 | 41 | 198 | 0 | 14 |
 
-| Availability | Equivalent | Partial | Handoff | Missing | Human-required | Internal | Open | Unverified |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Hosted provisioning configured | 0 | 0 | 0 | 1 | 0 | 6 | 1 | 0 |
-| Hosted ticket integration | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 |
-| OIDC configured | 0 | 0 | 0 | 6 | 1 | 0 | 6 | 0 |
-| Offline signer CLI | 0 | 0 | 0 | 8 | 7 | 0 | 8 | 0 |
-| SCIM directory configured | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 |
-| Windows | 0 | 0 | 0 | 3 | 2 | 1 | 3 | 0 |
-| Windows technician application | 0 | 0 | 0 | 14 | 0 | 1 | 14 | 0 |
-| Windows x86_64 | 0 | 0 | 0 | 7 | 3 | 1 | 7 | 0 |
-| default | 6 | 3 | 1 | 147 | 22 | 18 | 151 | 0 |
-| desktop-pilot (lab) | 0 | 0 | 0 | 4 | 0 | 1 | 4 | 0 |
-| All | 6 | 3 | 1 | 194 | 35 | 41 | 198 | 0 |
+| Availability | Equivalent | Partial | Handoff | Missing | Human-required | Internal | Open | Unverified | No cited test |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Hosted provisioning configured | 0 | 0 | 0 | 1 | 0 | 6 | 1 | 0 | 0 |
+| Hosted ticket integration | 0 | 0 | 0 | 4 | 0 | 0 | 4 | 0 | 0 |
+| OIDC configured | 0 | 0 | 0 | 6 | 1 | 0 | 6 | 0 | 0 |
+| Offline signer CLI | 0 | 0 | 0 | 8 | 7 | 0 | 8 | 0 | 0 |
+| SCIM directory configured | 0 | 0 | 0 | 0 | 0 | 13 | 0 | 0 | 0 |
+| Windows | 0 | 0 | 0 | 3 | 2 | 1 | 3 | 0 | 1 |
+| Windows technician application | 0 | 0 | 0 | 14 | 0 | 1 | 14 | 0 | 2 |
+| Windows x86_64 | 0 | 0 | 0 | 7 | 3 | 1 | 7 | 0 | 0 |
+| default | 6 | 3 | 1 | 147 | 22 | 18 | 151 | 0 | 10 |
+| desktop-pilot (lab) | 0 | 0 | 0 | 4 | 0 | 1 | 4 | 0 | 1 |
+| All | 6 | 3 | 1 | 194 | 35 | 41 | 198 | 0 | 14 |
 
 ## Discovery profiles
 
@@ -87,9 +87,11 @@ Open includes Partial, Handoff and Missing. Unverified counts mapped operations 
 
 1. [jobs.cancel](../crates/flyw8t-server/src/jobs.rs) · No cancel call or follow-up separating request from confirmed termination. Require jobs:run and eligibility. Prove queued cancellation and racing completion separately.
 1. [jobs.output](../crates/flyw8t-server/src/api.rs) · No general raw output or full recorded result read. Define bounded redaction first. Compare return values with stored results, including omissions.
+1. [jobs.events](../crates/flyw8t-server/src/api.rs) · No general job event trail or dispatch history. Keep the job's organization scope. Reconcile ordered dispatch, start and terminal events with the journal.
 1. [diagnostics.system-info](../crates/flyw8t-server/src/api.rs) · No timeout override. Replay comparison does not bind changed timeout. Audit channel remains API. Bind replay to all normalized arguments. Exercise concurrent and conflicting requests and verify attribution.
 1. [diagnostics.catalog](../crates/flyw8t-server/src/api.rs) · No catalog discovery. Expose validated bounds and result contracts. Check all four definitions against the agent.
 1. [devices.list](../crates/flyw8t-server/src/api.rs) · Search only. No organization, connection, tag, attention, status, order or page controls. Reuse scoped search. Exercise filters, ordering and retrieval past the first page.
+1. [scripts.list](../crates/flyw8t-server/src/scripts.rs) · No script library search or eligibility summary. Add a scoped library read API. Check global and assigned libraries without exposing private inputs.
 1. [audit.list](../crates/flyw8t-server/src/web.rs) · No audit queries, filtering or pagination. Preserve audit visibility and redaction. Reconcile one receipt with the stored principal and decision.
 1. [desktop.outcome](../crates/flyw8t-server/src/desktop_receipts.rs) · No desktop lifecycle or receipt verification. Require scoped access and endpoint receipts. Distinguish confirmed decisions, termination and silence.
 
@@ -238,8 +240,8 @@ Open includes Partial, Handoff and Missing. Unverified counts mapped operations 
 | [devices.console-check](../crates/flyw8t-server/src/web.rs) · default | Admin or technician · scoped Windows device · No separate approval | — | **Missing** · Live Windows console report or explicit unconfirmed status · No fresh console observation through the enrolled connection | No MCP call · [physical_console_check_uses_the_enrolled_connection_and_audits_the_reply](../crates/flyw8t-server/tests/protocol.rs) |
 | [devices.detail](../crates/flyw8t-server/src/api.rs) · default | Admin, technician or read-only · scoped organizations · read on API · Device diagnostics profile opt-in | device_detail(device_id) | **Equivalent** · Device identity, bounded metadata, connection and latest inventory observation | Call tested · [stdio_mcp_parity](../crates/flyw8t-server/tests/mcp_parity.rs) · [device_and_job_read_workflow](../crates/flyw8t-server/tests/mcp_parity.rs) · [tenant_isolation_and_token_scopes](../crates/flyw8t-server/tests/e2e.rs) |
 | [devices.edit](../crates/flyw8t-server/src/devices.rs) · default | Admin or technician · scoped organizations · No separate approval | — | **Missing** · Saved name, notes, site and tags with device.update audit · No validated metadata and tag replacement or site reassignment | No MCP call · [a_device_can_be_named_tagged_annotated_and_sited](../crates/flyw8t-server/tests/devices.rs) |
-| [devices.favorite-add](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · browser profile · No separate approval | — | **Missing** · Locally persisted favorite IDs · No add favorite operation for a user profile | No MCP call |
-| [devices.favorite-remove](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · browser profile · No separate approval | — | **Missing** · Locally persisted favorite IDs · No remove favorite operation for a user profile | No MCP call |
+| [devices.favorite-add](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · browser profile · No separate approval | — | **Missing** · Locally persisted favorite IDs · No add favorite operation for a user profile | No MCP call · [console_renders_cleanly_everywhere](../crates/flyw8t-server/tests/ui_capture.rs) |
+| [devices.favorite-remove](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · browser profile · No separate approval | — | **Missing** · Locally persisted favorite IDs · No remove favorite operation for a user profile | No MCP call · [console_renders_cleanly_everywhere](../crates/flyw8t-server/tests/ui_capture.rs) |
 | [devices.inventory](../crates/flyw8t-server/src/api.rs) · default | Admin, technician or read-only · scoped organizations · read on API · No separate approval | — | **Missing** · Complete latest inventory report, collection and receipt times · No retrieval of the full scoped inventory report | No MCP call · [stdio_mcp_parity](../crates/flyw8t-server/tests/mcp_parity.rs) · [tenant_isolation_and_token_scopes](../crates/flyw8t-server/tests/e2e.rs) |
 | [devices.list](../crates/flyw8t-server/src/api.rs) · default | Admin, technician or read-only · scoped organizations · read on API · Device diagnostics profile opt-in | device_list(query) | **Partial** · At most 40 device summaries with connection state and truncation flag · Search only. No organization, connection, tag, attention, status, order or page controls | Call tested · [stdio_mcp_parity](../crates/flyw8t-server/tests/mcp_parity.rs) · [device_list_uses_scoped_search_and_limits_delivered_rows](../crates/flyw8t-mcp/src/api_tests.rs) · [a_device_past_the_first_page_is_still_found_by_filters_orders_and_the_overview](../crates/flyw8t-server/tests/fleet_health.rs) |
 | [devices.overview](../crates/flyw8t-server/src/web.rs) · default | Admin, technician or read-only · scoped organizations · No separate approval | — | **Missing** · Scoped counts and devices needing attention · No overview or fleet health aggregates | No MCP call · [the_overview_lists_devices_needing_attention_only_within_the_callers_organizations](../crates/flyw8t-server/tests/fleet_health.rs) |
@@ -334,16 +336,16 @@ Open includes Partial, Handoff and Missing. Unverified counts mapped operations 
 | --- | --- | --- | --- | --- |
 | [devices.link-chooser](../crates/flyw8t-web/src/pages.rs) · default | Admin, technician or read-only · scoped organizations · No separate approval | — | **Internal** · Connection options and native link selection · Browser navigation to separately tracked connection methods | No MCP call |
 | [internal.agent-transport](../crates/flyw8t-server/src/gateway.rs) · default | Enrolled agent · authenticated device · Enrolled identity proof | — | **Internal** · Authenticated connection and sequenced endpoint messages · Agent protocol transport for separately inventoried operations | No MCP call · [replayed_authentication_is_refused](../crates/flyw8t-server/tests/protocol.rs) |
-| [internal.artwork](../crates/flyw8t-web/src/shell.js) · default | Signed-in person · own account · No separate approval | — | **Internal** · Background artwork visibility preference · Local decoration only | No MCP call |
+| [internal.artwork](../crates/flyw8t-web/src/shell.js) · default | Signed-in person · own account · No separate approval | — | **Internal** · Background artwork visibility preference · Local decoration only | No MCP call · [console_renders_cleanly_everywhere](../crates/flyw8t-server/tests/ui_capture.rs) |
 | [internal.assets](../crates/flyw8t-server/src/lib.rs) · default | Public · No separate approval | — | **Internal** · Static application assets and install manifest · Browser presentation assets only | No MCP call · [the_console_is_installable_as_a_mobile_app](../crates/flyw8t-server/tests/protocol.rs) |
 | [internal.health](../crates/flyw8t-server/src/lib.rs) · default | Public liveness probe · None | — | **Internal** · Constant ok response · Infrastructure probe only. It cannot report device connectivity or database readiness | No MCP call |
-| [internal.hosted-ready](../crates/flyw8t-server/src/lib.rs) · Hosted provisioning configured | Public · No separate approval | — | **Internal** · Hosted readiness or unavailable · Hosted infrastructure health probe | No MCP call |
+| [internal.hosted-ready](../crates/flyw8t-server/src/lib.rs) · Hosted provisioning configured | Public · No separate approval | — | **Internal** · Hosted readiness or unavailable · Hosted infrastructure health probe | No MCP call · [hosted_owner_enrolls_and_retires_only_owned_devices_without_implicit_support](../crates/flyw8t-server/tests/oidc/hosted.rs) |
 | [internal.metrics](../crates/flyw8t-server/src/lib.rs) · default | Public · No separate approval | — | **Internal** · Prometheus instrumentation · Monitoring transport scraped by infrastructure | No MCP call |
 | [internal.pilot-asset](../crates/flyw8t-server/src/lib.rs) · desktop-pilot (lab) | Public · No separate approval | — | **Internal** · Lab viewer helper script · Browser asset for the isolated pilot only | No MCP call |
 | [internal.presentation](../crates/flyw8t-web/src/pages.rs) · default | Page viewer · Parent workflow | — | **Internal** · Local rendering and form scaffolding · Local navigation, CSRF plumbing and presentation-only feedback have no independent product effect | No MCP call |
 | [internal.rail](../crates/flyw8t-web/src/shell.js) · default | Signed-in person · own account · No separate approval | — | **Internal** · Browser sidebar layout preference · Local presentation state only | No MCP call |
 | [internal.readiness](../crates/flyw8t-server/src/lib.rs) · default | Public · No separate approval | — | **Internal** · Readiness or unavailable · Load balancer health probe | No MCP call |
-| [internal.shortcuts](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · own account · No separate approval | — | **Internal** · Keyboard navigation and command palette focus · Shortcut presentation for separately tracked actions | No MCP call |
+| [internal.shortcuts](../crates/flyw8t-web/src/palette.js) · default | Signed-in person · own account · No separate approval | — | **Internal** · Keyboard navigation and command palette focus · Shortcut presentation for separately tracked actions | No MCP call · [console_renders_cleanly_everywhere](../crates/flyw8t-server/tests/ui_capture.rs) |
 
 ### Jobs
 

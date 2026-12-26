@@ -91,7 +91,8 @@ def validate(snapshot, actual):
 def totals(rows):
     counts = Counter(row["status"] for row in rows)
     return [*(counts[state] for state in STATES), sum(counts[s] for s in DEBT),
-            sum(bool(r["tool"]) and not r["verified"] for r in rows)]
+            sum(bool(r["tool"]) and not r["verified"] for r in rows),
+            sum(not r["tests"] for r in rows)]
 
 
 def table(values):
@@ -112,9 +113,11 @@ def render(snapshot):
              "## Measured coverage", "",
              "Open includes Partial, Handoff and Missing. Unverified counts mapped operations without "
              "executable call evidence. Missing rows have no call. Human-required and Internal stay outside "
-             "the executable denominator. A cited product test alone cannot establish MCP equivalence.", ""]
+             "the executable denominator. No cited test counts rows without even a product test reference. "
+             "Citations include review targets outside routine Linux CI. A citation alone cannot establish "
+             "MCP equivalence or platform acceptance.", ""]
     for group in ("area", "availability"):
-        lines += [table([group.title(), *STATES, "Open", "Unverified"]), table(["---"] * 9)]
+        lines += [table([group.title(), *STATES, "Open", "Unverified", "No cited test"]), table(["---"] * 10)]
         for value in sorted({op[group] for op in rows}):
             lines.append(table([value, *totals([op for op in rows if op[group] == value])]))
         lines.extend([table(["All", *counts]), ""])
@@ -128,9 +131,11 @@ def render(snapshot):
         ("jobs.detail", "Resolve any scoped job. Compare verified, unresolved and offline evidence."),
         ("jobs.cancel", "Require jobs:run and eligibility. Prove queued cancellation and racing completion separately."),
         ("jobs.output", "Define bounded redaction first. Compare return values with stored results, including omissions."),
+        ("jobs.events", "Keep the job's organization scope. Reconcile ordered dispatch, start and terminal events with the journal."),
         ("diagnostics.system-info", "Bind replay to all normalized arguments. Exercise concurrent and conflicting requests and verify attribution."),
         ("diagnostics.catalog", "Expose validated bounds and result contracts. Check all four definitions against the agent."),
         ("devices.list", "Reuse scoped search. Exercise filters, ordering and retrieval past the first page."),
+        ("scripts.list", "Add a scoped library read API. Check global and assigned libraries without exposing private inputs."),
         ("audit.list", "Preserve audit visibility and redaction. Reconcile one receipt with the stored principal and decision."),
         ("desktop.outcome", "Require scoped access and endpoint receipts. Distinguish confirmed decisions, termination and silence."),
     ]
