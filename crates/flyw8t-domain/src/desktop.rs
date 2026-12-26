@@ -35,6 +35,13 @@ pub enum Event {
         binding: Binding,
         report: EndpointReport,
     },
+    /// Authenticated endpoint observation before a first frame. Only an attended
+    /// grant can produce this event. A relay deadline is observation loss.
+    ConsentFailed {
+        from: Endpoint,
+        binding: Binding,
+        reason: ConsentFailure,
+    },
     /// An authorized browser request or a server policy decision to stop.
     StopRequested,
     /// The server lost its proof of ongoing endpoint state on this connection.
@@ -43,10 +50,18 @@ pub enum Event {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ConsentFailure {
+    Declined,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     AwaitingEndpoint,
     Started,
     Stopping,
+    ConsentFailed(ConsentFailure),
     Ended(EndReason),
     OutcomeUnknown,
 }
@@ -54,6 +69,7 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditKind {
     Started,
+    ConsentFailed(ConsentFailure),
     Ended(EndReason),
     OutcomeUnknown { start_observed: bool },
 }
@@ -136,8 +152,33 @@ pub fn decide(
                 (State::Ended(previous), EndpointReport::Ended(reason)) if previous != reason => {
                     Err(Rejected::ConflictingEnd)
                 }
-                (State::OutcomeUnknown, _) => Err(Rejected::ObservationClosed),
+                (State::ConsentFailed(_) | State::OutcomeUnknown, _) => {
+                    Err(Rejected::ObservationClosed)
+                }
                 _ => Ok(None),
+            }
+        }
+        Event::ConsentFailed {
+            from,
+            binding,
+            reason,
+        } => {
+            if from != attempt.endpoint {
+                return Err(Rejected::WrongEndpoint);
+            }
+            if binding != attempt.binding || binding.desktop != PhysicalDesktop::SignedIn {
+                return Err(Rejected::WrongBinding);
+            }
+            match current {
+                State::AwaitingEndpoint if received_at >= attempt.start_before => {
+                    Err(Rejected::StartExpired)
+                }
+                State::AwaitingEndpoint => change(
+                    State::ConsentFailed(reason),
+                    Some(AuditKind::ConsentFailed(reason)),
+                ),
+                State::ConsentFailed(previous) if reason == previous => Ok(None),
+                _ => Err(Rejected::ObservationClosed),
             }
         }
         Event::StopRequested => match current {
@@ -148,7 +189,9 @@ pub fn decide(
                 }),
             ),
             State::Started => change(State::Stopping, None),
-            State::Stopping | State::Ended(_) | State::OutcomeUnknown => Ok(None),
+            State::Stopping | State::ConsentFailed(_) | State::Ended(_) | State::OutcomeUnknown => {
+                Ok(None)
+            }
         },
         Event::ObservationLost(from) => {
             if from != attempt.endpoint {
@@ -161,7 +204,7 @@ pub fn decide(
                         start_observed: current != State::AwaitingEndpoint,
                     }),
                 ),
-                State::Ended(_) | State::OutcomeUnknown => Ok(None),
+                State::ConsentFailed(_) | State::Ended(_) | State::OutcomeUnknown => Ok(None),
             }
         }
     }
@@ -209,6 +252,76 @@ mod tests {
 
     fn before_expiry(attempt: &Attempt) -> OffsetDateTime {
         attempt.start_before - Duration::seconds(1)
+    }
+
+    #[test]
+    fn consent_failure_closes_only_the_matching_pending_attempt() {
+        let mut a = attempt();
+        a.binding.desktop = PhysicalDesktop::SignedIn;
+        let when = before_expiry(&a);
+        let fail = |from, binding, reason| Event::ConsentFailed {
+            from,
+            binding,
+            reason,
+        };
+        let pending = State::AwaitingEndpoint;
+        let declined = fail(a.endpoint, a.binding, ConsentFailure::Declined);
+        let timeout = fail(a.endpoint, a.binding, ConsentFailure::TimedOut);
+        let mut other = a.endpoint;
+        other.connection_id = id(8);
+        let mut wrong = a.binding;
+        wrong.peer_sha256 = [1; 32];
+        let stale = fail(other, a.binding, ConsentFailure::Declined);
+        let forged = fail(a.endpoint, wrong, ConsentFailure::TimedOut);
+        assert_eq!(
+            decide(&a, pending, stale, when),
+            Err(Rejected::WrongEndpoint)
+        );
+        assert_eq!(
+            decide(&a, pending, forged, when),
+            Err(Rejected::WrongBinding)
+        );
+        assert_eq!(
+            decide(&a, pending, timeout, a.start_before),
+            Err(Rejected::StartExpired)
+        );
+        for (event, reason) in [
+            (declined, ConsentFailure::Declined),
+            (timeout, ConsentFailure::TimedOut),
+        ] {
+            let transition = decide(&a, pending, event, when).unwrap().unwrap();
+            let closed = State::ConsentFailed(reason);
+            assert_eq!(transition.to, closed);
+            assert_eq!(
+                transition.audit.unwrap().kind,
+                AuditKind::ConsentFailed(reason)
+            );
+            assert_eq!(decide(&a, closed, event, when), Ok(None));
+            let lost = Event::ObservationLost(a.endpoint);
+            assert_eq!(decide(&a, closed, lost, when), Ok(None));
+            assert_eq!(decide(&a, closed, Event::StopRequested, when), Ok(None));
+            let start = report(&a, EndpointReport::FirstFrameSent);
+            assert_eq!(
+                decide(&a, closed, start, when),
+                Err(Rejected::ObservationClosed)
+            );
+            for state in [
+                State::Started,
+                State::Stopping,
+                State::Ended(EndReason::LocalStop),
+                State::OutcomeUnknown,
+            ] {
+                assert_eq!(
+                    decide(&a, state, event, when),
+                    Err(Rejected::ObservationClosed)
+                );
+            }
+        }
+        let denied = State::ConsentFailed(ConsentFailure::Declined);
+        assert_eq!(
+            decide(&a, denied, timeout, when),
+            Err(Rejected::ObservationClosed)
+        );
     }
 
     #[test]

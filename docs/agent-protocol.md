@@ -14,6 +14,22 @@ Live checks use the server instance holding the agent connection. An installatio
 
 Windows reports the session attached to the physical console and identifies its local versus RDP protocol separately. [Physical console session ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid) and [Windows session information classes](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_info_class).
 
+### Installed Windows desktop status
+
+With `desktop.console_state.v1` on the enrolled connection, the server requests `report_console` in `desktop_policy`. The service then includes `console` in `desktop_status` and reports changes as `signed_out`, `locked`, `unlocked` or `unavailable`. An older server does not request the field, so the agent omits it. Legacy agents continue to send opaque targets alone. No account name, Windows ID or desktop content is included. A missing participant token alone cannot distinguish sign-out from a failed query. Windows [session flags](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) and console attachment must agree across observations.
+
+Only an unlocked console can supply targets under `desktop.signed_in.v1`. The registry clears contradictory status. The browser echoes the expected consent mode, and the server recomputes it from role, policy and enrollment opt-in at admission, passkey return, socket open and renewal. A mismatch ends the request. The installed agent changes target IDs on a new opt-in generation and independently checks the current desktop and consent before permitting media or input.
+
+### Signed desktop opens
+
+The optional signer applies to the existing enrolled desktop relay. On the server, `FLYW8T_DESKTOP_GRANT_KEY` names a dedicated Ed25519 PKCS#8 v2 DER file including the public key. Load it from service-only storage. Unix group and other access cause startup failure. Never reuse a TLS, script, device or update key. The signer runs inside the trusted server.
+
+Provision the public key independently in `desktop-grant-v1.json` beside the Windows service’s protected `agent.json`. It must pass the same private-file checks. Use a JSON object with exactly `organization_id`, `device_id` (the enrolled UUIDs) and `public_key` (standard padded base64 of 32 raw public bytes). Keep the private key on the server. This record pins an authority. It grants no opt-in or consent. Changing it requires a new authenticated agent connection. Local file deletion removes the pin on the next connection. Coordinate any key rotation with the server, since enabling signing requires matching pins across the server's desktop clients.
+
+The agent advertises `desktop.grant.v1` and the same name followed by a dot and the unpadded base64url SHA-256 of the raw public key. An unavailable pin advertises only the requirement. Admission, the page and renewals require a matching signer. Only the existing signed-in mode with neither side configured retains the legacy TLS-only contract. A pinned agent also checks the signature independently before starting the participant, including against an older server. The service polls for local changes every 500 ms and revokes on observed loss or replacement.
+
+The optional `desktop_open.signature` is standard padded base64 of an Ed25519 signature over [grant_message](../crates/flyw8t-protocol/src/desktop.rs). The message is a domain-separated JSON tuple with the complete typed grant and the displayed technician label. The binding includes the browser session and a digest of the spent ticket. The opaque target is newly generated per connection and Windows logon generation. On successful admission the browser receives this target alongside the one-use ticket. **Reconnect** and renewal must resubmit it. A replacement target needs a fresh viewer selection. No grant carries across a change of desktop.
+
 ### Native desktop receipts
 
 A provider calls `desktop_receipts::reserve_live` after approving a session and before sending its grant. The agent must have advertised `desktop.receipts.v1` on that connection. A capability announcement alone gives the device no way to create an attempt. The provider keeps the returned receiver until the final outcome. The live registry allows one observer per device and up to 32 per server.

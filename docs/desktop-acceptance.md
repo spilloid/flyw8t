@@ -16,6 +16,33 @@
 
 This trial does not establish hosted passkey acceptance, native pre-login, lock recovery, UAC, physical Windows support or release readiness. Simulated media and the VM 104 hypervisor run are separate evidence.
 
+## Flywat alpha signed-in desktop follow-up
+
+The installed Windows participant serves the unlocked physical console. A signed-out or locked device can remain online and report its state while desktop access is unavailable. The saved workstation preference takes effect for unattended administrator access after the enrolled agent reports local opt-in. **Ask first** remains available to eligible users on an unlocked desktop.
+
+Device Activity records a denial or timeout when an authenticated agent confirms the matching Ask first prompt. A timeout is the displayed prompt's own deadline. Transport loss, an ambiguous legacy reply or a browser deadline can leave the start outcome unknown. A confirmed end still requires an endpoint receipt. When video stops arriving, the relay ends the browser session and sends Stop. Reconnect and renewal retain the admitted Windows logon. An endpoint replacement requires a fresh request.
+
+The [optional signer](agent-protocol.md#signed-desktop-opens) binds the technician and attempt to a key independently provisioned for that enrollment. Use the installed service's state directory for its enrollment-bound local files. The [routine desktop QA](../scripts/desktop-qa/README.md) checks simulated enrollment, policy and passkey admission, prompt results, audit, media and input. With `FLYW8T_TEST_MCP_BINARY` set, the desktop admission test exercises both attended support calls against native attempt IDs through the compiled adapter.
+
+### Native cold-boot acceptance remains open
+
+Issue #57 calls for an authorized administrator on a separate Edge client to connect to a cold-booted, unattended Windows 11 workstation with RDP disabled, sign in through Windows and reconnect to the intended desktop. The installed participant requires an unlocked user desktop. Pre-login and lock-screen capture, input, trusted notice, local Stop and a verified handoff to the intended user remain open. The VM 104 component tests and hypervisor runs below cover separate environments.
+
+### Repeat the VM 107 consent checks
+
+Use a disposable enrollment with local opt-in off, private PostgreSQL, Chromium and an empty mode 0700 `/check/private`. Set `FLYW8T_INSTALLED_WINDOWS_VM=107`, `FLYW8T_TEST_CONSENT_MATRIX=1` and the private listener address in `FLYW8T_TEST_AGENT_TLS_IP`. Run the following on the test worker.
+
+```sh
+cargo test --locked -p flyw8t-server --features desktop-pilot --test support_browser installed_windows_console -- --ignored --nocapture
+```
+
+Deliver the single-use enrollment handoff privately. The fixture reads actions via atomic rename to `private/action` and reports non-content state in `private/status`. Keep the installed production enrollment and Windows protections in place.
+
+1. Start signed out. Stop only the disposable service and use `refresh` to check offline. Restart it, refresh and confirm signed out again.
+2. Refresh after local sign-in. Use `allow-stop`, `timeout` and `deny` for three attended requests. Use each pending cue once per socket. The timeout needs no operator response. Let telemetry establish the decision. Use the separate typing run for delivery evidence.
+3. Enable local opt-in for this enrollment and use `notify` to save the workstation preference. Use `hold-passkey`, wait for sudo, disable local opt-in, wait for the agent update and use `confirm`. Repeat in the other direction. Verify a changed request with no additional socket or attempt.
+4. With both settings enabled, use `expired-control`. Verify a passkey before the socket and a visible notice with Stop. Use `revoke` during control to remove the workstation preference. Verify audit, a cleared picture and stopped input. Lock Windows and use `refresh` to verify that the workstation remains online with control disabled. Use `finish` and remove the disposable opt-in, enrollment and service.
+
 ## Evidence by environment
 
 | Environment | Observation | Limit |

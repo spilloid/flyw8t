@@ -10,8 +10,9 @@ use flyw8t_agent::AgentConfig;
 use flyw8t_protocol::{auth, AgentMsg, PROTOCOL_VERSION};
 use flyw8t_protocol::{
     desktop::{
-        AppliedPolicy, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput,
-        DesktopStatus, EndReason, EndpointReport, CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
+        AppliedPolicy, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
+        DesktopInput, DesktopStatus, EndReason, EndpointReport, CAP_CONSOLE_STATE,
+        CAP_DESKTOP_LIVE, CAP_DESKTOP_PROMPT_OUTCOME, CAP_DESKTOP_RECEIPTS,
     },
     ServerMsg,
 };
@@ -83,6 +84,112 @@ async fn navigate(cdp: &mut Cdp, tab: &str, url: &str) {
         .await;
 }
 
+// A DOM click would also succeed on a hidden tab or under an overlay.
+async fn hit(cdp: &mut Cdp, tab: &str, selector: &str, fraction: f64) {
+    cdp.call(Some(tab), "Page.bringToFront", json!({})).await;
+    let stable = "document.fonts.ready.then(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))";
+    assert_eq!(cdp.eval(tab, stable).await, true);
+    let pos = cdp.eval(tab, &format!(r#"(() => {{
+        const e = document.querySelector({});
+        if (!e || e.matches(':disabled') || !e.checkVisibility({{checkOpacity:true,checkVisibilityCSS:true}})) return;
+        e.scrollIntoView({{block:'center',behavior:'instant'}});
+        const r=e.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height*{fraction};
+        if (r.width && r.height && e.contains(document.elementFromPoint(x,y))) return [x,y];
+    }})()"#, json!(selector))).await;
+    assert!(pos.is_array(), "unreachable or covered control {selector}");
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchMouseEvent",
+            json!({"type":kind, "x":pos[0], "y":pos[1],
+            "button":"left", "buttons":buttons,"clickCount":1}),
+        )
+        .await;
+    }
+}
+
+async fn press(cdp: &mut Cdp, tab: &str, selector: &str) {
+    hit(cdp, tab, selector, 0.5).await;
+}
+
+const TOGGLE: &str = "#desktop-policy input[name=policy]";
+const SAVE: &str = "#desktop-policy button[type=submit]";
+const MANAGE: &str = "a[data-device-tab][href='#device-management']";
+
+async fn save_policy(cdp: &mut Cdp, tab: &str, path: &str, enabled: bool) {
+    cdp.wait_for(
+        tab,
+        "device navigation",
+        &format!(
+            "location.pathname === '{path}' && document.body?.hasAttribute('data-console-ready')"
+        ),
+        WAIT,
+    )
+    .await;
+    press(cdp, tab, MANAGE).await;
+    cdp.wait_for(
+        tab,
+        "visible, labelled workstation preference",
+        &format!(
+            r#"(() => {{
+        const e=document.querySelector('{TOGGLE}');
+        return e?.labels[0]?.innerText.includes('Allow unattended access') && e.tabIndex >= 0
+            && e.getAttribute('aria-describedby')==='desktop-policy-status'
+            && document.querySelector('#desktop-policy-status')?.innerText.trim().length>0
+            && document.querySelector('{SAVE}')?.innerText.trim()==='Save policy'
+            && e.checked !== {enabled} && e.matches(':enabled') && e.getClientRects().length>0;
+    }})()"#
+        ),
+        WAIT,
+    )
+    .await;
+    press(cdp, tab, TOGGLE).await;
+    let changed = format!(
+        "document.activeElement.matches('{TOGGLE}')
+        && document.activeElement.checked === {enabled}"
+    );
+    assert_eq!(cdp.eval(tab, &changed).await, true);
+    press(cdp, tab, SAVE).await;
+    let saved = format!(
+        "location.pathname === '{path}' && location.search === '?m=desktop-policy-saved'
+        && location.hash === '#desktop-policy'"
+    );
+    cdp.wait_for(tab, "workstation policy saved", &saved, WAIT)
+        .await;
+}
+
+async fn verify_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled: bool) {
+    let wait = tokio::time::Instant::now() + WAIT;
+    loop {
+        navigate(cdp, tab, &format!("{base}{path}#device-management")).await;
+        let ready = "location.hash === '#device-management' && !location.search
+            && document.body?.hasAttribute('data-console-ready')
+            && document.querySelector('#device-management')?.hidden===false";
+        cdp.wait_for(tab, "reloaded device management", ready, WAIT)
+            .await;
+        let expected = if enabled {
+            "Notify with Stop"
+        } else {
+            "Ask first"
+        };
+        let effective = format!(
+            r#"document.querySelector('{TOGGLE}')?.checked === {enabled}
+             && document.querySelector('#desktop-alpha')?.dataset.unattended === '{enabled}'
+             && document.querySelector('#desktop-policy-status')?.innerText.includes('{expected}')
+             && document.querySelector('#desktop-header-policy')?.textContent.includes('Applied by the agent.')"#
+        );
+        if cdp.eval(tab, &effective).await == true {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait,
+            "agent did not apply saved policy"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn device_ready(cdp: &mut Cdp, tab: &str, device_path: &str) {
     cdp.wait_for(
         tab,
@@ -122,7 +229,9 @@ async fn wait_for_connection(cdp: &mut Cdp, tab: &str, device_path: &str, contro
     .await;
 }
 
-async fn start_tls_server() -> (TestServer, String, String, String) {
+async fn start_tls_server(
+    signer: Option<flyw8t_server::config::DesktopSigner>,
+) -> (TestServer, String, String, String) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -141,22 +250,23 @@ async fn start_tls_server() -> (TestServer, String, String, String) {
     config.bind = format!("127.0.0.1:{port}").parse().unwrap();
     config.public_url = base.clone();
     config.tls = Some((cert_path, key_path));
+    config.desktop_signer = signer;
     let server = start(config).await;
     (server, base, cert_pem, spki_pin)
 }
 
-async fn open_browser(
-    base: &str,
-    spki_pin: &str,
-    admin: &Browser,
-) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
+async fn chromium(spki_pin: &str) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
     let chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium"]
         .into_iter()
         .map(PathBuf::from)
         .find(|path| path.exists())
         .expect("Chromium or Google Chrome");
     let profile = tempfile::tempdir().unwrap();
-    let mut child = tokio::process::Command::new(chrome)
+    let mut browser = tokio::process::Command::new(chrome);
+    if !spki_pin.is_empty() {
+        browser.arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"));
+    }
+    let mut child = browser
         .args([
             "--headless=new",
             "--no-first-run",
@@ -165,7 +275,6 @@ async fn open_browser(
             "--no-proxy-server",
             "--remote-debugging-port=0",
         ])
-        .arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"))
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .arg("about:blank")
         .kill_on_drop(true)
@@ -179,6 +288,15 @@ async fn open_browser(
             .unwrap();
     let mut cdp = Cdp { ws, next: 0 };
     let tab = cdp.open("about:blank").await;
+    (cdp, tab, child, profile)
+}
+
+async fn open_browser(
+    base: &str,
+    spki_pin: &str,
+    admin: &Browser,
+) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
+    let (mut cdp, tab, child, profile) = chromium(spki_pin).await;
     let (name, value) = admin.cookie.split_once('=').unwrap();
     let cookie = cdp
         .call(
@@ -211,7 +329,7 @@ async fn open_browser(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium and PostgreSQL"]
 async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
-    let (server, base, cert_pem, spki_pin) = start_tls_server().await;
+    let (server, base, cert_pem, spki_pin) = start_tls_server(None).await;
     let admin = server.admin().await;
     let (mut cdp, tab, mut child, _profile) = open_browser(&base, &spki_pin, &admin).await;
     cdp.call(Some(&tab), "WebAuthn.enable", json!({})).await;
@@ -241,7 +359,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
         true,
         "the passkey registration form was filled successfully",
     );
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     cdp.wait_for(
         &tab,
         "registered passkey",
@@ -251,7 +369,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     .await;
     navigate(&mut cdp, &tab, &format!("{base}/sudo?next=/account")).await;
     wait_for_sudo(&mut cdp, &tab).await;
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     cdp.wait_for(&tab, "fresh sudo", "location.pathname === '/account'", WAIT)
         .await;
 
@@ -304,10 +422,10 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     device_ready(&mut cdp, &tab, &device_path).await;
     assert!(probe.starts.lock().unwrap().is_empty());
 
-    cdp.click(&tab, "#desktop-alpha-control").await;
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
     wait_for_connection(&mut cdp, &tab, &device_path, true).await;
     assert_eq!(*probe.starts.lock().unwrap(), [true]);
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     wait_for("the mock provider to close", WAIT, || async {
         server.state.desktop_alpha.is_idle_for(device)
     })
@@ -317,14 +435,14 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
         .await
         .unwrap();
 
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     wait_for_sudo(&mut cdp, &tab).await;
     assert_eq!(
         cdp.eval(&tab, "sessionStorage.getItem('openedDesktopSockets')")
             .await,
         "1",
     );
-    cdp.click(&tab, &format!("a[href=\"{device_path}\"]")).await;
+    press(&mut cdp, &tab, &format!("a[href=\"{device_path}\"]")).await;
     device_ready(&mut cdp, &tab, &device_path).await;
     assert_eq!(
         cdp.eval(&tab, &format!("sessionStorage.getItem('{RESUME_KEY}')"))
@@ -333,13 +451,13 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     );
     assert_eq!(*probe.starts.lock().unwrap(), [true]);
 
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     wait_for_sudo(&mut cdp, &tab).await;
     let pending = cdp
         .eval(&tab, &format!("sessionStorage.getItem('{RESUME_KEY}')"))
         .await;
     assert!(pending.is_string());
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     wait_for_connection(&mut cdp, &tab, &device_path, false).await;
     assert_eq!(*probe.starts.lock().unwrap(), [true, false]);
     assert_eq!(
@@ -347,7 +465,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
             .await,
         Value::Null
     );
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     wait_for("the resumed mock provider to close", WAIT, || async {
         server.state.desktop_alpha.is_idle_for(device)
     })
@@ -398,7 +516,10 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
 
 // Exercise the same TLS connection and policy negotiation as the installed agent.
 // Only the observations and the synthetic H.264 picture originate in the fixture.
-struct Endpoint(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>);
+struct Endpoint(
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    flyw8t_agent::desktop_policy::DesktopAuthority,
+);
 impl Endpoint {
     async fn send(&mut self, msg: AgentMsg) {
         self.0
@@ -416,7 +537,13 @@ impl Endpoint {
         }
         None
     }
-    async fn handshake(cfg: &AgentConfig, device: Uuid, org: Uuid, target: Uuid) -> Self {
+    async fn handshake(
+        cfg: &AgentConfig,
+        device: Uuid,
+        org: Uuid,
+        target: Uuid,
+        authority: flyw8t_agent::desktop_policy::DesktopAuthority,
+    ) -> Self {
         let tls = flyw8t_agent::tls::client_config(cfg.ca_cert_pem.as_deref()).unwrap();
         let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
             cfg.ws_url().unwrap(),
@@ -426,7 +553,7 @@ impl Endpoint {
         )
         .await
         .unwrap();
-        let mut endpoint = Self(socket);
+        let mut endpoint = Self(socket, authority);
         let Some(ServerMsg::Challenge { nonce, .. }) = endpoint.recv().await else {
             panic!("missing challenge")
         };
@@ -441,7 +568,16 @@ impl Endpoint {
                 )),
                 agent_version: "desktop-fixture".into(),
                 physical_console_check: false,
-                capabilities: vec![CAP_DESKTOP_LIVE.into(), CAP_DESKTOP_RECEIPTS.into()],
+                capabilities: {
+                    let mut caps = vec![
+                        CAP_DESKTOP_LIVE.into(),
+                        CAP_DESKTOP_RECEIPTS.into(),
+                        CAP_CONSOLE_STATE.into(),
+                        CAP_DESKTOP_PROMPT_OUTCOME.into(),
+                    ];
+                    authority.advertise(&mut caps);
+                    caps
+                },
             })
             .await;
         assert!(
@@ -463,6 +599,7 @@ impl Endpoint {
                     organization_id,
                     device_id,
                     policy,
+                    report_console: true,
                 } = msg
                 {
                     assert_eq!((organization_id, device_id), (org, device));
@@ -480,6 +617,7 @@ impl Endpoint {
                                     policy,
                                     opted_in: false,
                                     targets: vec![target],
+                                    console: Some(ConsoleState::Unlocked),
                                 },
                             })
                             .await;
@@ -495,7 +633,18 @@ impl Endpoint {
 async fn next_grant(endpoint: &mut Endpoint) -> ConsentGrant {
     tokio::time::timeout(WAIT, async {
         while let Some(message) = endpoint.recv().await {
-            if let ServerMsg::DesktopOpen { grant, .. } = message {
+            if let ServerMsg::DesktopOpen {
+                grant,
+                technician,
+                signature,
+            } = message
+            {
+                assert!(
+                    endpoint
+                        .1
+                        .verifies(&grant, &technician, signature.as_deref()),
+                    "the endpoint must verify the live signed grant"
+                );
                 return *grant;
             }
         }
@@ -518,34 +667,37 @@ async fn next_input(endpoint: &mut Endpoint, grant: ConsentGrant) -> DesktopInpu
 
 const TEST_SENTENCE: &str = "The factory is still running.";
 
-// On a real workstation the operator must confirm the target editor first.
 async fn sentence(cdp: &mut Cdp, tab: &str) {
     for c in TEST_SENTENCE.chars() {
-        let code = match c {
-            ' ' => "Space".into(),
-            '.' => "Period".into(),
-            _ => format!("Key{}", c.to_ascii_uppercase()),
-        };
-        if c.is_ascii_uppercase() {
-            cdp.call(
-                Some(tab),
-                "Input.dispatchKeyEvent",
-                json!({"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","modifiers":8}),
-            )
-            .await;
-        }
-        for kind in ["rawKeyDown", "keyUp"] {
-            cdp.call(Some(tab),"Input.dispatchKeyEvent",json!({"type":kind,"key":c.to_string(),"code":code,"modifiers":if c.is_ascii_uppercase(){8}else{0}})).await;
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-        if c.is_ascii_uppercase() {
-            cdp.call(
-                Some(tab),
-                "Input.dispatchKeyEvent",
-                json!({"type":"keyUp","key":"Shift","code":"ShiftLeft"}),
-            )
-            .await;
-        }
+        character(cdp, tab, c).await;
+    }
+}
+
+async fn character(cdp: &mut Cdp, tab: &str, c: char) {
+    let code = match c {
+        ' ' => "Space".into(),
+        '.' => "Period".into(),
+        _ => format!("Key{}", c.to_ascii_uppercase()),
+    };
+    if c.is_ascii_uppercase() {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchKeyEvent",
+            json!({"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","modifiers":8}),
+        )
+        .await;
+    }
+    for kind in ["rawKeyDown", "keyUp"] {
+        cdp.call(Some(tab),"Input.dispatchKeyEvent",json!({"type":kind,"key":c.to_string(),"code":code,"modifiers":if c.is_ascii_uppercase(){8}else{0}})).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    if c.is_ascii_uppercase() {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchKeyEvent",
+            json!({"type":"keyUp","key":"Shift","code":"ShiftLeft"}),
+        )
+        .await;
     }
 }
 
@@ -561,14 +713,31 @@ async fn send_key(cdp: &mut Cdp, tab: &str, down: bool) {
     .await;
 }
 
+async fn cleared(cdp: &mut Cdp, tab: &str, reason: &str) {
+    let condition = format!(
+        "document.querySelector('#desktop-alpha-status').innerText.includes('{reason}')
+        && document.querySelector('#desktop-alpha').dataset.control==='false'
+        && document.querySelector('#desktop-alpha-frame').hidden
+        && document.querySelector('#desktop-alpha-frame').dataset.frames==='0'
+        && document.querySelector('#desktop-alpha-control').matches(':enabled')"
+    );
+    cdp.wait_for(tab, reason, &condition, WAIT).await;
+}
+
 async fn approve_and_render(
     endpoint: &mut Endpoint,
     grant: ConsentGrant,
     cdp: &mut Cdp,
     tab: &str,
     control: bool,
+    mode: ConsentMode,
 ) {
-    assert_eq!(grant.policy.mode, ConsentMode::AskFirst);
+    assert_eq!(grant.policy.mode, mode);
+    let waiting = if grant.policy.mode == ConsentMode::NotifyWithStop {
+        "display the connection notice"
+    } else {
+        "Waiting for approval"
+    };
     assert_eq!(
         grant.binding.capability,
         if control {
@@ -579,10 +748,13 @@ async fn approve_and_render(
     );
     cdp.wait_for(
         tab,
-        "approval to be required before any frame is visible",
-        "document.querySelector('#desktop-alpha')?.dataset.state === 'waiting'
-         && document.querySelector('#desktop-alpha-status')?.textContent.includes('Waiting for approval')
-         && document.querySelector('#desktop-alpha-frame')?.hidden === true",
+        "correct consent with no picture or input",
+        &format!(
+            "document.querySelector('#desktop-alpha')?.dataset.state === 'waiting'
+         && document.querySelector('#desktop-alpha-status')?.textContent.includes('{waiting}')
+         && document.querySelector('#desktop-alpha').dataset.control === 'false'
+         && document.querySelector('#desktop-alpha-frame')?.hidden === true"
+        ),
         WAIT,
     )
     .await;
@@ -629,7 +801,18 @@ async fn approve_and_render(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Chromium with H.264 WebCodecs and PostgreSQL"]
 async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
-    let (server, base, cert_pem, spki_pin) = start_tls_server().await;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+    let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+    let authority = flyw8t_agent::desktop_policy::DesktopAuthority::Pinned(
+        key.public_key().as_ref().try_into().unwrap(),
+    );
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(private.as_ref()).unwrap();
+    let signer = flyw8t_server::config::DesktopSigner::load(file.path()).unwrap();
+    drop(file);
+    let (server, base, cert_pem, spki_pin) = start_tls_server(Some(signer)).await;
     let admin = server.admin_sudo().await;
     let org = admin
         .create_org(&server, "Enrolled desktop browser relay")
@@ -657,26 +840,66 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
 
     let target = Uuid::new_v4();
     let cfg = AgentConfig::load(dir.path()).unwrap();
-    let mut endpoint = tokio::time::timeout(WAIT, Endpoint::handshake(&cfg, device, org, target))
-        .await
-        .unwrap();
+    let mut endpoint = tokio::time::timeout(
+        WAIT,
+        Endpoint::handshake(&cfg, device, org, target, authority),
+    )
+    .await
+    .unwrap();
     let (mut cdp, tab, mut child, _profile) = open_browser(&base, &spki_pin, &admin).await;
     let device_path = format!("/devices/{device}");
     navigate(&mut cdp, &tab, &format!("{base}{device_path}")).await;
     device_ready(&mut cdp, &tab, &device_path).await;
 
-    cdp.click(&tab, "#desktop-alpha-control").await;
+    // An initial failure before admission has no target to reconnect to.
+    // Simulate losing the admission response, without a socket or a grant.
+    cdp.eval(
+        &tab,
+        r#"(() => {
+            const original = window.fetch;
+            window.fetch = function(url, ...args) {
+                if (new URL(url, location.href).pathname.endsWith('/desktop/admit')) {
+                    window.fetch = original;
+                    return Promise.reject(new Error('fixture admission transport failure'));
+                }
+                return original.call(this, url, ...args);
+            };
+        })()"#,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
+    cleared(&mut cdp, &tab, "could not be opened").await;
+    assert_eq!(
+        cdp.eval(&tab, "document.querySelector('#desktop-alpha-reconnect').hidden && document.activeElement.id === 'desktop-alpha-control'").await,
+        true,
+        "an unbound retry would silently choose the next available Windows logon"
+    );
+
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
     let control = next_grant(&mut endpoint).await;
     assert_eq!(control.device_id, device);
     assert_eq!(control.organization_id, org);
     assert_eq!(control.binding.desktop_incarnation, target);
-    approve_and_render(&mut endpoint, control, &mut cdp, &tab, true).await;
-    let focus_canvas = "(() => {
-        const frame = document.querySelector('#desktop-alpha-frame');
-        frame.focus();
-        return document.activeElement === frame && document.hasFocus();
-    })()";
-    assert_eq!(cdp.eval(&tab, focus_canvas).await, true);
+    approve_and_render(
+        &mut endpoint,
+        control,
+        &mut cdp,
+        &tab,
+        true,
+        ConsentMode::AskFirst,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-frame").await;
+    let focused = "document.hasFocus() && document.activeElement === document.querySelector('#desktop-alpha-frame')";
+    assert_eq!(cdp.eval(&tab, focused).await, true);
+    for buttons in [1, 0] {
+        let pointer = tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
+            .await
+            .unwrap();
+        assert!(
+            matches!(pointer,DesktopInput::Pointer{x:31..=32,y:23..=24,buttons:b} if b==buttons)
+        );
+    }
     for down in [true, false] {
         send_key(&mut cdp, &tab, down).await;
         assert_eq!(
@@ -687,16 +910,6 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
                 code: "KeyA".into(),
                 down
             },
-        );
-    }
-    let center=cdp.eval(&tab,"(() => { const c = document.querySelector('#desktop-alpha-frame'); c.scrollIntoView({block:'center'}); const r=c.getBoundingClientRect(); return [r.left+r.width/2,r.top+r.height/2]; })()").await;
-    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-        cdp.call(Some(&tab),"Input.dispatchMouseEvent",json!({"type":kind,"x":center[0],"y":center[1],"button":"left","buttons":buttons,"clickCount":1})).await;
-        let pointer = tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
-            .await
-            .unwrap();
-        assert!(
-            matches!(pointer,DesktopInput::Pointer{x:31..=32,y:23..=24,buttons:b} if b==buttons)
         );
     }
     // Compare the complete burst against the VM test, including repeated letters,
@@ -740,7 +953,60 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     })
     .await
     .expect("timed out receiving the complete keyboard trial");
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    typing::simulated(&server, &mut endpoint, control, &mut cdp, &tab).await;
+    // A single browser task avoids the pacing of DevTools round trips. End
+    // with a held key and verify blur releases it before the viewer closes.
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            r#"(() => {
+        const frame = document.querySelector('#desktop-alpha-frame');
+        if (document.activeElement !== frame) return false;
+        const key = (type, code) => frame.dispatchEvent(new KeyboardEvent(type, {
+            code, bubbles: true, cancelable: true
+        }));
+        for (let i = 0; i < 30; i++) {
+            const code = i % 2 ? "KeyT" : "KeyR";
+            key("keydown", code);
+            key("keyup", code);
+        }
+        key("keydown", "ShiftLeft");
+        frame.blur();
+        return document.activeElement !== frame;
+    })()"#
+        )
+        .await,
+        true
+    );
+    tokio::time::timeout(WAIT, async {
+        for i in 0..30 {
+            let code = if i % 2 == 0 { "KeyR" } else { "KeyT" };
+            for down in [true, false] {
+                assert_eq!(
+                    next_input(&mut endpoint, control).await,
+                    DesktopInput::Key {
+                        code: code.into(),
+                        down
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            next_input(&mut endpoint, control).await,
+            DesktopInput::Key {
+                code: "ShiftLeft".into(),
+                down: true
+            }
+        );
+        assert_eq!(
+            next_input(&mut endpoint, control).await,
+            DesktopInput::Release
+        );
+    })
+    .await
+    .expect("ordered key burst and blur release");
+
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
             .await
@@ -754,32 +1020,99 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         })
         .await;
 
-    cdp.click(&tab, "#desktop-alpha-reconnect").await;
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
     let reconnect = next_grant(&mut endpoint).await;
     assert_eq!(reconnect.device_id, device);
     assert_eq!(reconnect.binding.desktop_incarnation, target);
     assert_ne!(reconnect.binding.attempt_id, control.binding.attempt_id);
-    approve_and_render(&mut endpoint, reconnect, &mut cdp, &tab, true).await;
+    approve_and_render(
+        &mut endpoint,
+        reconnect,
+        &mut cdp,
+        &tab,
+        true,
+        ConsentMode::AskFirst,
+    )
+    .await;
     endpoint
         .send(AgentMsg::DesktopReceipt {
             binding: reconnect.binding,
             report: EndpointReport::Ended(EndReason::LocalStop),
         })
         .await;
+    cleared(&mut cdp, &tab, "stopped the session").await;
+
+    // The same enrolled device can now have a different Windows logon.
+    // Reconnect must never silently select it even when it is the only choice.
+    let target = Uuid::new_v4();
+    endpoint
+        .send(AgentMsg::DesktopStatus {
+            status: DesktopStatus {
+                policy: reconnect.policy,
+                opted_in: false,
+                targets: vec![target],
+                console: Some(ConsoleState::Unlocked),
+            },
+        })
+        .await;
+    // Ordered heartbeat response proves the gateway has processed the change.
+    endpoint
+        .send(AgentMsg::Heartbeat {
+            agent_version: "desktop-fixture".into(),
+            uptime_secs: 8,
+            running_jobs: 0,
+        })
+        .await;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match endpoint.recv().await {
+                Some(ServerMsg::DesktopPolicy { .. }) => break,
+                Some(_) => (),
+                None => panic!("lost endpoint"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let sockets = "sessionStorage.getItem('openedDesktopSockets')";
+    let before = cdp.eval(&tab, sockets).await;
+    let attempts = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM native_desktop_attempts WHERE device_id = $1",
+        )
+        .bind(device)
+        .fetch_one(&server.state.db)
+    };
+    let count = attempts().await.unwrap();
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
     cdp.wait_for(
         &tab,
-        "local Stop to clear the enrolled desktop picture",
-        "document.querySelector('#desktop-alpha-status')?.textContent.includes('stopped the session')
-         && document.querySelector('#desktop-alpha-frame')?.hidden === true",
+        "reconnect stopped or requested approval",
+        "['error','waiting'].includes(document.querySelector('#desktop-alpha').dataset.state)",
         WAIT,
     )
     .await;
-
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    assert_eq!(
+        cdp.eval(&tab, sockets).await,
+        before,
+        "Reconnect crossed into a replacement desktop"
+    );
+    cleared(&mut cdp, &tab, "expired or changed").await;
+    assert_eq!(attempts().await.unwrap(), count);
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     let view = next_grant(&mut endpoint).await;
     assert_eq!(view.binding.desktop_incarnation, target);
-    approve_and_render(&mut endpoint, view, &mut cdp, &tab, false).await;
-    assert_eq!(cdp.eval(&tab, focus_canvas).await, true);
+    approve_and_render(
+        &mut endpoint,
+        view,
+        &mut cdp,
+        &tab,
+        false,
+        ConsentMode::AskFirst,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-frame").await;
+    assert_eq!(cdp.eval(&tab, focused).await, true);
     send_key(&mut cdp, &tab, true).await;
     send_key(&mut cdp, &tab, false).await;
     assert!(
@@ -788,7 +1121,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .is_err(),
         "a view-only browser must not send keyboard input",
     );
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, view))
             .await
@@ -811,6 +1144,114 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .await,
         Value::Null
     );
+    for (event, reason, outcome) in [
+        (DesktopEvent::Declined, "denied", "consent_declined"),
+        (
+            DesktopEvent::Timeout,
+            "did not approve",
+            "consent_timed_out",
+        ),
+    ] {
+        press(&mut cdp, &tab, "#desktop-alpha-control").await;
+        let grant = next_grant(&mut endpoint).await;
+        let pending = "document.querySelector('#desktop-alpha').dataset.state==='waiting'
+            && document.querySelector('#desktop-alpha').dataset.control==='false'
+            && document.querySelector('#desktop-alpha-frame').hidden";
+        cdp.wait_for(&tab, "approval with no input or frame", pending, WAIT)
+            .await;
+        endpoint
+            .send(AgentMsg::DesktopEvent {
+                binding: grant.binding,
+                event,
+            })
+            .await;
+        cleared(&mut cdp, &tab, reason).await;
+        let audit: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT action, outcome, actor_type FROM audit_events
+             WHERE organization_id = $1 AND target_id = $2 AND detail->>'attempt_id' = $3
+               AND action LIKE 'device.native_desktop.%'",
+        )
+        .bind(org)
+        .bind(grant.device_id)
+        .bind(grant.binding.attempt_id.to_string())
+        .fetch_all(&server.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            [(
+                format!("device.native_desktop.{outcome}"),
+                "denied".into(),
+                "device".into()
+            )]
+        );
+    }
+    for enabled in [true, false] {
+        let mut revoke = None;
+        if !enabled {
+            // A separate tab can revoke the preference while the viewer is live.
+            let viewer = cdp.open("about:blank").await;
+            navigate(&mut cdp, &viewer, &format!("{base}{device_path}")).await;
+            device_ready(&mut cdp, &viewer, &device_path).await;
+            press(&mut cdp, &viewer, "#desktop-alpha-control").await;
+            let grant = next_grant(&mut endpoint).await;
+            approve_and_render(
+                &mut endpoint,
+                grant,
+                &mut cdp,
+                &viewer,
+                true,
+                ConsentMode::NotifyWithStop,
+            )
+            .await;
+            revoke = Some((viewer, grant));
+        }
+        save_policy(&mut cdp, &tab, &device_path, enabled).await;
+        if let Some((viewer, grant)) = revoke {
+            assert_eq!(
+                tokio::time::timeout(WAIT, next_input(&mut endpoint, grant))
+                    .await
+                    .unwrap(),
+                DesktopInput::Stop
+            );
+            endpoint
+                .send(AgentMsg::DesktopReceipt {
+                    binding: grant.binding,
+                    report: EndpointReport::Ended(EndReason::Revoked),
+                })
+                .await;
+            cleared(&mut cdp, &viewer, "could no longer confirm").await;
+        }
+        endpoint
+            .send(AgentMsg::Heartbeat {
+                agent_version: "desktop-fixture".into(),
+                uptime_secs: 10,
+                running_jobs: 0,
+            })
+            .await;
+        let policy = tokio::time::timeout(WAIT, async {
+            while let Some(msg) = endpoint.recv().await {
+                if let ServerMsg::DesktopPolicy { policy, .. } = msg {
+                    return policy;
+                }
+            }
+            panic!("lost fixture")
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy.mode == ConsentMode::NotifyWithStop, enabled);
+        endpoint
+            .send(AgentMsg::DesktopStatus {
+                status: DesktopStatus {
+                    policy,
+                    opted_in: true,
+                    targets: vec![target],
+                    console: Some(ConsoleState::Unlocked),
+                },
+            })
+            .await;
+        verify_policy(&mut cdp, &tab, &base, &device_path, enabled).await;
+    }
     let invitations: i64 = sqlx::query_scalar("SELECT count(*) FROM support_sessions")
         .fetch_one(&server.state.db)
         .await
@@ -824,3 +1265,6 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
 #[cfg(feature = "desktop-pilot")]
 #[path = "installed_windows.rs"]
 mod installed_windows;
+
+#[path = "typing.rs"]
+mod typing;

@@ -15,6 +15,7 @@
   const targetSelect = document.getElementById("desktop-alpha-target");
   const available = panel.dataset.available === "true";
   const canControl = panel.dataset.canControl === "true";
+  const unattended = panel.dataset.unattended === "true";
   const context = canvas.getContext("2d", { alpha: false });
   const endpoint = new URL(panel.dataset.endpoint, location.href);
   const admission = new URL(`${endpoint.pathname}/admit`, endpoint);
@@ -52,12 +53,21 @@
   const physicalCodePattern = /^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|F(?:[1-9]|1[0-2]))$/;
   let session;
   let lastRequestedControl;
+  // Reconnect and renewal continue the selected Windows logon only.
+  // Explicit Request control or View only starts a fresh selection.
+  let lastTarget;
   let needsReauthentication = false;
   const endMessages = new Map([
-    ["access_revoked", "Desktop access ended because your authorization changed."],
+    ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
+    ["verification_unavailable", "Flywat could not complete the access check. Reconnect to try again."],
+    ["media_stalled", "The desktop stopped sending frames. Reconnect to continue."],
+    ["transport_lost", "The desktop lost its connection to the Windows agent. Reconnect when the agent is online."],
+    ["worker_exited", "The Windows desktop helper exited. Check that Windows is unlocked and reconnect."],
+    ["endpoint_stopped", "The Windows agent ended this desktop session. Reconnect to request a new session."],
     ["reauthenticate", "Desktop authorization expired. Reauthenticate to request access again."],
     ["denied", "The person at the workstation denied this request."],
-    ["timeout", "The workstation did not approve this request before it expired."],
+    ["timeout", "The workstation did not approve this request before the prompt timed out."],
+    ["start_unconfirmed", "Flyw8t could not confirm whether the desktop started. Check Device Activity before reconnecting."],
     ["unavailable", "The Windows session or approval prompt is unavailable."],
     ["local_stop", "The person at the workstation stopped the session."],
     ["session_changed", "The Windows session changed. Connect again to check the current session."],
@@ -86,7 +96,7 @@
     control.disabled = active || !available || !canControl;
     close.hidden = !active;
     reauthenticate.hidden = active || !needsReauthentication;
-    reconnect.hidden = active || needsReauthentication || lastRequestedControl === undefined;
+    reconnect.hidden = active || needsReauthentication || !lastTarget;
     if (!reconnect.hidden) {
       reconnect.textContent = lastRequestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
@@ -150,7 +160,8 @@
     setControls(false);
     setStatus(state, message);
     if (restoreFocus && !document.hidden) {
-      (needsReauthentication ? reauthenticate : reconnect).focus();
+      const retry = needsReauthentication ? reauthenticate : reconnect;
+      (retry.hidden ? (active.requestedControl ? control : view) : retry).focus();
     }
   }
 
@@ -197,7 +208,7 @@
           ? "Control approved. Focus the desktop to send input."
           : "Connected in view-only mode.");
       }
-      armTimeout(active, 10000, "The desktop stopped sending frames. Reconnect to continue.");
+      armTimeout(active, 10000, endMessages.get("media_stalled"));
     } catch {
       finish(active, "error", "The desktop frame could not be displayed.", true);
     } finally {
@@ -250,10 +261,8 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        needsReauthentication = message.reason === "reauthenticate" || message.reason === "access_revoked";
-        const text = message.reason === "timeout" && active.approval === false
-          ? "The workstation could not display the connection notice in time."
-          : endMessages.get(message.reason);
+        needsReauthentication = message.reason === "reauthenticate";
+        const text = endMessages.get(message.reason);
         finish(active, "closed", text ?? "The desktop session ended.");
         return;
       }
@@ -263,9 +272,7 @@
         setStatus("waiting", active.approval
           ? "Waiting for approval at the workstation…"
           : "Waiting for the workstation to display the connection notice…");
-        armTimeout(active, 120000, active.approval
-          ? "The workstation did not approve this request before it expired."
-          : "The workstation could not display the connection notice in time.");
+        armTimeout(active, 120000, endMessages.get("start_unconfirmed"));
         return;
       }
       if (message.type !== "ready" || active.ready || message.control !== active.requestedControl) {
@@ -288,12 +295,18 @@
       redirect: "error",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ csrf: panel.dataset.csrf, control: active.requestedControl, target, resume }),
+      body: JSON.stringify({
+        csrf: panel.dataset.csrf, control: active.requestedControl, target, resume, unattended,
+      }),
       signal: active.abort.signal,
     });
     const result = await response.json().catch(() => ({}));
     if (session !== active) return;
-    if (response.ok && typeof result.ticket === "string") return result.ticket;
+    if (response.ok && typeof result.ticket === "string" && typeof result.target === "string"
+      && (!target || target === result.target)) {
+      lastTarget = result.target;
+      return result.ticket;
+    }
     if (response.status === 428 && !resume
       && typeof result.resume === "string" && typeof result.next === "string") {
       const next = new URL(result.next, location.href);
@@ -364,6 +377,7 @@
     window.clearTimeout(refresh);
     clearCanvas();
     lastRequestedControl = requestedControl;
+    lastTarget = options.target;
     needsReauthentication = false;
     const active = {
       requestedControl,
@@ -449,14 +463,18 @@
 
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
-  reconnect.addEventListener("click", () => connect(lastRequestedControl));
-  reauthenticate.addEventListener("click", () => connect(lastRequestedControl));
+  const resumeTarget = () => {
+    if (lastTarget) connect(lastRequestedControl, { target: lastTarget });
+  };
+  reconnect.addEventListener("click", resumeTarget);
+  reauthenticate.addEventListener("click", resumeTarget);
   targetForm.addEventListener("submit", event => {
     event.preventDefault();
     if (!session || targetForm.hidden || !targetSelect.value) return;
     targetForm.hidden = true;
     close.focus();
-    void open(session, { target: targetSelect.value });
+    lastTarget = targetSelect.value;
+    void open(session, { target: lastTarget });
   });
   close.addEventListener("click", () => {
     if (session) finish(session, "closed", "Desktop session closed.", true);

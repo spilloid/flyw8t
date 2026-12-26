@@ -1076,34 +1076,32 @@ fn workstation_desktop_policy(
 ) -> impl IntoView {
     let locked = policy.source == DesktopPolicySource::Company;
     let enabled = policy.source == DesktopPolicySource::Workstation;
-    let agent = if policy.applied {
-        "Applied by the agent."
+    let effective = if !policy.applied {
+        "Waiting for the enrolled agent to confirm this policy and its local opt-in."
+    } else if enabled && policy.endpoint_opted_in {
+        "Notify with Stop · Administrators may connect without approval on an unlocked Windows desktop. This agent cannot control sign-in or lock screens."
+    } else if enabled {
+        "Ask first · The workstation has not confirmed local opt-in. A signed-in user must approve each request."
     } else {
-        "Waiting for the agent to confirm this policy."
+        "Ask first · A signed-in user must approve each request."
     };
     let edit = policy.can_edit.then(|| view! {
         <form method="post" action=format!("/devices/{id}/desktop-policy") class="inline-form">
             <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
             <input type="hidden" name="revision" value=policy.revision.to_string()/>
-            <label><input type="checkbox" name="policy" value="enabled" checked=enabled disabled=locked/>" Allow unattended access"</label>
+            <label><input type="checkbox" name="policy" value="enabled" aria-describedby="desktop-policy-status" checked=enabled disabled=locked/>" Allow unattended access"</label>
             <button type="submit" disabled=locked>"Save policy"</button>
         </form>
     });
-    let local = enabled.then(|| {
-        if policy.endpoint_opted_in && policy.applied {
-            view! { <p class="muted small">"Unattended access is enabled on this workstation for authorized administrators."</p> }.into_any()
-        } else {
-            view! {
-                <p class="muted small">"Run this command once in PowerShell as administrator on the workstation."</p>
-                <pre><code>{r#"& "$env:ProgramFiles\flyw8t\flyw8t-agent.exe" desktop-policy enable"#}</code></pre>
-            }.into_any()
-        }
+    let local = (enabled && policy.applied && !policy.endpoint_opted_in && policy.can_edit).then(|| view! {
+        <p class="muted small">"To opt in, open PowerShell as administrator in this enrollment’s installed agent folder. Replace the placeholder with the exact console URL used for enrollment."</p>
+        <pre><code>{r#".\flyw8t-agent.exe --console "<enrolled console URL>" desktop-policy enable"#}</code></pre>
     });
     view! {
         <div id="desktop-policy">
             <h3>"Remote desktop"</h3>
-            <p>{policy.source.mode_label()}" · "{policy.source.label()}</p>
-            <p class="muted small">{agent}</p>
+            <p>{policy.source.label()}</p>
+            <p class="muted small" id="desktop-policy-status">{effective}</p>
             {edit}
             {locked.then(|| view! {
                 <p class="muted small">"Your company requires the person at the workstation to approve every desktop request."</p>
@@ -1795,12 +1793,14 @@ fn desktop_alpha_section(
     device: uuid::Uuid,
     available: bool,
     allow_control: bool,
+    unattended: bool,
     refresh_pending: bool,
 ) -> impl IntoView {
     view! {
         <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title" hidden=true
             data-endpoint=format!("/api/devices/{device}/desktop") data-csrf=ctx.csrf.clone()
             data-device=device.to_string() data-available=available.to_string()
+            data-unattended=unattended.to_string()
             data-can-control=allow_control.to_string() data-refresh-pending=refresh_pending.to_string()
             data-state="idle" data-control="false">
             <div class="desktop-alpha-header">
@@ -1926,7 +1926,11 @@ fn render_device_page(
             } else {
                 "Awaiting agent confirmation."
             };
-            if policy.source == DesktopPolicySource::Workstation && !ctx.is_admin {
+            if policy.source == DesktopPolicySource::Workstation && !policy.applied {
+                "Unattended access requested · Awaiting agent confirmation.".to_owned()
+            } else if policy.source == DesktopPolicySource::Workstation && !policy.endpoint_opted_in {
+                format!("Ask first · Local opt-in is unconfirmed. {status}")
+            } else if policy.source == DesktopPolicySource::Workstation && !ctx.is_admin {
                 format!("Ask first · This workstation allows unattended access for administrators. {status}")
             } else {
                 format!(
@@ -2109,7 +2113,9 @@ fn render_device_page(
                     <a data-device-tab="" href="#device-management">"Manage"</a>
                 </nav>
                 {enrolled_desktop.then(|| desktop_alpha_section(
-                    ctx, d.row.id, desktop_available, desktop_control, refreshing && connected,
+                    ctx, d.row.id, desktop_available, desktop_control,
+                    d.desktop_policy.is_some_and(|p| p.applied && p.endpoint_opted_in && ctx.is_admin
+                        && p.source == DesktopPolicySource::Workstation), refreshing && connected,
                 ))}
                 {desktop_pilot}
                 <div id="device-overview" data-device-panel="">

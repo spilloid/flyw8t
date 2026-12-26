@@ -157,8 +157,9 @@ async fn desktop_policy_edits_require_sudo_and_tightening_discards_exceptions() 
     let outside = preference(&server, foreign_id).await;
     assert!(outside.0);
     let enrolled = admin.get(&server, &device).await;
-    assert!(enrolled.body.contains("Notify with Stop"));
-    assert!(enrolled.body.contains("desktop-policy enable"));
+    assert!(enrolled.body.contains("Unattended access requested"));
+    assert!(!enrolled.body.contains("Notify with Stop"));
+    assert!(!enrolled.body.contains("desktop-policy enable"));
 
     // Force the audit insert to fail and verify both policy rows are rolled back.
     sqlx::query(

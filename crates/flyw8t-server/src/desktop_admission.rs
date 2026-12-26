@@ -10,7 +10,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use flyw8t_domain::{Permission, Role};
-use flyw8t_protocol::desktop::{AppliedPolicy, ConsentMode, DesktopStatus, CAP_DESKTOP_RECEIPTS};
+use flyw8t_protocol::desktop::{
+    AppliedPolicy, ConsentMode, ConsoleState, DesktopStatus, CAP_DESKTOP_RECEIPTS,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -28,6 +30,7 @@ pub(crate) struct Request {
     pub control: bool,
     pub policy: EffectivePolicy,
     pub target: Uuid,
+    pub consent: ConsentMode,
     pub session: Uuid,
     user: Uuid,
     lab: bool,
@@ -53,6 +56,20 @@ fn expired() -> AppError {
     AppError::Conflict("Desktop request expired or changed. Request access again.".into())
 }
 impl Requests {
+    // A confirmed return is single use even when the fresh observation is no
+    // longer eligible. Never invalidate another tab's newer request.
+    fn discard_return(&self, p: &Principal, resume: Option<Uuid>) {
+        let (Some(session), Some(id)) = (p.session_id, resume) else {
+            return;
+        };
+        let mut map = self.0.lock().unwrap();
+        if map
+            .get(&session)
+            .is_some_and(|item| item.id == id && item.request.user == p.user_id)
+        {
+            map.remove(&session);
+        }
+    }
     fn issue(&self, request: Request, resume: Option<Uuid>, fresh: bool) -> AppResult<Response> {
         let mut map = self.0.lock().unwrap();
         let now = Instant::now();
@@ -76,7 +93,7 @@ impl Requests {
             (
                 Phase::Ticket,
                 20,
-                Json(json!({"ticket":id})).into_response(),
+                Json(json!({"ticket":id,"target":request.target})).into_response(),
             )
         } else {
             let next = format!(
@@ -160,25 +177,53 @@ impl EffectivePolicy {
     }
 }
 
-pub(crate) fn unavailable(
+/// Resolve once for the page, admission and every live recheck. The consent mode
+/// and target are part of Request equality, including across a passkey return.
+pub(crate) fn resolve(
     p: &Principal,
     policy: EffectivePolicy,
-    status: Option<&DesktopStatus>,
-) -> Option<&'static str> {
-    let Some(s) = status else {
-        return Some("Waiting for a compatible Windows agent to apply the desktop policy.");
-    };
+    s: &DesktopStatus,
+) -> Result<ConsentMode, &'static str> {
     if s.policy != policy.applied() {
-        return Some("The Windows agent has not applied this policy yet.");
+        return Err("The Windows agent has not applied this policy yet.");
     }
-    if p.role == Role::Admin && policy.allows_unattended() && !s.opted_in {
-        return Some("Unattended access needs local opt-in on this workstation.");
-    }
+    let unattended = p.role == Role::Admin && policy.allows_unattended() && s.opted_in;
     if s.targets.is_empty() {
-        return Some("No unlocked Windows console is available for this provider.");
+        return Err(match (s.console, unattended) {
+            (Some(ConsoleState::SignedOut), false) => "Nobody is signed in to approve this request. Ask first requires a local user.",
+            (Some(ConsoleState::Locked), false) => "Windows is locked. The local user must unlock it to approve this request.",
+            (Some(ConsoleState::SignedOut), true) => "Windows is signed out. This agent cannot control the sign-in screen.",
+            (Some(ConsoleState::Locked), true) => "Windows is locked. This agent cannot control the lock screen.",
+            (Some(ConsoleState::Unlocked), _) => "Windows is unlocked, but the desktop helper is unavailable.",
+            (Some(ConsoleState::Unavailable), _) => "The agent could not verify the Windows console. Refresh to check again.",
+            (None, _) => "This agent requires an unlocked Windows desktop. Sign in or unlock Windows locally, then refresh.",
+        });
     }
-    None
+    Ok(if unattended {
+        ConsentMode::NotifyWithStop
+    } else {
+        ConsentMode::AskFirst
+    })
 }
+
+/// Require agreement in both directions. A server with a key never falls back
+/// to unsigned opens. A pinned endpoint must advertise the matching key ID.
+pub(crate) fn check_signer(
+    state: &Shared,
+    device: Uuid,
+    connection: Uuid,
+) -> Result<(), &'static str> {
+    let supports = |cap| state.registry.has_capability(device, connection, cap);
+    let pinned = supports(flyw8t_protocol::desktop::CAP_SIGNED_DESKTOP);
+    match &state.config.desktop_signer {
+        Some(key) if pinned && supports(&key.capability()) => Ok(()),
+        None if !pinned => Ok(()),
+        _ => Err("Desktop authorization is unavailable. Check the server signing key and this enrollment’s desktop key."),
+    }
+}
+
+pub(crate) const WAITING: &str =
+    "Waiting for a compatible Windows agent to apply the desktop policy.";
 
 async fn principal(state: &Shared, headers: &HeaderMap) -> AppResult<Principal> {
     if crate::origin_is_self(&state.config, headers) != Some(true) {
@@ -228,7 +273,7 @@ async fn check(
     let lab = state.desktop_alpha.is_armed_for(device);
     #[cfg(not(feature = "desktop-pilot"))]
     let lab = false;
-    let choices = if lab {
+    let (choices, consent) = if lab {
         #[cfg(feature = "desktop-pilot")]
         if p.role != Role::Admin
             || policy.source == flyw8t_web::model::DesktopPolicySource::Company
@@ -237,12 +282,14 @@ async fn check(
         {
             return Err(AppError::Forbidden);
         }
-        vec![connection]
+        (vec![connection], ConsentMode::AskFirst)
     } else {
-        let status = state.registry.desktop_status(device);
-        if let Some(msg) = unavailable(p, policy, status.as_ref()) {
-            return Err(AppError::Conflict(msg.into()));
-        }
+        let status = state
+            .registry
+            .desktop_status(device)
+            .ok_or_else(|| AppError::Conflict(WAITING.into()))?;
+        check_signer(state, device, connection).map_err(|msg| AppError::Conflict(msg.into()))?;
+        let consent = resolve(p, policy, &status).map_err(|msg| AppError::Conflict(msg.into()))?;
         if !state
             .registry
             .has_capability(device, connection, CAP_DESKTOP_RECEIPTS)
@@ -251,7 +298,7 @@ async fn check(
                 "Agent session receipts unavailable.".into(),
             ));
         }
-        status.ok_or_else(expired)?.targets
+        (status.targets, consent)
     };
     let target = match target {
         Some(id) if choices.contains(&id) => id,
@@ -267,6 +314,7 @@ async fn check(
             control,
             policy,
             target,
+            consent,
             session,
             user: p.user_id,
             lab,
@@ -295,6 +343,9 @@ pub(crate) async fn recheck(
                 Err("reauthenticate")
             }
         }
+        Err(_) | Ok(Err(AppError::Internal(_) | AppError::RateLimited)) => {
+            Err("verification_unavailable")
+        }
         _ => Err("access_revoked"),
     }
 }
@@ -306,6 +357,8 @@ pub(crate) struct Start {
     control: bool,
     target: Option<Uuid>,
     resume: Option<Uuid>,
+    #[serde(default)]
+    unattended: bool,
 }
 
 pub(crate) async fn admit(
@@ -318,9 +371,19 @@ pub(crate) async fn admit(
     if p.csrf.is_empty() || !web::constant_time_eq(start.csrf.as_bytes(), p.csrf.as_bytes()) {
         return Err(AppError::Forbidden);
     }
-    let c = check(&state, &p, device, start.control, start.target).await?;
+    let c = check(&state, &p, device, start.control, start.target)
+        .await
+        .inspect_err(|_| state.desktop_requests.discard_return(&p, start.resume))?;
+    // A stale page must never promote a click made under Ask first.
+    if start.unattended != (c.request.consent == ConsentMode::NotifyWithStop) {
+        state.desktop_requests.discard_return(&p, start.resume);
+        return Err(AppError::Conflict(
+            "Desktop consent changed. Refresh the device page before connecting.".into(),
+        ));
+    }
     if c.request.target.is_nil() {
         if start.resume.is_some() {
+            state.desktop_requests.discard_return(&p, start.resume);
             return Err(expired());
         }
         let targets: Vec<_> = c

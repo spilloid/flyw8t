@@ -4,6 +4,11 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Windows participants reject altered technician labels, size the notice for the full identity and access description, and discard pending input at grant expiry. A backward clock change cannot restore a pruned desktop authorization.
+
+- Flywat reports whether the Windows console is available and separates the saved desktop policy from confirmed workstation opt-in. Device Activity records confirmed prompt declines and timeouts.
+- Flywat reconnects to the admitted Windows logon and ends desktop sessions when video stalls. Independently provisioned desktop grants can bind the request and technician to a pinned signing key. [Desktop grant configuration](docs/agent-protocol.md#signed-desktop-opens)
+
 - Flywat alpha publishes attested server images after automated checks. Its database readiness response identifies the running alpha build for deployment verification.
 
 - Flywat now uses the enrolled Windows agent for signed-in desktop viewing and control. Approved workstations can opt in to unattended administrator access with a local notice and Stop. Each new session checks authorization and prompts for a passkey when needed.

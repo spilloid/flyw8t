@@ -12,6 +12,12 @@ Open **Devices** and choose a workstation. Its badge shows whether the agent is 
 - Use **Inventory** for reported device details, **Jobs** for individual outcomes and **Activity** for the full timeline when permitted. **Manage** contains device settings and the separate revocation and retirement confirmations.
 - The profile menu includes preferences for hiding the lookout illustration. The beacon is decorative.
 
+## Windows desktop consent
+
+**Manage → Remote desktop → Allow unattended access** saves the workstation preference. The text beside the checkbox shows whether the enrolled agent has confirmed the policy and local opt-in. A company requirement for approval takes precedence. Administrators with both settings confirmed can connect under **Notify with Stop**. Other eligible requests use **Ask first**. If the policy or Windows logon changes during confirmation, make a fresh selection on the device page.
+
+The installed participant serves the unlocked user desktop. The device page can show that an online Windows console is signed out or locked. [Desktop acceptance ledger](desktop-acceptance.md#native-cold-boot-acceptance-remains-open)
+
 ## Keyboard and favorites
 
 Press **Cmd + K** or **Ctrl + K** to find a permitted device by display name, hostname or reported IP address, or to find an available action. Use the arrow keys and **Enter** to choose a result. **Escape** closes the palette. On the device page, **T** and **R** invoke the same Terminal and Run script controls as a click. **?** shows shortcuts.

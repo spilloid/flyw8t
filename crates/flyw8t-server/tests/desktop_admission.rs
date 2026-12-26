@@ -4,11 +4,12 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use common::{ceremony_challenge, enrolled, start_fresh, wait_for, Browser, Response, TestServer};
-use flyw8t_domain::desktop::State;
+use flyw8t_domain::desktop::{ConsentFailure, State};
 use flyw8t_protocol::{
     desktop::{
-        AppliedPolicy, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput,
-        DesktopStatus, EndReason, EndpointReport, CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
+        AppliedPolicy, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
+        DesktopInput, DesktopStatus, EndReason, EndpointReport, CAP_CONSOLE_STATE,
+        CAP_DESKTOP_LIVE, CAP_DESKTOP_PROMPT_OUTCOME, CAP_DESKTOP_RECEIPTS,
     },
     ServerMsg,
 };
@@ -75,16 +76,46 @@ async fn admit(
     target: Option<Uuid>,
     resume: Option<&str>,
 ) -> Response {
+    post_admission(
+        server,
+        actor,
+        path,
+        origin,
+        json!({"csrf": actor.csrf, "control": control, "target": target, "resume": resume}),
+    )
+    .await
+}
+
+async fn unattended_control(
+    server: &TestServer,
+    actor: &Browser,
+    path: &str,
+    target: Uuid,
+) -> Response {
+    post_admission(
+        server,
+        actor,
+        path,
+        &server.state.config.public_url,
+        json!({"csrf": actor.csrf, "control": true, "target": target, "unattended": true}),
+    )
+    .await
+}
+
+async fn post_admission(
+    server: &TestServer,
+    actor: &Browser,
+    path: &str,
+    origin: &str,
+    body: Value,
+) -> Response {
     server
         .request(
             Request::post(format!("{path}/admit"))
                 .header(header::COOKIE, &actor.cookie)
                 .header(header::ORIGIN, origin)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({"csrf": actor.csrf, "control": control, "target": target, "resume": resume})
-                        .to_string(),
-                ))
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await
@@ -136,6 +167,22 @@ async fn expect_closed(socket: &mut Ws) {
 }
 
 fn register(server: &TestServer, device: Uuid) -> (Uuid, mpsc::Receiver<ServerMsg>) {
+    register_with(
+        server,
+        device,
+        vec![
+            CAP_DESKTOP_RECEIPTS.into(),
+            CAP_DESKTOP_LIVE.into(),
+            CAP_DESKTOP_PROMPT_OUTCOME.into(),
+        ],
+    )
+}
+
+fn register_with(
+    server: &TestServer,
+    device: Uuid,
+    capabilities: Vec<String>,
+) -> (Uuid, mpsc::Receiver<ServerMsg>) {
     let (tx, rx) = mpsc::channel(32);
     let connection = Uuid::new_v4();
     assert!(server.state.registry.register(
@@ -147,7 +194,7 @@ fn register(server: &TestServer, device: Uuid) -> (Uuid, mpsc::Receiver<ServerMs
             tx,
             close: CancellationToken::new(),
             physical_console_check: false,
-            capabilities: vec![CAP_DESKTOP_RECEIPTS.into(), CAP_DESKTOP_LIVE.into()],
+            capabilities,
         }
     ));
     (connection, rx)
@@ -184,6 +231,17 @@ async fn open(
         None,
     )
     .await;
+    open_ticket(server, actor, path, control, agent, admitted).await
+}
+
+async fn open_ticket(
+    server: &TestServer,
+    actor: &Browser,
+    path: &str,
+    control: bool,
+    agent: &mut mpsc::Receiver<ServerMsg>,
+    admitted: Response,
+) -> (Ws, ConsentGrant) {
     assert_eq!(admitted.status, StatusCode::OK, "{}", admitted.body);
     let mut socket = connect(server, actor, path).await.unwrap();
     send(
@@ -191,8 +249,13 @@ async fn open(
         json!({"type": "open", "csrf": actor.csrf, "control": control, "ticket": admitted.json()["ticket"]}),
     )
     .await;
-    assert_eq!(message(&mut socket).await["type"], "waiting");
+    let waiting = message(&mut socket).await;
+    assert_eq!(waiting["type"], "waiting");
     let grant = grant(agent).await;
+    assert_eq!(
+        waiting["approval"],
+        grant.policy.mode == ConsentMode::AskFirst
+    );
     (socket, grant)
 }
 
@@ -344,6 +407,7 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         },
         opted_in: false,
         targets,
+        console: None,
     };
     assert_eq!(
         admit(
@@ -415,6 +479,44 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     );
 
     let stale = server.admin().await;
+    // Losing the target during a passkey ceremony consumes that specific return,
+    // even if a legacy endpoint later reports the same target again.
+    let interrupted = server.admin().await;
+    let step = admit(
+        &server,
+        &interrupted,
+        &path,
+        origin,
+        false,
+        Some(target),
+        None,
+    )
+    .await
+    .json();
+    confirm(
+        &server,
+        &interrupted,
+        step["next"].as_str().unwrap(),
+        device,
+    )
+    .await;
+    for targets in [vec![], vec![target, second_target]] {
+        assert!(server
+            .state
+            .registry
+            .apply_desktop_status(device, connection, status(targets)));
+        let retry = admit(
+            &server,
+            &interrupted,
+            &path,
+            origin,
+            false,
+            Some(target),
+            step["resume"].as_str(),
+        )
+        .await;
+        assert_eq!(retry.status, StatusCode::CONFLICT);
+    }
     let pending = admit(&server, &stale, &path, origin, false, Some(target), None).await;
     assert_eq!(
         pending.status,
@@ -474,6 +576,14 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(denied.policy.mode, ConsentMode::AskFirst);
     assert_eq!(denied.binding.capability, Capability::ViewScreen);
     assert_eq!(denied.binding.desktop_incarnation, target);
+    let mut forged = denied.binding;
+    forged.peer_sha256 = [0; 32];
+    for (conn, binding) in [(connection, forged), (Uuid::new_v4(), denied.binding)] {
+        assert!(!server
+            .state
+            .registry
+            .desktop_event(device, conn, binding, DesktopEvent::Timeout,));
+    }
     assert!(server.state.registry.desktop_event(
         device,
         connection,
@@ -484,7 +594,8 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "denied");
     expect_closed(&mut socket).await;
-    wait_state(&server, denied, State::OutcomeUnknown).await;
+    let declined = State::ConsentFailed(ConsentFailure::Declined);
+    wait_state(&server, denied, declined).await;
     if let Ok(mut replay) = connect(&server, &stale, &path).await {
         send(&mut replay, opening).await;
         expect_closed(&mut replay).await;
@@ -523,6 +634,45 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "local_stop");
 
+    // A lock removes all targets. An unlock creates a new incarnation even
+    // when the same Windows user, device and authenticated socket survive.
+    let (mut before_lock, old) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut before_lock, old, connection).await;
+    let pending = admit(&server, &admin, &path, origin, true, Some(target), None).await;
+    assert_eq!(pending.status, StatusCode::OK);
+    receipt_end(&server, old, connection, EndReason::DesktopChanged).await;
+    assert_eq!(message(&mut before_lock).await["reason"], "session_changed");
+    assert_eq!(input_command(&mut agent, old).await, DesktopInput::Stop);
+    assert!(server
+        .state
+        .registry
+        .apply_desktop_status(device, connection, status(vec![])));
+    assert_eq!(
+        admit(&server, &admin, &path, origin, true, None, None)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let unlocked = Uuid::new_v4();
+    assert!(server
+        .state
+        .registry
+        .apply_desktop_status(device, connection, status(vec![unlocked])));
+    let mut stale_socket = connect(&server, &admin, &path).await.unwrap();
+    send(&mut stale_socket, json!({"type":"open", "csrf":admin.csrf, "control":true, "ticket":pending.json()["ticket"]})).await;
+    assert_eq!(message(&mut stale_socket).await["reason"], "access_revoked");
+    expect_closed(&mut stale_socket).await;
+    let (mut after_unlock, new) = open(&server, &admin, &path, unlocked, true, &mut agent).await;
+    assert_eq!(new.binding.desktop_incarnation, unlocked);
+    assert_ne!(new.binding.attempt_id, old.binding.attempt_id);
+    assert!(!server
+        .state
+        .registry
+        .desktop_event(device, connection, old.binding, frame()));
+    confirmed_frame(&server, &mut after_unlock, new, connection).await;
+    receipt_end(&server, new, connection, EndReason::LocalStop).await;
+    assert_eq!(message(&mut after_unlock).await["reason"], "local_stop");
+
     let enabled = admin
         .post(
             &server,
@@ -544,6 +694,7 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         },
         opted_in: false,
         targets: vec![second_target],
+        console: None,
     };
     assert!(server
         .state
@@ -559,12 +710,102 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         None,
     )
     .await;
-    assert_eq!(without_opt_in.status, StatusCode::CONFLICT);
+    assert_eq!(
+        unattended_control(&server, &admin, &path, second_target)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let (mut fallback, fallback_grant) =
+        open_ticket(&server, &admin, &path, true, &mut agent, without_opt_in).await;
+    assert_eq!(fallback_grant.policy.mode, ConsentMode::AskFirst);
+    assert!(server.state.registry.desktop_event(
+        device,
+        connection,
+        fallback_grant.binding,
+        DesktopEvent::Declined
+    ));
+    assert_eq!(message(&mut fallback).await["reason"], "denied");
+    wait_state(&server, fallback_grant, declined).await;
+    let stale = admit(
+        &server,
+        &admin,
+        &path,
+        origin,
+        true,
+        Some(second_target),
+        None,
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::OK);
+    let passkey = server.admin().await;
+    let awaiting = admit(
+        &server,
+        &passkey,
+        &path,
+        origin,
+        true,
+        Some(second_target),
+        None,
+    )
+    .await;
+    assert_eq!(awaiting.status, StatusCode::PRECONDITION_REQUIRED);
+    let awaiting = awaiting.json();
     unattended.opted_in = true;
     assert!(server
         .state
         .registry
         .apply_desktop_status(device, connection, unattended));
+
+    // A freshly rendered return page sees Notify, but the pending request was attended.
+    confirm(
+        &server,
+        &passkey,
+        awaiting["next"].as_str().unwrap(),
+        device,
+    )
+    .await;
+    let changed = post_admission(
+        &server,
+        &passkey,
+        &path,
+        origin,
+        json!({
+            "csrf":passkey.csrf, "control":true, "target":second_target,
+            "resume":awaiting["resume"], "unattended":true
+        }),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::CONFLICT);
+
+    // Neither a stale page nor an already issued Ask first ticket may skip approval.
+    assert_eq!(
+        admit(
+            &server,
+            &admin,
+            &path,
+            origin,
+            true,
+            Some(second_target),
+            None
+        )
+        .await
+        .status,
+        StatusCode::CONFLICT
+    );
+    let mut stale_socket = connect(&server, &admin, &path).await.unwrap();
+    send(
+        &mut stale_socket,
+        json!({"type":"open", "csrf":admin.csrf, "control":true, "ticket":stale.json()["ticket"]}),
+    )
+    .await;
+    assert_eq!(message(&mut stale_socket).await["reason"], "access_revoked");
+    assert_eq!(
+        unattended_control(&server, &assigned, &path, second_target)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
 
     let (mut attended, attended_grant) =
         open(&server, &assigned, &path, second_target, true, &mut agent).await;
@@ -579,10 +820,40 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     let ended = message(&mut attended).await;
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "timeout");
-    wait_state(&server, attended_grant, State::OutcomeUnknown).await;
+    wait_state(
+        &server,
+        attended_grant,
+        State::ConsentFailed(ConsentFailure::TimedOut),
+    )
+    .await;
+    let activity = admin
+        .get(&server, &format!("/devices/{device}/activity"))
+        .await;
+    assert_eq!(activity.status, StatusCode::OK);
+    assert!(activity
+        .body
+        .contains("Native desktop request declined at the workstation"));
+    assert!(activity
+        .body
+        .contains("Native desktop approval prompt timed out"));
 
+    // A notice is not a request for consent. Ignore false consent evidence.
+    let invalid = unattended_control(&server, &admin, &path, second_target).await;
+    let (mut notice, notice_grant) =
+        open_ticket(&server, &admin, &path, true, &mut agent, invalid).await;
+    assert_eq!(notice_grant.policy.mode, ConsentMode::NotifyWithStop);
+    assert!(server.state.registry.desktop_event(
+        device,
+        connection,
+        notice_grant.binding,
+        DesktopEvent::Declined,
+    ));
+    assert_eq!(message(&mut notice).await["reason"], "unavailable");
+    wait_state(&server, notice_grant, State::OutcomeUnknown).await;
+
+    let ticket = unattended_control(&server, &admin, &path, second_target).await;
     let (mut control, unattended_grant) =
-        open(&server, &admin, &path, second_target, true, &mut agent).await;
+        open_ticket(&server, &admin, &path, true, &mut agent, ticket).await;
     assert_eq!(unattended_grant.policy.mode, ConsentMode::NotifyWithStop);
     assert_eq!(
         unattended_grant.binding.capability,
@@ -591,16 +862,7 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(unattended_grant.binding.desktop_incarnation, second_target);
     confirmed_frame(&server, &mut control, unattended_grant, connection).await;
     expire_sudo(&server, &admin).await;
-    let fresh = admit(
-        &server,
-        &admin,
-        &path,
-        origin,
-        true,
-        Some(second_target),
-        None,
-    )
-    .await;
+    let fresh = unattended_control(&server, &admin, &path, second_target).await;
     assert_eq!(fresh.status, StatusCode::PRECONDITION_REQUIRED);
     assert!(tokio::time::timeout(Duration::from_secs(1), control.next())
         .await
@@ -634,10 +896,352 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         DesktopInput::Stop
     );
     receipt_end(&server, unattended_grant, connection, EndReason::Revoked).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
     let invitations: i64 = sqlx::query_scalar("SELECT count(*) FROM support_sessions")
         .fetch_one(&server.state.db)
         .await
         .unwrap();
     assert_eq!(invitations, 0);
+
+    // When the built adapter is supplied, verify that a native attempt ID
+    // cannot become an attended invitation or reveal a participant decision.
+    if let Some(binary) = std::env::var_os("FLYW8T_TEST_MCP_BINARY") {
+        let mut mcp = common::mcp::Mcp::start_screenshot(binary, &server).await;
+        for attempt in [denied, attended_grant, notice_grant, unattended_grant] {
+            let id = attempt.binding.attempt_id;
+            for (name, args) in [
+                ("support_session_status", json!({"session_id":id})),
+                (
+                    "support_screenshot",
+                    json!({"session_id":id,"request_id":Uuid::new_v4()}),
+                ),
+            ] {
+                let response = mcp
+                    .call("tools/call", json!({"name":name,"arguments":args}))
+                    .await;
+                assert_eq!(response["isError"], true);
+                assert!(response["structuredContent"].is_null());
+                let blocks = response["content"].as_array().unwrap();
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0]["type"], "text");
+                assert_eq!(
+                    blocks[0]["text"],
+                    "The session or API route is unavailable to this technician."
+                );
+            }
+        }
+        mcp.stop().await;
+        println!("MCP rejected all native desktop receipt IDs");
+    }
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn live_desktop_distinguishes_endpoint_failures_and_verification_timeout() {
+    let server = start_fresh().await;
+    let (admin, _, endpoint) = enrolled(&server).await;
+    let device = endpoint.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let path = format!("/api/devices/{device}/desktop");
+    let (connection, mut agent) = register(&server, device);
+    let target = Uuid::new_v4();
+    assert!(server.state.registry.apply_desktop_status(
+        device,
+        connection,
+        DesktopStatus {
+            policy: AppliedPolicy {
+                revision: 0,
+                mode: ConsentMode::AskFirst,
+            },
+            opted_in: false,
+            targets: vec![target],
+            console: None,
+        },
+    ));
+
+    // The agent can stop producing video while both sockets stay connected.
+    // No browser timer or endpoint disconnection should be needed to stop input.
+    let (mut stalled, silent) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut stalled, silent, connection).await;
+    let end = tokio::time::timeout(Duration::from_secs(15), stalled.next())
+        .await
+        .expect("relay kept renewing a session with no new frames")
+        .unwrap()
+        .unwrap();
+    let status: Value = serde_json::from_str(end.to_text().unwrap()).unwrap();
+    assert_eq!(status, json!({"type":"ended","reason":"media_stalled"}));
+    assert_eq!(input_command(&mut agent, silent).await, DesktopInput::Stop);
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    wait_state(&server, silent, State::Started).await;
+    receipt_end(&server, silent, connection, EndReason::Revoked).await;
+    expect_closed(&mut stalled).await;
+
+    // A browser cannot manufacture an endpoint timeout.
+    let (mut browser, forged) = open(&server, &admin, &path, target, true, &mut agent).await;
+    send(&mut browser, json!({"type": "timeout"})).await;
+    assert_eq!(message(&mut browser).await["reason"], "closed");
+    wait_state(&server, forged, State::OutcomeUnknown).await;
+
+    // A late decision cannot replace an established session's end receipt.
+    let (mut active, started) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut active, started, connection).await;
+    assert!(server.state.registry.desktop_event(
+        device,
+        connection,
+        started.binding,
+        DesktopEvent::Timeout,
+    ));
+    assert_eq!(message(&mut active).await["reason"], "unavailable");
+    receipt_end(&server, started, connection, EndReason::Revoked).await;
+
+    for (reason, browser_reason) in [
+        (EndReason::TransportLost, "transport_lost"),
+        (EndReason::WorkerExited, "worker_exited"),
+    ] {
+        let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+        confirmed_frame(&server, &mut socket, grant, connection).await;
+        receipt_end(&server, grant, connection, reason).await;
+        assert_eq!(
+            message(&mut socket).await,
+            json!({"type": "ended", "reason": browser_reason})
+        );
+        assert_eq!(input_command(&mut agent, grant).await, DesktopInput::Stop);
+        expect_closed(&mut socket).await;
+    }
+
+    let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut socket, grant, connection).await;
+    let mut lock = server.state.db.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(grant.binding.technician.browser_session_id)
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    // Keep the row locked until the relay reports its timeout.
+    let ended = message(&mut socket).await;
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        ended,
+        json!({"type": "ended", "reason": "verification_unavailable"})
+    );
+    assert_eq!(input_command(&mut agent, grant).await, DesktopInput::Stop);
+    receipt_end(&server, grant, connection, EndReason::Revoked).await;
+    expect_closed(&mut socket).await;
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+
+    // Legacy agents also emitted Declined on close and Timeout before a prompt appeared.
+    let (legacy, mut agent) = register_with(
+        &server,
+        device,
+        vec![CAP_DESKTOP_RECEIPTS.into(), CAP_DESKTOP_LIVE.into()],
+    );
+    assert!(server.state.registry.apply_desktop_status(
+        device,
+        legacy,
+        DesktopStatus {
+            policy: AppliedPolicy {
+                revision: 0,
+                mode: ConsentMode::AskFirst,
+            },
+            opted_in: false,
+            targets: vec![target],
+            console: None,
+        },
+    ));
+    for event in [DesktopEvent::Declined, DesktopEvent::Timeout] {
+        let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+        assert!(server
+            .state
+            .registry
+            .desktop_event(device, legacy, grant.binding, event,));
+        assert_eq!(message(&mut socket).await["reason"], "unavailable");
+        wait_state(&server, grant, State::OutcomeUnknown).await;
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn console_observation_does_not_authorize_a_desktop() {
+    let server = start_fresh().await;
+    let (admin, _, endpoint) = enrolled(&server).await;
+    let device = endpoint.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let path = format!("/api/devices/{device}/desktop");
+    let origin = &server.state.config.public_url;
+    let (connection, mut agent) = register_with(
+        &server,
+        device,
+        vec![
+            CAP_DESKTOP_LIVE.into(),
+            CAP_DESKTOP_RECEIPTS.into(),
+            CAP_CONSOLE_STATE.into(),
+        ],
+    );
+    let apply = |status| {
+        server
+            .state
+            .registry
+            .apply_desktop_status(device, connection, status)
+    };
+    let mut status = DesktopStatus {
+        policy: AppliedPolicy {
+            revision: 0,
+            mode: ConsentMode::AskFirst,
+        },
+        opted_in: true,
+        targets: vec![],
+        console: None,
+    };
+    assert!(!apply(status.clone()));
+    for (state, reason) in [
+        (ConsoleState::SignedOut, "Nobody is signed in"),
+        (ConsoleState::Locked, "Windows is locked"),
+        (ConsoleState::Unavailable, "could not verify"),
+    ] {
+        status.console = Some(state);
+        assert!(apply(status.clone()));
+        let response = admit(&server, &admin, &path, origin, true, None, None).await;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert!(response.body.contains(reason), "{}", response.body);
+        let page = admin.get(&server, &format!("/devices/{device}")).await;
+        assert!(page.body.contains(reason));
+        assert!(page.body.contains(r#"data-available="false""#));
+        let mut inconsistent = status.clone();
+        inconsistent.targets.push(Uuid::new_v4());
+        assert!(!apply(inconsistent));
+    }
+    assert!(agent.try_recv().is_err());
+    let saved = admin
+        .post(
+            &server,
+            &format!("/devices/{device}/desktop-policy"),
+            &[("policy", "enabled"), ("revision", "0")],
+        )
+        .await;
+    assert!(saved.location().contains("m=desktop-policy-saved"));
+    status.policy = AppliedPolicy {
+        revision: sqlx::query_scalar("SELECT desktop_policy_revision FROM devices WHERE id = $1")
+            .bind(device)
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap(),
+        mode: ConsentMode::NotifyWithStop,
+    };
+    status.console = Some(ConsoleState::SignedOut);
+    assert!(apply(status.clone()));
+    let page = admin.get(&server, &format!("/devices/{device}")).await;
+    assert!(page.body.contains("cannot control the sign-in screen"));
+    assert!(page.body.contains(r#"data-available="false""#));
+    status.console = Some(ConsoleState::Unlocked);
+    status.targets.push(Uuid::new_v4());
+    assert!(apply(status));
+    let page = admin.get(&server, &format!("/devices/{device}")).await;
+    assert!(page.body.contains(r#"data-unattended="true""#));
+    assert!(page.body.contains(r#"data-available="true""#));
+
+    let (incompatible, _rx) = register_with(&server, device, vec![]);
+    let page = admin.get(&server, &format!("/devices/{device}")).await;
+    assert!(page.body.contains("Connected · live"));
+    assert!(page
+        .body
+        .contains("does not support enrolled Windows desktop sessions"));
+    assert!(!page.body.contains("while this device is offline"));
+    assert!(page.body.contains(r#"data-available="false""#));
+    server.state.registry.unregister(device, incompatible);
+    let page = admin.get(&server, &format!("/devices/{device}")).await;
+    assert!(page.body.contains("while this device is offline"));
+    assert!(!page.body.contains("Connected · live"));
+    assert!(!page
+        .body
+        .contains("does not support enrolled Windows desktop sessions"));
+    assert!(page.body.contains(r#"data-available="false""#));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn desktop_key_mismatch_never_creates_an_unsigned_fallback() {
+    use flyw8t_agent::desktop_policy::DesktopAuthority;
+    use ring::signature::Ed25519KeyPair;
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    file.write_all(private.as_ref()).unwrap();
+    let signer = flyw8t_server::config::DesktopSigner::load(file.path()).unwrap();
+    drop(file);
+    for configured in [None, Some(signer)] {
+        let mut config = common::test_config(&common::fresh_database().await);
+        let signing = configured.is_some();
+        config.desktop_signer = configured;
+        let server = common::start(config).await;
+        let (admin, _, endpoint) = enrolled(&server).await;
+        let device = endpoint.device_id;
+        sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+            .bind(device)
+            .execute(&server.state.db)
+            .await
+            .unwrap();
+        let path = format!("/api/devices/{device}/desktop");
+        for authority in [
+            DesktopAuthority::Pinned([4; 32]),
+            DesktopAuthority::Unavailable,
+            DesktopAuthority::LegacySignedIn,
+        ] {
+            if !signing && authority == DesktopAuthority::LegacySignedIn {
+                continue;
+            }
+            let mut caps = vec![CAP_DESKTOP_LIVE.into(), CAP_DESKTOP_RECEIPTS.into()];
+            authority.advertise(&mut caps);
+            let (connection, mut agent) = register_with(&server, device, caps);
+            let target = Uuid::new_v4();
+            assert!(server.state.registry.apply_desktop_status(
+                device,
+                connection,
+                DesktopStatus {
+                    policy: AppliedPolicy {
+                        revision: 0,
+                        mode: ConsentMode::AskFirst
+                    },
+                    opted_in: true,
+                    targets: vec![target],
+                    console: None,
+                }
+            ));
+            let page = admin.get(&server, &format!("/devices/{device}")).await;
+            assert!(page.body.contains("Connected · live"));
+            assert!(page.body.contains("server signing key"));
+            assert!(page.body.contains(r#"data-available="false""#));
+            for control in [false, true] {
+                let response = admit(
+                    &server,
+                    &admin,
+                    &path,
+                    &server.state.config.public_url,
+                    control,
+                    Some(target),
+                    None,
+                )
+                .await;
+                assert_eq!(response.status, StatusCode::CONFLICT);
+                assert!(response.body.contains("server signing key"));
+            }
+            assert!(agent.try_recv().is_err());
+        }
+        let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM native_desktop_attempts")
+            .fetch_one(&server.state.db)
+            .await
+            .unwrap();
+        assert_eq!(attempts, 0);
+        server.stop().await;
+    }
 }

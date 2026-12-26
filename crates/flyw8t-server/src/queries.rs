@@ -357,6 +357,8 @@ pub async fn device_activity<const PAGE: usize>(
              SELECT a.at, 0::smallint AS source, a.id,
                     CASE WHEN a.action IN ('device.support.connected', 'device.support.ended',
                                            'device.native_desktop.started', 'device.native_desktop.ended',
+                                           'device.native_desktop.consent_declined',
+                                           'device.native_desktop.consent_timed_out',
                                            'device.native_desktop.outcome_unknown')
                          THEN coalesce(a.detail->>'technician', a.actor_label) ELSE a.actor_label END AS actor,
                     CASE a.action
@@ -398,6 +400,8 @@ pub async fn device_activity<const PAGE: usize>(
                          WHEN 'device.agent_update_delivery' THEN a.detail->'approved_candidate'->>'version'
                          END AS reported_version,
                     CASE WHEN a.action IN ('device.native_desktop.started', 'device.native_desktop.ended',
+                                           'device.native_desktop.consent_declined',
+                                           'device.native_desktop.consent_timed_out',
                                            'device.native_desktop.outcome_unknown')
                          THEN jsonb_build_object('attempt_id', a.detail->'attempt_id',
                                                  'desktop', a.detail->'desktop') END AS native_desktop
@@ -576,6 +580,8 @@ pub async fn device_activity<const PAGE: usize>(
                     "device.browser_rdp.configured" => "Browser RDP connection updated",
                     "device.support.connected" => "Linked screen share connected",
                     "device.support.ended" => "Linked screen share ended",
+                    "device.native_desktop.consent_declined" => "Native desktop request declined at the workstation",
+                    "device.native_desktop.consent_timed_out" => "Native desktop approval prompt timed out",
                     "device.native_desktop.started" => "Device confirmed native desktop session start",
                     "device.native_desktop.ended" => "Device confirmed native desktop session end",
                     "device.native_desktop.start_unknown" => "Native desktop session start outcome unknown",

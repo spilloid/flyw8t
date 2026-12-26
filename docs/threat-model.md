@@ -120,6 +120,14 @@ The operator-approved [release gates](roadmap.md) are the current production con
 7. External penetration test.
 8. ~~`enroll` should create and lock the state folder before it writes the device key~~ (done 2026-11-07, dev-process row 36).
 
+## Enrolled Windows desktop relay
+
+A pinned agent verifies a [dedicated signature](agent-protocol.md#signed-desktop-opens) before opening the local participant. The device key authenticates the agent separately. A mismatched signing key, relabeled operator, substituted target, changed policy, wider capability or altered deadline fails admission. An enrollment-scoped local opt-in and a visible notice with Stop are still required for unattended access. A new desktop invalidates the old authority. A reconnect to a replacement logon needs a fresh selection.
+
+The server authenticates the technician, signs grants, hosts the viewer and terminates both TLS connections. A compromised console can exercise its authority on opted-in devices and observe media and input. The ticket digest binds the relay request and does not prove an independent media peer. The grant signature does not sign policy distribution or individual input messages. A stolen key alone lacks an authenticated device route and cannot supply local consent. A local administrator controls trust files. Missing pins on both sides retain the legacy signed-in trust boundary. Key provisioning, removal, rotation, secure storage, independent review and physical trials remain release gates.
+
+Never infer a supported sign-in target from Winlogon, a lock flag, console presence or an empty user name alone. Secure prompts can share a desktop with logon. Separate authority, trusted notice and local Stop, application of Windows security policy, input cleanup and proof of the intended handoff are required before enabling such a provider. No passwords, frame contents or keystrokes belong in the evidence ledger.
+
 ## Attended support
 
 Attended (consent-based, browser screen view) sessions have their own threat analysis in [attended-support.md](attended-support.md#threats-specific-to-attended-support): consent before any signaling, single-use invitations, signaling-tampering detection through a committed security code (not a defense against a compromised flyw8t server), and no capability beyond viewing what the participant chooses.

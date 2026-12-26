@@ -7,6 +7,8 @@
 
 #![allow(dead_code)]
 
+pub mod mcp;
+
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request, StatusCode};

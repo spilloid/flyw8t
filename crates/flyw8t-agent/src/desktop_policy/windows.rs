@@ -55,6 +55,31 @@ fn protected_enrollment(state_dir: &Path) -> Result<(PathBuf, Enrollment)> {
     Ok((state, enrollment))
 }
 
+/// A separate, locally provisioned record. Never learn a pin from a session
+/// request or a policy message. An unreadable or mismatched pin disables desktop.
+pub(crate) fn desktop_authority(state: &Path, org: Uuid, device: Uuid) -> super::DesktopAuthority {
+    use super::DesktopAuthority;
+    let read = || -> Result<DesktopAuthority> {
+        let (dir, enrollment) = protected_enrollment(state)?;
+        ensure!(
+            enrollment.organization_id == org && enrollment.device_id == device,
+            "enrollment changed"
+        );
+        let path = dir.join("desktop-grant-v1.json");
+        if !checked_marker(&path)? {
+            return Ok(DesktopAuthority::LegacySignedIn);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)?;
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes)?;
+        DesktopAuthority::from_record(&bytes, org, device)
+    };
+    read().unwrap_or(DesktopAuthority::Unavailable)
+}
+
 fn checked_marker(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => {

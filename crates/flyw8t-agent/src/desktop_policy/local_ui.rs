@@ -1,5 +1,6 @@
 //! A same-image participant for approval and a visible Stop control on the user desktop.
 
+use crate::desktop_media::{GrantDeadline, Media};
 use crate::terminal::attended::{
     connect_participant, installed_participant_available, launch_participant, recv, runtime, send,
     service_pipe, verify_pipe_client, ParticipantKind, ParticipantStage,
@@ -16,8 +17,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio::sync::mpsc;
-use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio::time::{self as tokio_time, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -122,6 +124,8 @@ struct Offer {
     technician: String,
     capability: Capability,
     mode: ConsentMode,
+    #[serde(with = "time::serde::rfc3339")]
+    active_until: OffsetDateTime,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -131,6 +135,7 @@ enum Observation {
     Released,
     Ready,
     Declined,
+    TimedOut,
     Stopped,
     DesktopChanged,
 }
@@ -146,6 +151,20 @@ pub struct LocalConsentUi {
     started: bool,
 }
 
+// The signed identity must survive the native notice unchanged. Sanitizing
+// or truncating here could give two different technicians the same label.
+fn valid_technician(label: &str) -> bool {
+    !label.is_empty() && label == clean_label(label)
+}
+
+#[test]
+fn notice_must_preserve_the_exact_technician() {
+    assert!(valid_technician("support@example.test"));
+    for label in ["", " support", "tech\u{202e}name", &"a".repeat(101)] {
+        assert!(!valid_technician(label));
+    }
+}
+
 impl LocalConsentUi {
     pub fn launch(
         console: &SignedInConsole,
@@ -153,14 +172,17 @@ impl LocalConsentUi {
         capability: Capability,
         mode: ConsentMode,
         timeout: Duration,
+        active_until: OffsetDateTime,
     ) -> Result<Self> {
         ensure!(
             installed_participant_available(),
             "the installed Windows participant is unavailable"
         );
         ensure!(console.is_current(), "the Windows console changed");
-        let technician = clean_label(&technician);
-        ensure!(!technician.is_empty(), "no technician was identified");
+        ensure!(
+            valid_technician(&technician),
+            "invalid technician display name"
+        );
         ensure!(
             !timeout.is_zero(),
             "the desktop consent request has expired"
@@ -169,6 +191,7 @@ impl LocalConsentUi {
             technician,
             capability,
             mode,
+            active_until,
         };
         let deadline = Instant::now() + timeout.min(MAX_PROMPT);
         let (send_events, events) = mpsc::channel(2);
@@ -274,6 +297,7 @@ async fn serve(
     cancel: &CancellationToken,
     mut link: Link,
 ) -> Result<LocalUiEvent> {
+    let grant_deadline = GrantDeadline::new(offer.active_until)?;
     let (token, current) = active_console()?;
     if console.identity != current || !console.same_generation() {
         return Ok(LocalUiEvent::Ended(EndReason::DesktopChanged));
@@ -294,13 +318,13 @@ async fn serve(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(LocalUiEvent::Ended(EndReason::Revoked)),
-        _ = time::sleep_until(deadline) => return Ok(LocalUiEvent::TimedOut),
-        result = time::timeout(PIPE_TIMEOUT, pipe.connect()) => result??,
+        _ = tokio_time::sleep_until(deadline) => return Ok(LocalUiEvent::Ended(EndReason::WorkerExited)),
+        result = tokio_time::timeout(PIPE_TIMEOUT, pipe.connect()) => result??,
     }
     verify_pipe_client(&pipe, &child, &console.identity)?;
     let mut pipe = frame(pipe);
     send(&mut pipe, &offer).await?;
-    let mut timer = time::interval(UI_CHECK);
+    let mut timer = tokio_time::interval(UI_CHECK);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ready = false;
     let mut active = false;
@@ -308,20 +332,31 @@ async fn serve(
         tokio::select! {
             biased;
             _=cancel.cancelled()=>break LocalUiEvent::Ended(EndReason::Revoked),
-            _=time::sleep_until(deadline),if !ready=>break LocalUiEvent::TimedOut,
+            _=tokio_time::sleep_until(grant_deadline.monotonic().into())=>break LocalUiEvent::Ended(EndReason::Revoked),
+            // A service deadline cannot prove that a participant saw a prompt.
+            _=tokio_time::sleep_until(deadline),if !ready=>break LocalUiEvent::Ended(EndReason::WorkerExited),
             _=timer.tick()=>{
+                if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                 if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
                 if link.lease.lock().unwrap().elapsed()>Duration::from_secs(4){break LocalUiEvent::Ended(EndReason::TransportLost)}
             }
             result=recv::<_,Observation>(&mut pipe)=>match result? {
                 Observation::Ready if !ready && console.is_current() && !child.exited() && Instant::now()<deadline=>{
+                    if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                     ready=true; open.store(true,Ordering::Release);
                     events.try_send(LocalUiEvent::Ready).map_err(|_|anyhow::anyhow!("desktop receiver unavailable"))?;
                 }
                 Observation::Frame(bytes) if active && console.is_current()=>{
+                    if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                     if events.try_send(LocalUiEvent::Frame(bytes)).is_err(){break LocalUiEvent::Ended(EndReason::TransportLost)}
                 }
-                Observation::Declined if !ready && offer.mode==ConsentMode::AskFirst=>break LocalUiEvent::Declined,
+                Observation::Released if active=>{
+                    let _=link.cleaned.send(());
+                    let reason=if grant_deadline.check().is_err(){EndReason::Revoked}else{EndReason::WorkerExited};
+                    return Ok(LocalUiEvent::Ended(reason));
+                }
+                Observation::Declined if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::Declined,
+                Observation::TimedOut if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::TimedOut,
                 Observation::Stopped if ready=>break LocalUiEvent::Ended(EndReason::LocalStop),
                 Observation::DesktopChanged=>break LocalUiEvent::Ended(EndReason::DesktopChanged),
                 _=>break LocalUiEvent::Ended(EndReason::WorkerExited),
@@ -329,6 +364,7 @@ async fn serve(
             instruction=link.input.recv(),if ready=>{
                 let Some(command)=instruction else{break LocalUiEvent::Ended(EndReason::TransportLost)};
                 if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
+                if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                 match command{
                     Instruction::Start if !active && Instant::now()<deadline=>active=true,
                     Instruction::Input(_) if active && offer.capability==Capability::ControlInput=>{},
@@ -341,7 +377,7 @@ async fn serve(
     open.store(false, Ordering::Release);
     if active {
         // Do not attest cleanup from a lost pipe, process exit or timeout.
-        let _ = time::timeout(Duration::from_millis(800), async {
+        let _ = tokio_time::timeout(Duration::from_millis(800), async {
             let _ = send(&mut pipe, &Instruction::Stop).await;
             while let Ok(reply) = recv::<_, Observation>(&mut pipe).await {
                 if reply == Observation::Released {
@@ -372,11 +408,12 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
         &mut ParticipantStage::OpenPipe,
     )?;
     let mut pipe = frame(pipe);
-    let offer: Offer = time::timeout(PIPE_TIMEOUT, recv(&mut pipe)).await??;
+    let offer: Offer = tokio_time::timeout(PIPE_TIMEOUT, recv(&mut pipe)).await??;
     ensure!(
-        !offer.technician.is_empty() && offer.technician == clean_label(&offer.technician),
+        valid_technician(&offer.technician),
         "invalid technician display name"
     );
+    let grant_deadline = GrantDeadline::new(offer.active_until)?;
     let capability = offer.capability;
     let session = identity.session;
     let (post, mut events) = mpsc::channel(2);
@@ -385,26 +422,31 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
         .spawn(move || {
             let _ = consent_window::show(offer, identity, post);
         })?;
-    let mut media: Option<crate::desktop_media::Media> = None;
+    let mut media: Option<Media> = None;
     let mut ready = false;
     loop {
         tokio::select! {
             biased;
+            _=tokio_time::sleep_until(grant_deadline.monotonic().into())=>break,
             next=events.recv()=>{
                 let Some(next)=next else{break};
+                if grant_deadline.check().is_err(){break}
                 send(&mut pipe,&next).await?;
                 if next!=Observation::Ready{break}
                 ready=true;
             }
-            instruction=recv::<_,Instruction>(&mut pipe)=>match instruction?{
-                Instruction::Start if ready && media.is_none() && consent_window::ordinary_desktop(session)=>{
-                    media=Some(crate::desktop_media::Media::start(capability,session)?);
+            instruction=recv::<_,Instruction>(&mut pipe)=>{
+                if grant_deadline.check().is_err(){break}
+                match instruction?{
+                    Instruction::Start if ready && media.is_none() && consent_window::ordinary_desktop(session)=>{
+                        media=Some(Media::start(capability,session,grant_deadline)?);
+                    }
+                    Instruction::Input(input) if capability==Capability::ControlInput && consent_window::ordinary_desktop(session)=>{
+                        let Some(worker)=media.as_ref() else{break};
+                        if worker.input(input).is_err(){break}
+                    }
+                    _=>break,
                 }
-                Instruction::Input(input) if capability==Capability::ControlInput && consent_window::ordinary_desktop(session)=>{
-                    let Some(worker)=media.as_ref() else{break};
-                    worker.input(input)?;
-                }
-                _=>break,
             },
             bytes=async{media.as_mut().unwrap().next().await},if media.is_some()=>{
                 let Some(bytes)=bytes else{break};
@@ -412,7 +454,8 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
                 use base64::Engine;
                 let event=Observation::Frame(base64::engine::general_purpose::STANDARD.encode(bytes));
                 let payload=serde_json::to_vec(&event)?;
-                time::timeout(Duration::from_millis(500),pipe.send(payload.as_slice())).await??;
+                if grant_deadline.check().is_err(){break}
+                tokio_time::timeout(Duration::from_millis(500),pipe.send(payload.as_slice())).await??;
             }
         }
     }

@@ -20,6 +20,25 @@ pub enum PhysicalDesktop {
     SignedIn,
 }
 
+/// Capability values fit the gateway's 64-character limit. Only a public
+/// fingerprint travels here. The verification key always comes from local state.
+pub const CAP_SIGNED_DESKTOP: &str = "desktop.grant.v1";
+
+pub fn signer_capability(public: &[u8]) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let hash = ring::digest::digest(&ring::digest::SHA256, public);
+    format!(
+        "{CAP_SIGNED_DESKTOP}.{}",
+        URL_SAFE_NO_PAD.encode(hash.as_ref())
+    )
+}
+
+/// Sign the exact typed authorization and the identity shown on the local
+/// notice. A fresh endpoint target is scoped to one enrollment connection.
+pub fn grant_message(grant: &ConsentGrant, technician: &str) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&("flyw8t/desktop/open/v1", grant, technician))
+}
+
 /// The binding from the original grant. The desktop incarnation is opaque
 /// outside the endpoint. The peer fingerprint identifies the authorized viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +171,22 @@ impl std::fmt::Debug for PilotFrame {
 
 /// Negotiated on the authenticated device socket. Older agents receive no new commands.
 pub const CAP_DESKTOP_LIVE: &str = "desktop.signed_in.v1";
+/// Support for reporting physical console state independently of session targets.
+pub const CAP_CONSOLE_STATE: &str = "desktop.console_state.v1";
+/// Declined and Timeout come only from the visible Ask first prompt. Older agents
+/// could report a dismissal as Declined or a startup deadline as Timeout.
+pub const CAP_DESKTOP_PROMPT_OUTCOME: &str = "desktop.prompt_outcome.v1";
 pub const MAX_DESKTOP_FRAME: usize = 700 * 1024;
+
+/// A local observation only. No Windows user or session identifiers travel on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleState {
+    SignedOut,
+    Locked,
+    Unlocked,
+    Unavailable,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +195,9 @@ pub struct DesktopStatus {
     pub opted_in: bool,
     /// Opaque active session incarnations. No user names or Windows identifiers.
     pub targets: Vec<Uuid>,
+    /// Absent on legacy connections. Never interpret presence as authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<ConsoleState>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,5 +1,13 @@
 # Development process log
 
+## Flywat alpha Windows desktop port · 2026-12-26
+
+The [#57](https://github.com/spilloid/flyw8t/issues/57) candidate ports the signed-in Windows console, effective consent, authenticated prompt outcomes, pinned desktop grants and target-bound reconnect to the alpha image lineage. The viewer and relay end stalled sessions. The endpoint fails closed if the authorization clock moves backwards. The alpha browser approval, Guacamole handoff, per-console Windows installation and lab provider stay available through their existing paths.
+
+The local opt-in instructions select the enrolled console explicitly so a second Windows installation cannot redirect approval to the default service. The follow-up checks both the UTC and elapsed deadline in the Windows participant. The notice must fit the full technician and permission text before Ready. No installed agent or policy changes are part of this server deployment.
+
+The candidate carries PostgreSQL admission and receipt checks, Chromium with a simulated enrolled endpoint, and the focused Windows observer fixture. The compiled MCP adapter check covers rejection of native attempt IDs by both attended support calls. The alpha image retains its existing verification and provenance workflow. Native Windows, protected signing and cold-boot evidence are tracked in the [acceptance ledger](desktop-acceptance.md).
+
 ## Flywat alpha promotion · 2026-12-26
 
 The alpha image workflow checks the server, adapter and compiled MCP browser workflow before publication. It uses the full parity runner when present. Each successful build records a GitHub provenance attestation against the image digest. Only the Flywat Dockerfile supplies the compile-time build ID returned on successful database readiness. The deployment controller must compare that ID to the intended build and verify the image digest separately. A ready response cannot prove Windows agent behavior.

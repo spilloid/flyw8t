@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Flyw8t QA | Loading</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; background:#101022; color:#f6f5ff; font:16px/1.45 "Segoe UI",system-ui,sans-serif; --tone:#b5a3ff }
+  body[data-state="MATCH"] { --tone:#5de6b8 }
+  body[data-state="FAIL"] { --tone:#ff928d }
+  main { width:min(960px,92vw); margin:auto; min-height:100svh; display:grid; grid-template-rows:12svh 31svh 35svh 22svh }
+  header,footer { display:flex; align-items:center; gap:12px; justify-content:space-between; color:#c5c3d9; font-size:clamp(12px,1.6vw,16px) }
+  header { border-bottom:1px solid #353550 }
+  strong { color:#f6f5ff; font-size:1.12em }
+  section { display:flex; flex-direction:column; justify-content:center }
+  h1 { margin:0; font-size:clamp(24px,min(6.8vw,10vh),70px); letter-spacing:-.045em; line-height:1.15; color:var(--tone) }
+  p { margin:7px 0 0; color:#cdcae7; font-size:clamp(13px,2vw,19px) }
+  textarea { width:100%; height:100%; border:2px solid #59557c; border-radius:14px; background:#1d1c34; resize:none;
+    color:white; padding:clamp(12px,3vw,32px); font:500 clamp(17px,4.25vw,36px)/1.45 "Segoe UI",system-ui,sans-serif; caret-color:#c0adff }
+  textarea:focus { border-color:var(--tone); outline:3px solid #ffffff20 }
+  textarea::placeholder { color:#a9a7cc }
+  output,code { font-variant-numeric:tabular-nums; color:var(--tone); white-space:nowrap }
+  footer { align-items:flex-start; padding-top:3vh }
+  @media(max-height:420px) { header { font-size:11px } p { margin:2px 0 0 } footer { font-size:11px } }
+</style>
+<main>
+  <header><strong>Flyw8t &nbsp; / &nbsp; Input check</strong><code id="run"></code></header>
+  <section aria-live="polite">
+    <h1 id="status">Waiting for a click</h1>
+    <p id="hint">Click inside the box through the viewer, then type the test sentence.</p>
+  </section>
+  <textarea autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+    aria-label="Test sentence" placeholder="The factory is still running."></textarea>
+  <footer><span>Test text only. Reload for a new trial.</span><output></output></footer>
+</main>
+<script>
+'use strict';
+// The only input under observation is this page's own visible field.
+// The window title contains a random trial ID, status and count, never the field value.
+const field = document.querySelector('textarea');
+const target = 'The factory is still running.';
+let trial, state, count;
+let remaining = window.location?.hash === '#series' ? 3 : 1;
+function fresh() {
+  remaining--;
+  trial = Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2,'0')).join('');
+  document.getElementById('run').textContent = trial;
+  field.value = '';
+  count = 0;
+  waitForClick();
+}
+function render(next, label, hint) {
+  state = next;
+  document.body.dataset.state = next;
+  document.getElementById('status').textContent = label;
+  document.getElementById('hint').textContent = hint;
+  document.querySelector('output').textContent = count + ' / ' + target.length;
+  document.title = ['Flyw8tQA', trial, next, count + '/' + target.length].join(' ');
+}
+function waitForClick() {
+  render('WAIT', 'Waiting for a click', 'Click inside the box through the viewer, then type the test sentence.');
+}
+function fail() {
+  field.value = '';
+  field.readOnly = true;
+  render('FAIL', 'Input mismatch', 'Wrong, extra or interrupted input. Reload to try again.');
+}
+field.addEventListener('click', event => {
+  if (state === 'WAIT' && event.isTrusted && event.detail > 0 && document.activeElement === field && document.hasFocus()) {
+    render('READY', 'Ready to type', 'Type the sentence once, including the final period.');
+  }
+});
+field.addEventListener('input', event => {
+  if (!['READY','TYPING'].includes(state) || !event.isTrusted || event.inputType !== 'insertText' ||
+      !document.hasFocus() || document.activeElement !== field || field.value !== target.slice(0,count + 1) ||
+      field.value.length !== count + 1) return fail();
+  count++;
+  // In series mode allow the receiver to inspect a missing period or a full
+  // result before rotating. An actual mismatch stays latched until reload.
+  if (remaining && count === target.length - 1) {
+    setTimeout(() => {
+      if (state === 'MATCH' || state === 'TYPING') fresh();
+    }, 5000);
+  }
+  if (count === target.length) render('MATCH','Exact match','All characters arrived in order, including the period.');
+  else render('TYPING','Receiving text','Checking each character in order.');
+});
+function lostFocus() {
+  if (state === 'TYPING' || state === 'MATCH') fail();
+  else if (state === 'READY') waitForClick();
+}
+field.addEventListener('blur', lostFocus);
+window.addEventListener('blur', lostFocus);
+window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+fresh();
+</script>
+</html>

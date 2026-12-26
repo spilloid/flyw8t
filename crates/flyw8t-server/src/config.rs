@@ -21,6 +21,8 @@ pub struct Config {
     pub guacamole_url: Option<String>,
     /// Native TLS (PEM chain, PEM key). Omit when a reverse proxy terminates TLS.
     pub tls: Option<(PathBuf, PathBuf)>,
+    /// Dedicated to native desktop authorization. Never a TLS or update key.
+    pub desktop_signer: Option<DesktopSigner>,
     pub bootstrap_admin: Option<(String, String)>,
     pub heartbeat_secs: u32,
     /// How often the sweeper resolves deadlines and retries queued work.
@@ -194,6 +196,9 @@ impl Config {
             public_url: public_url.trim_end_matches('/').to_string(),
             is_alpha: var("FLYW8T_ENVIRONMENT").as_deref() == Some("alpha"),
             tls,
+            desktop_signer: std::env::var_os("FLYW8T_DESKTOP_GRANT_KEY")
+                .map(|path| DesktopSigner::load(std::path::Path::new(&path)))
+                .transpose()?,
             bootstrap_admin,
             ice_servers: var("FLYW8T_ICE_SERVERS").unwrap_or_else(|| "[]".into()),
             helper_path: var("FLYW8T_HELPER_PATH").map(PathBuf::from),
@@ -261,6 +266,7 @@ impl Config {
             is_alpha: false,
             guacamole_url: None,
             tls: None,
+            desktop_signer: None,
             bootstrap_admin: None,
             heartbeat_secs: 30,
             sweep_interval: Duration::from_secs(5),
@@ -324,9 +330,78 @@ impl Config {
     }
 }
 
+#[derive(Clone)]
+pub struct DesktopSigner(std::sync::Arc<ring::signature::Ed25519KeyPair>);
+
+impl std::fmt::Debug for DesktopSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DesktopSigner(redacted)")
+    }
+}
+
+impl DesktopSigner {
+    /// A local service secret in PKCS#8 v2 DER, including the public key.
+    pub fn load(path: &std::path::Path) -> Result<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).context("opening desktop grant key")?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() <= 512,
+            "invalid desktop grant key file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(
+                meta.mode() & 0o077 == 0,
+                "desktop grant key must be private"
+            );
+        }
+        let mut bytes = Vec::new();
+        file.take(513).read_to_end(&mut bytes)?;
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid desktop grant key"))?;
+        Ok(Self(std::sync::Arc::new(key)))
+    }
+
+    pub(crate) fn capability(&self) -> String {
+        use ring::signature::KeyPair;
+        flyw8t_protocol::desktop::signer_capability(self.0.public_key().as_ref())
+    }
+
+    pub(crate) fn sign(
+        &self,
+        grant: &flyw8t_protocol::desktop::ConsentGrant,
+        technician: &str,
+    ) -> serde_json::Result<String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let message = flyw8t_protocol::desktop::grant_message(grant, technician)?;
+        Ok(STANDARD.encode(self.0.sign(&message).as_ref()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_signer_refuses_malformed_or_shared_private_keys() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        assert!(DesktopSigner::load(file.path()).is_err());
+        let key = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .unwrap();
+        file.write_all(key.as_ref()).unwrap();
+        let signer = DesktopSigner::load(file.path()).unwrap();
+        assert_eq!(format!("{signer:?}"), "DesktopSigner(redacted)");
+        assert!(signer.capability().len() <= 64);
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+        assert!(DesktopSigner::load(file.path()).is_err());
+    }
 
     fn with_url(u: &str) -> Config {
         Config {
