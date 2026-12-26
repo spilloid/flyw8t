@@ -1,0 +1,34 @@
+# Desktop behavior checks
+
+## Routine Linux run
+
+Use an isolated test worker with Chromium, H.264 WebCodecs and a disposable PostgreSQL database. Supply `FLYW8T_TEST_DATABASE_URL` privately. These cases need no VM, credentials from an operator or local approval.
+
+```sh
+export CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu
+node scripts/desktop-qa/check-logic.cjs
+cargo test --locked -p flyw8t-server --test support_browser desktop_admission::typing::
+cargo test --locked -p flyw8t-server --test support_browser enrolled_desktop_header -- --ignored --nocapture
+cargo test --locked -p flyw8t-server --features desktop-pilot --test support_browser -- --ignored --exact desktop_admission::desktop_header_admits_before_open_and_resumes_passkey_once
+```
+
+Expect four Rust checks and one browser test per browser command. Only the passkey case needs the pilot feature here. Never run the entire ignored pilot suite. With Node 20+, an existing Playwright installation and Chromium, `CHROMIUM_PATH=/usr/bin/chromium node scripts/desktop-qa/check-target.cjs` checks the offline page directly at three viewport sizes.
+
+The enrolled test opens the real Flyw8t viewer against a simulated endpoint. One assertion checks every key event and release. For the delivery checks a separate Chromium process translates the received pointer and key events into input on the offline page. Only the page title supplies the result. Expect one incomplete trial at 28/29, then two stable matches with distinct IDs, all tied to the same active control attempt. The synthetic picture and input adapter do not exercise Windows. The test also checks approval waiting, Deny, timeout, Stop, reconnect, view-only, policy changes through Manage and revocation from a second tab.
+
+## Focused installed-agent trial
+
+Use the [private installed-agent fixture](../../docs/desktop-acceptance.md#repeat-the-vm-107-consent-checks) on a dedicated signed-in, unlocked VM 107 with a single display and US keyboard. Check the service revision, agent connection, account availability, local opt-in for the disposable enrollment, effective workstation policy, Edge, Chromium and database before requesting operator time. Do not change any existing enrollment, account or permissions. This is an alternative to the consent matrix. It has no authority to grant consent.
+
+1. Prepare the usual empty mode 0700 `/check/private` and a separate empty 0700 `/check/private/typing`. Only the latter directory is for exchanging probe and sample files with the test user through an existing private lab mount. The parent contains enrollment material. Do not share it. If an isolated exchange directory is unavailable, use the routine checks and leave the Windows case pending.
+2. Set `FLYW8T_INSTALLED_WINDOWS_VM=107`, `FLYW8T_TEST_TYPING=1` and the private `FLYW8T_TEST_AGENT_TLS_IP`. Leave `FLYW8T_TEST_CONSENT_MATRIX` unset. Run the following on the same Linux worker and deliver the disposable handoff privately as in the installed fixture.
+
+   ```sh
+   cargo test --locked -p flyw8t-server --features desktop-pilot --test support_browser installed_windows_console -- --ignored --nocapture
+   ```
+
+3. Keep `observe.ps1` and `typing-target.html` together on the guest. In the interactive Windows test session run `.\observe.ps1 -Directory <private-typing-mount>`. This opens the local page in a dedicated maximized Edge app window with a temporary profile. The observer checks the foreground window and click point against that process and reads only its test title. It never activates the field or supplies input. Leave the window unobscured.
+4. When `private/status` shows available control and Notify with Stop, atomically rename a file containing `expired-control` to `private/action`. The browser checks the software passkey, clicks the viewer and waits for the matching READY. A fresh probe binds each observation to the active receipt and a one-use random value. The page rotates its ID between trials. The driver checks focus and samples the title before each character and for at least a second after delivery. A mismatch, lost observer, stale response, focus loss or missing final period on a complete trial fails the check.
+5. Wait for `testPageAttempt` in status. The runner closes the viewer, requires the matching end receipt and restores Ask first through the visible controls. Send `finish` to check the audit and finish the fixture. Remove only the temporary enrollment, opt-in, test files, profile and mount. If the run fails, stop the viewer and check restoration and cleanup independently before retrying from a blank target.
+
+Only the older manual Notepad path accepts `typing-confirmed <manualAttempt>` while that attempt is live. Its evidence is labelled human. Never use that action for an automated trial. The fixture cannot establish native editor behavior, visual quality, actual consent, sign-in control or cold-boot acceptance.

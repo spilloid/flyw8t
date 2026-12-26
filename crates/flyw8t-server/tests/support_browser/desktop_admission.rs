@@ -84,6 +84,112 @@ async fn navigate(cdp: &mut Cdp, tab: &str, url: &str) {
         .await;
 }
 
+// A DOM click would also succeed on a hidden tab or under an overlay.
+async fn hit(cdp: &mut Cdp, tab: &str, selector: &str, fraction: f64) {
+    cdp.call(Some(tab), "Page.bringToFront", json!({})).await;
+    let stable = "document.fonts.ready.then(() => new Promise(resolve =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))";
+    assert_eq!(cdp.eval(tab, stable).await, true);
+    let pos = cdp.eval(tab, &format!(r#"(() => {{
+        const e = document.querySelector({});
+        if (!e || e.matches(':disabled') || !e.checkVisibility({{checkOpacity:true,checkVisibilityCSS:true}})) return;
+        e.scrollIntoView({{block:'center',behavior:'instant'}});
+        const r=e.getBoundingClientRect(), x=r.left+r.width/2, y=r.top+r.height*{fraction};
+        if (r.width && r.height && e.contains(document.elementFromPoint(x,y))) return [x,y];
+    }})()"#, json!(selector))).await;
+    assert!(pos.is_array(), "unreachable or covered control {selector}");
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchMouseEvent",
+            json!({"type":kind, "x":pos[0], "y":pos[1],
+            "button":"left", "buttons":buttons,"clickCount":1}),
+        )
+        .await;
+    }
+}
+
+async fn press(cdp: &mut Cdp, tab: &str, selector: &str) {
+    hit(cdp, tab, selector, 0.5).await;
+}
+
+const TOGGLE: &str = "#desktop-policy input[name=policy]";
+const SAVE: &str = "#desktop-policy button[type=submit]";
+const MANAGE: &str = "a[data-device-tab][href='#device-management']";
+
+async fn save_policy(cdp: &mut Cdp, tab: &str, path: &str, enabled: bool) {
+    cdp.wait_for(
+        tab,
+        "device navigation",
+        &format!(
+            "location.pathname === '{path}' && document.body?.hasAttribute('data-console-ready')"
+        ),
+        WAIT,
+    )
+    .await;
+    press(cdp, tab, MANAGE).await;
+    cdp.wait_for(
+        tab,
+        "visible, labelled workstation preference",
+        &format!(
+            r#"(() => {{
+        const e=document.querySelector('{TOGGLE}');
+        return e?.labels[0]?.innerText.includes('Allow unattended access') && e.tabIndex >= 0
+            && e.getAttribute('aria-describedby')==='desktop-policy-status'
+            && document.querySelector('#desktop-policy-status')?.innerText.trim().length>0
+            && document.querySelector('{SAVE}')?.innerText.trim()==='Save policy'
+            && e.checked !== {enabled} && e.matches(':enabled') && e.getClientRects().length>0;
+    }})()"#
+        ),
+        WAIT,
+    )
+    .await;
+    press(cdp, tab, TOGGLE).await;
+    let changed = format!(
+        "document.activeElement.matches('{TOGGLE}')
+        && document.activeElement.checked === {enabled}"
+    );
+    assert_eq!(cdp.eval(tab, &changed).await, true);
+    press(cdp, tab, SAVE).await;
+    let saved = format!(
+        "location.pathname === '{path}' && location.search === '?m=desktop-policy-saved'
+        && location.hash === '#desktop-policy'"
+    );
+    cdp.wait_for(tab, "workstation policy saved", &saved, WAIT)
+        .await;
+}
+
+async fn verify_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled: bool) {
+    let wait = tokio::time::Instant::now() + WAIT;
+    loop {
+        navigate(cdp, tab, &format!("{base}{path}#device-management")).await;
+        let ready = "location.hash === '#device-management' && !location.search
+            && document.body?.hasAttribute('data-console-ready')
+            && document.querySelector('#device-management')?.hidden===false";
+        cdp.wait_for(tab, "reloaded device management", ready, WAIT)
+            .await;
+        let expected = if enabled {
+            "Notify with Stop"
+        } else {
+            "Ask first"
+        };
+        let effective = format!(
+            r#"document.querySelector('{TOGGLE}')?.checked === {enabled}
+             && document.querySelector('#desktop-alpha')?.dataset.unattended === '{enabled}'
+             && document.querySelector('#desktop-policy-status')?.innerText.includes('{expected}')
+             && document.querySelector('#desktop-header-policy')?.textContent.includes('Applied by the agent.')"#
+        );
+        if cdp.eval(tab, &effective).await == true {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait,
+            "agent did not apply saved policy"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn device_ready(cdp: &mut Cdp, tab: &str, device_path: &str) {
     cdp.wait_for(
         tab,
@@ -146,18 +252,18 @@ async fn start_tls_server() -> (TestServer, String, String, String) {
     (server, base, cert_pem, spki_pin)
 }
 
-async fn open_browser(
-    base: &str,
-    spki_pin: &str,
-    admin: &Browser,
-) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
+async fn chromium(spki_pin: &str) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
     let chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium"]
         .into_iter()
         .map(PathBuf::from)
         .find(|path| path.exists())
         .expect("Chromium or Google Chrome");
     let profile = tempfile::tempdir().unwrap();
-    let mut child = tokio::process::Command::new(chrome)
+    let mut browser = tokio::process::Command::new(chrome);
+    if !spki_pin.is_empty() {
+        browser.arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"));
+    }
+    let mut child = browser
         .args([
             "--headless=new",
             "--no-first-run",
@@ -166,7 +272,6 @@ async fn open_browser(
             "--no-proxy-server",
             "--remote-debugging-port=0",
         ])
-        .arg(format!("--ignore-certificate-errors-spki-list={spki_pin}"))
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .arg("about:blank")
         .kill_on_drop(true)
@@ -180,6 +285,15 @@ async fn open_browser(
             .unwrap();
     let mut cdp = Cdp { ws, next: 0 };
     let tab = cdp.open("about:blank").await;
+    (cdp, tab, child, profile)
+}
+
+async fn open_browser(
+    base: &str,
+    spki_pin: &str,
+    admin: &Browser,
+) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
+    let (mut cdp, tab, child, profile) = chromium(spki_pin).await;
     let (name, value) = admin.cookie.split_once('=').unwrap();
     let cookie = cdp
         .call(
@@ -242,7 +356,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
         true,
         "the passkey registration form was filled successfully",
     );
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     cdp.wait_for(
         &tab,
         "registered passkey",
@@ -252,7 +366,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     .await;
     navigate(&mut cdp, &tab, &format!("{base}/sudo?next=/account")).await;
     wait_for_sudo(&mut cdp, &tab).await;
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     cdp.wait_for(&tab, "fresh sudo", "location.pathname === '/account'", WAIT)
         .await;
 
@@ -305,10 +419,10 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     device_ready(&mut cdp, &tab, &device_path).await;
     assert!(probe.starts.lock().unwrap().is_empty());
 
-    cdp.click(&tab, "#desktop-alpha-control").await;
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
     wait_for_connection(&mut cdp, &tab, &device_path, true).await;
     assert_eq!(*probe.starts.lock().unwrap(), [true]);
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     wait_for("the mock provider to close", WAIT, || async {
         server.state.desktop_alpha.is_idle_for(device)
     })
@@ -318,14 +432,14 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
         .await
         .unwrap();
 
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     wait_for_sudo(&mut cdp, &tab).await;
     assert_eq!(
         cdp.eval(&tab, "sessionStorage.getItem('openedDesktopSockets')")
             .await,
         "1",
     );
-    cdp.click(&tab, &format!("a[href=\"{device_path}\"]")).await;
+    press(&mut cdp, &tab, &format!("a[href=\"{device_path}\"]")).await;
     device_ready(&mut cdp, &tab, &device_path).await;
     assert_eq!(
         cdp.eval(&tab, &format!("sessionStorage.getItem('{RESUME_KEY}')"))
@@ -334,13 +448,13 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
     );
     assert_eq!(*probe.starts.lock().unwrap(), [true]);
 
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     wait_for_sudo(&mut cdp, &tab).await;
     let pending = cdp
         .eval(&tab, &format!("sessionStorage.getItem('{RESUME_KEY}')"))
         .await;
     assert!(pending.is_string());
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     wait_for_connection(&mut cdp, &tab, &device_path, false).await;
     assert_eq!(*probe.starts.lock().unwrap(), [true, false]);
     assert_eq!(
@@ -348,7 +462,7 @@ async fn desktop_header_admits_before_open_and_resumes_passkey_once() {
             .await,
         Value::Null
     );
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     wait_for("the resumed mock provider to close", WAIT, || async {
         server.state.desktop_alpha.is_idle_for(device)
     })
@@ -525,34 +639,37 @@ async fn next_input(endpoint: &mut Endpoint, grant: ConsentGrant) -> DesktopInpu
 
 const TEST_SENTENCE: &str = "The factory is still running.";
 
-// On a real workstation the operator must confirm the target editor first.
 async fn sentence(cdp: &mut Cdp, tab: &str) {
     for c in TEST_SENTENCE.chars() {
-        let code = match c {
-            ' ' => "Space".into(),
-            '.' => "Period".into(),
-            _ => format!("Key{}", c.to_ascii_uppercase()),
-        };
-        if c.is_ascii_uppercase() {
-            cdp.call(
-                Some(tab),
-                "Input.dispatchKeyEvent",
-                json!({"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","modifiers":8}),
-            )
-            .await;
-        }
-        for kind in ["rawKeyDown", "keyUp"] {
-            cdp.call(Some(tab),"Input.dispatchKeyEvent",json!({"type":kind,"key":c.to_string(),"code":code,"modifiers":if c.is_ascii_uppercase(){8}else{0}})).await;
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-        if c.is_ascii_uppercase() {
-            cdp.call(
-                Some(tab),
-                "Input.dispatchKeyEvent",
-                json!({"type":"keyUp","key":"Shift","code":"ShiftLeft"}),
-            )
-            .await;
-        }
+        character(cdp, tab, c).await;
+    }
+}
+
+async fn character(cdp: &mut Cdp, tab: &str, c: char) {
+    let code = match c {
+        ' ' => "Space".into(),
+        '.' => "Period".into(),
+        _ => format!("Key{}", c.to_ascii_uppercase()),
+    };
+    if c.is_ascii_uppercase() {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchKeyEvent",
+            json!({"type":"rawKeyDown","key":"Shift","code":"ShiftLeft","modifiers":8}),
+        )
+        .await;
+    }
+    for kind in ["rawKeyDown", "keyUp"] {
+        cdp.call(Some(tab),"Input.dispatchKeyEvent",json!({"type":kind,"key":c.to_string(),"code":code,"modifiers":if c.is_ascii_uppercase(){8}else{0}})).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+    if c.is_ascii_uppercase() {
+        cdp.call(
+            Some(tab),
+            "Input.dispatchKeyEvent",
+            json!({"type":"keyUp","key":"Shift","code":"ShiftLeft"}),
+        )
+        .await;
     }
 }
 
@@ -568,14 +685,31 @@ async fn send_key(cdp: &mut Cdp, tab: &str, down: bool) {
     .await;
 }
 
+async fn cleared(cdp: &mut Cdp, tab: &str, reason: &str) {
+    let condition = format!(
+        "document.querySelector('#desktop-alpha-status').innerText.includes('{reason}')
+        && document.querySelector('#desktop-alpha').dataset.control==='false'
+        && document.querySelector('#desktop-alpha-frame').hidden
+        && document.querySelector('#desktop-alpha-frame').dataset.frames==='0'
+        && document.querySelector('#desktop-alpha-control').matches(':enabled')"
+    );
+    cdp.wait_for(tab, reason, &condition, WAIT).await;
+}
+
 async fn approve_and_render(
     endpoint: &mut Endpoint,
     grant: ConsentGrant,
     cdp: &mut Cdp,
     tab: &str,
     control: bool,
+    mode: ConsentMode,
 ) {
-    assert_eq!(grant.policy.mode, ConsentMode::AskFirst);
+    assert_eq!(grant.policy.mode, mode);
+    let waiting = if grant.policy.mode == ConsentMode::NotifyWithStop {
+        "display the connection notice"
+    } else {
+        "Waiting for approval"
+    };
     assert_eq!(
         grant.binding.capability,
         if control {
@@ -586,10 +720,13 @@ async fn approve_and_render(
     );
     cdp.wait_for(
         tab,
-        "approval to be required before any frame is visible",
-        "document.querySelector('#desktop-alpha')?.dataset.state === 'waiting'
-         && document.querySelector('#desktop-alpha-status')?.textContent.includes('Waiting for approval')
-         && document.querySelector('#desktop-alpha-frame')?.hidden === true",
+        "correct consent with no picture or input",
+        &format!(
+            "document.querySelector('#desktop-alpha')?.dataset.state === 'waiting'
+         && document.querySelector('#desktop-alpha-status')?.textContent.includes('{waiting}')
+         && document.querySelector('#desktop-alpha').dataset.control === 'false'
+         && document.querySelector('#desktop-alpha-frame')?.hidden === true"
+        ),
         WAIT,
     )
     .await;
@@ -713,18 +850,31 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         return seen.map(url=>new URL(url).pathname);
     })()"#).await, json!([format!("{device_path}/background-terminal/check"),format!("{device_path}/scripts")]));
 
-    cdp.click(&tab, "#desktop-alpha-control").await;
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
     let control = next_grant(&mut endpoint).await;
     assert_eq!(control.device_id, device);
     assert_eq!(control.organization_id, org);
     assert_eq!(control.binding.desktop_incarnation, target);
-    approve_and_render(&mut endpoint, control, &mut cdp, &tab, true).await;
-    let focus_canvas = "(() => {
-        const frame = document.querySelector('#desktop-alpha-frame');
-        frame.focus();
-        return document.activeElement === frame && document.hasFocus();
-    })()";
-    assert_eq!(cdp.eval(&tab, focus_canvas).await, true);
+    approve_and_render(
+        &mut endpoint,
+        control,
+        &mut cdp,
+        &tab,
+        true,
+        ConsentMode::AskFirst,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-frame").await;
+    let focused = "document.hasFocus() && document.activeElement === document.querySelector('#desktop-alpha-frame')";
+    assert_eq!(cdp.eval(&tab, focused).await, true);
+    for buttons in [1, 0] {
+        let pointer = tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
+            .await
+            .unwrap();
+        assert!(
+            matches!(pointer,DesktopInput::Pointer{x:31..=32,y:23..=24,buttons:b} if b==buttons)
+        );
+    }
     for down in [true, false] {
         send_key(&mut cdp, &tab, down).await;
         assert_eq!(
@@ -735,16 +885,6 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
                 code: "KeyA".into(),
                 down
             },
-        );
-    }
-    let center=cdp.eval(&tab,"(() => { const c = document.querySelector('#desktop-alpha-frame'); c.scrollIntoView({block:'center'}); const r=c.getBoundingClientRect(); return [r.left+r.width/2,r.top+r.height/2]; })()").await;
-    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-        cdp.call(Some(&tab),"Input.dispatchMouseEvent",json!({"type":kind,"x":center[0],"y":center[1],"button":"left","buttons":buttons,"clickCount":1})).await;
-        let pointer = tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
-            .await
-            .unwrap();
-        assert!(
-            matches!(pointer,DesktopInput::Pointer{x:31..=32,y:23..=24,buttons:b} if b==buttons)
         );
     }
     // Compare the complete burst against the VM test, including repeated letters,
@@ -788,6 +928,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     })
     .await
     .expect("timed out receiving the complete keyboard trial");
+    typing::simulated(&server, &mut endpoint, control, &mut cdp, &tab).await;
     // A single browser task avoids the pacing of DevTools round trips. End
     // with a held key and verify blur releases it before the viewer closes.
     assert_eq!(
@@ -840,7 +981,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     .await
     .expect("ordered key burst and blur release");
 
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, control))
             .await
@@ -854,32 +995,42 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         })
         .await;
 
-    cdp.click(&tab, "#desktop-alpha-reconnect").await;
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
     let reconnect = next_grant(&mut endpoint).await;
     assert_eq!(reconnect.device_id, device);
     assert_eq!(reconnect.binding.desktop_incarnation, target);
     assert_ne!(reconnect.binding.attempt_id, control.binding.attempt_id);
-    approve_and_render(&mut endpoint, reconnect, &mut cdp, &tab, true).await;
+    approve_and_render(
+        &mut endpoint,
+        reconnect,
+        &mut cdp,
+        &tab,
+        true,
+        ConsentMode::AskFirst,
+    )
+    .await;
     endpoint
         .send(AgentMsg::DesktopReceipt {
             binding: reconnect.binding,
             report: EndpointReport::Ended(EndReason::LocalStop),
         })
         .await;
-    cdp.wait_for(
-        &tab,
-        "local Stop to clear the enrolled desktop picture",
-        "document.querySelector('#desktop-alpha-status')?.textContent.includes('stopped the session')
-         && document.querySelector('#desktop-alpha-frame')?.hidden === true",
-        WAIT,
-    )
-    .await;
+    cleared(&mut cdp, &tab, "stopped the session").await;
 
-    cdp.click(&tab, "#desktop-alpha-view").await;
+    press(&mut cdp, &tab, "#desktop-alpha-view").await;
     let view = next_grant(&mut endpoint).await;
     assert_eq!(view.binding.desktop_incarnation, target);
-    approve_and_render(&mut endpoint, view, &mut cdp, &tab, false).await;
-    assert_eq!(cdp.eval(&tab, focus_canvas).await, true);
+    approve_and_render(
+        &mut endpoint,
+        view,
+        &mut cdp,
+        &tab,
+        false,
+        ConsentMode::AskFirst,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-frame").await;
+    assert_eq!(cdp.eval(&tab, focused).await, true);
     send_key(&mut cdp, &tab, true).await;
     send_key(&mut cdp, &tab, false).await;
     assert!(
@@ -888,7 +1039,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .is_err(),
         "a view-only browser must not send keyboard input",
     );
-    cdp.click(&tab, "#desktop-alpha-close").await;
+    press(&mut cdp, &tab, "#desktop-alpha-close").await;
     assert_eq!(
         tokio::time::timeout(WAIT, next_input(&mut endpoint, view))
             .await
@@ -911,6 +1062,91 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .await,
         Value::Null
     );
+    for (event, reason) in [
+        (DesktopEvent::Declined, "denied"),
+        (DesktopEvent::Timeout, "did not approve"),
+    ] {
+        press(&mut cdp, &tab, "#desktop-alpha-control").await;
+        let grant = next_grant(&mut endpoint).await;
+        let pending = "document.querySelector('#desktop-alpha').dataset.state==='waiting'
+            && document.querySelector('#desktop-alpha').dataset.control==='false'
+            && document.querySelector('#desktop-alpha-frame').hidden";
+        cdp.wait_for(&tab, "approval with no input or frame", pending, WAIT)
+            .await;
+        endpoint
+            .send(AgentMsg::DesktopEvent {
+                binding: grant.binding,
+                event,
+            })
+            .await;
+        cleared(&mut cdp, &tab, reason).await;
+    }
+    for enabled in [true, false] {
+        let mut revoke = None;
+        if !enabled {
+            // A separate tab can revoke the preference while the viewer is live.
+            let viewer = cdp.open("about:blank").await;
+            navigate(&mut cdp, &viewer, &format!("{base}{device_path}")).await;
+            device_ready(&mut cdp, &viewer, &device_path).await;
+            press(&mut cdp, &viewer, "#desktop-alpha-control").await;
+            let grant = next_grant(&mut endpoint).await;
+            approve_and_render(
+                &mut endpoint,
+                grant,
+                &mut cdp,
+                &viewer,
+                true,
+                ConsentMode::NotifyWithStop,
+            )
+            .await;
+            revoke = Some((viewer, grant));
+        }
+        save_policy(&mut cdp, &tab, &device_path, enabled).await;
+        if let Some((viewer, grant)) = revoke {
+            assert_eq!(
+                tokio::time::timeout(WAIT, next_input(&mut endpoint, grant))
+                    .await
+                    .unwrap(),
+                DesktopInput::Stop
+            );
+            endpoint
+                .send(AgentMsg::DesktopReceipt {
+                    binding: grant.binding,
+                    report: EndpointReport::Ended(EndReason::Revoked),
+                })
+                .await;
+            cleared(&mut cdp, &viewer, "could no longer confirm").await;
+        }
+        endpoint
+            .send(AgentMsg::Heartbeat {
+                agent_version: "desktop-fixture".into(),
+                uptime_secs: 10,
+                running_jobs: 0,
+            })
+            .await;
+        let policy = tokio::time::timeout(WAIT, async {
+            while let Some(msg) = endpoint.recv().await {
+                if let ServerMsg::DesktopPolicy { policy, .. } = msg {
+                    return policy;
+                }
+            }
+            panic!("lost fixture")
+        })
+        .await
+        .unwrap();
+        assert_eq!(policy.mode == ConsentMode::NotifyWithStop, enabled);
+        endpoint
+            .send(AgentMsg::DesktopStatus {
+                status: DesktopStatus {
+                    policy,
+                    opted_in: true,
+                    targets: vec![target],
+                    console: Some(ConsoleState::Unlocked),
+                },
+            })
+            .await;
+        verify_policy(&mut cdp, &tab, &base, &device_path, enabled).await;
+    }
     let invitations: i64 = sqlx::query_scalar("SELECT count(*) FROM support_sessions")
         .fetch_one(&server.state.db)
         .await
@@ -924,3 +1160,6 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
 #[cfg(feature = "desktop-pilot")]
 #[path = "installed_windows.rs"]
 mod installed_windows;
+
+#[path = "typing.rs"]
+mod typing;

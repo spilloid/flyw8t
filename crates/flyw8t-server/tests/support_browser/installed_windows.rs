@@ -7,7 +7,8 @@
 //! Write commands atomically to /check/private/action and read /check/private/status.
 //! Use view, close, expired-control, notepad, typing-confirmed, close, reconnect, local Stop,
 //! policy-demote, and finish in that order, waiting for the reported state after each action.
-//! For typing-confirmed, first verify that Notepad on Windows displays the complete test sentence.
+//! Manual confirmation requires typing-confirmed <attempt UUID> after inspecting Notepad.
+//! For the independent test page use FLYW8T_TEST_TYPING=1. See scripts/desktop-qa/README.md.
 //! FLYW8T_TEST_CONSENT_MATRIX=1 on VM 107 starts in Ask first. See docs/desktop-acceptance.md.
 //! Use the Windows notice's Stop button for local Stop. No provider is armed.
 use super::*;
@@ -77,78 +78,12 @@ async fn snapshot(cdp: &mut Cdp, tab: &str) -> Value {
     .await
 }
 
-async fn pointer(cdp: &mut Cdp, tab: &str) {
-    let center = cdp
-        .eval(
-            tab,
-            r#"(() => {
-        const c=document.querySelector('#desktop-alpha-frame');
-        c.scrollIntoView({block:'center'});
-        const r=c.getBoundingClientRect();
-        return [r.left+r.width/2,r.top+r.height*0.65];
-    })()"#,
-        )
-        .await;
-    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
-        cdp.call(Some(tab),"Input.dispatchMouseEvent",json!({"type":kind,"x":center[0],"y":center[1],"button":"left","buttons":buttons,"clickCount":1})).await;
-    }
-}
-
 async fn set_workstation_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled: bool) {
     navigate(cdp, tab, &format!("{base}/sudo?next={path}")).await;
     wait_for_sudo(cdp, tab).await;
-    cdp.click(tab, CONFIRM).await;
-    let on_device = format!("location.pathname === '{path}'");
-    cdp.wait_for(
-        tab,
-        "workstation policy form",
-        &format!(
-            "{on_device} && !!document.querySelector('#desktop-policy input[name=policy]:enabled')"
-        ),
-        WAIT,
-    )
-    .await;
-    cdp.eval(
-        tab,
-        &format!(
-            r#"(() => {{
-          const toggle = document.querySelector('#desktop-policy input[name=policy]');
-          toggle.checked = {enabled};
-          toggle.form.requestSubmit();
-        }})()"#
-        ),
-    )
-    .await;
-    cdp.wait_for(
-        tab,
-        "workstation policy saved",
-        &format!("{on_device} && location.search === '?m=desktop-policy-saved'"),
-        WAIT,
-    )
-    .await;
-    let wait = Instant::now() + WAIT;
-    loop {
-        let applied = cdp.eval(tab, &format!(r#"(() => {{
-            const toggle = document.querySelector('#desktop-policy input[name=policy]');
-            const viewer = document.querySelector('#desktop-alpha');
-            return toggle?.checked === {enabled}
-                && viewer?.dataset.unattended === '{enabled}'
-                && document.querySelector('#desktop-header-policy')?.textContent.includes('Applied by the agent.');
-        }})()"#)).await;
-        if applied == true {
-            return;
-        }
-        assert!(Instant::now() < wait, "workstation policy was not applied");
-        sleep(Duration::from_millis(500)).await;
-        navigate(cdp, tab, &format!("{base}{path}")).await;
-        cdp.wait_for(
-            tab,
-            "workstation policy page",
-            &format!("{on_device} && !!document.querySelector('#desktop-policy')"),
-            WAIT,
-        )
-        .await;
-    }
+    press(cdp, tab, CONFIRM).await;
+    save_policy(cdp, tab, path, enabled).await;
+    verify_policy(cdp, tab, base, path, enabled).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -158,6 +93,11 @@ async fn installed_windows_console() {
     let notify_mode = matches!(vm, InstalledVm::Notify107);
     let matrix = std::env::var("FLYW8T_TEST_CONSENT_MATRIX").is_ok_and(|v| v == "1");
     assert!(!matrix || notify_mode, "consent matrix requires VM 107");
+    let automated = std::env::var("FLYW8T_TEST_TYPING").is_ok_and(|v| v == "1");
+    assert!(
+        !automated || (notify_mode && !matrix),
+        "typing requires the isolated VM 107 Notify run"
+    );
     let (hostname, ip, org_name) = vm.identity();
     let ip = match std::env::var("FLYW8T_TEST_AGENT_TLS_IP") {
         Ok(value) if notify_mode => {
@@ -171,6 +111,12 @@ async fn installed_windows_console() {
     let dir = Path::new("/check/private");
     let meta = fs::symlink_metadata(dir).unwrap();
     assert!(meta.is_dir() && meta.permissions().mode() & 0o077 == 0);
+    let observer = dir.join("typing");
+    if automated {
+        let meta = fs::symlink_metadata(&observer).expect("private typing directory");
+        assert!(meta.is_dir() && meta.permissions().mode() & 0o077 == 0);
+        assert!(fs::read_dir(&observer).unwrap().next().is_none());
+    }
     for name in ["enroll.json", "action", "status"] {
         assert!(!dir.join(name).exists());
     }
@@ -242,7 +188,7 @@ async fn installed_windows_console() {
         "document.querySelector('#webauthn input[name=name]').value='Lab browser'",
     )
     .await;
-    cdp.click(&tab, CONFIRM).await;
+    press(&mut cdp, &tab, CONFIRM).await;
     cdp.wait_for(
         &tab,
         "disposable browser passkey",
@@ -314,7 +260,9 @@ async fn installed_windows_console() {
     let mut prompted = false;
     let mut requested = String::new();
     let mut submitted = 0;
+    let mut manual_attempt = None;
     let mut typing_confirmed = false;
+    let mut verified = None;
     let mut policy_demoted = false;
     let mut launch = None;
     let mut expected_control = false;
@@ -323,31 +271,67 @@ async fn installed_windows_console() {
     let deadline = Instant::now() + Duration::from_secs(2700);
     loop {
         assert!(Instant::now() < deadline, "operator window ended");
-        let state = snapshot(&mut cdp, &tab).await;
+        let mut state = snapshot(&mut cdp, &tab).await;
+        if let Some(id) = manual_attempt {
+            state["manualAttempt"] = json!(id);
+        }
+        if let Some(id) = verified {
+            state["testPageAttempt"] = json!(id);
+        }
         assert_ne!(state["support"], true);
         let frames = state["frames"].as_u64().unwrap_or(0);
         if matrix {
-            if state["signedOut"] == true || state["offline"] == true {
+            if state["signedOut"] == true || state["offline"] == true || state["locked"] == true {
                 assert_eq!(state["available"], false);
                 assert_eq!(state["visible"], false);
                 saw_signed_out |= state["signedOut"] == true && state["offline"] == false;
                 saw_offline |= state["offline"] == true;
             }
             if state["revoked"] == true && policy_demoted {
+                assert_eq!(state["control"], false);
                 assert_eq!(state["visible"], false);
                 assert_eq!(frames, 0);
                 saw_revocation = true;
             }
-            saw_timeout |= state["timeout"] == true;
+            let ended = state["state"] == "closed";
+            if matches!(requested.as_str(), "allow-stop" | "deny" | "timeout")
+                && state["approval"] == "true"
+                && state["sockets"] == requested_sockets
+            {
+                if state["state"] == "waiting" && requested != "timeout" {
+                    state["cue"] = json!(requested);
+                }
+                if state["visible"] == true {
+                    assert_eq!(
+                        requested, "allow-stop",
+                        "unexpected approval, close the viewer"
+                    );
+                    state["cue"] = json!("local-stop");
+                }
+                if ended {
+                    let outcome = match requested.as_str() {
+                        "allow-stop" => "stopped",
+                        "deny" => "denied",
+                        _ => "timeout",
+                    };
+                    assert_eq!(
+                        state[outcome], true,
+                        "unexpected consent outcome, intended case pending"
+                    );
+                    saw_timeout |= outcome == "timeout";
+                }
+            }
         }
         if state["denied"] == true || state["timeout"] == true || state["stopped"] == true {
             assert_eq!(state["visible"], false);
+            assert_eq!(state["control"], false);
             assert_eq!(frames, 0);
-            saw_denial |= state["denied"] == true;
-            saw_stop |= state["stopped"] == true;
+            saw_denial |= state["denied"] == true && (!matrix || requested == "deny");
+            saw_stop |= state["stopped"] == true && (!matrix || requested == "allow-stop");
         }
         if state["state"] == "waiting" {
             assert_eq!(state["visible"], false);
+            assert_eq!(state["control"], false);
             assert_eq!(frames, 0);
         }
         let mut discreet = state.clone();
@@ -397,19 +381,75 @@ async fn installed_windows_console() {
             sudo_pending = false;
             prompted = true;
             if requested != "hold-passkey" {
-                cdp.click(&tab, CONFIRM).await;
+                press(&mut cdp, &tab, CONFIRM).await;
             }
+        }
+        if automated
+            && state["state"] == "live"
+            && state["control"] == true
+            && frames > 0
+            && verified.is_none()
+        {
+            assert_eq!(state["approval"], "false");
+            let attempt = typing::active(&server, device).await;
+            use futures_util::FutureExt;
+            let result = std::panic::AssertUnwindSafe(typing::series(
+                &server, device, &mut cdp, &tab, &observer, attempt,
+            ))
+            .catch_unwind()
+            .await;
+            if let Err(error) = result {
+                // Leaving the viewer also drops its input channel. Restore the
+                // disposable preference before propagating the original failure.
+                set_workstation_policy(&mut cdp, &tab, base, &path, false).await;
+                std::panic::resume_unwind(error);
+            }
+            press(&mut cdp, &tab, "#desktop-alpha-close").await;
+            let cleared = "document.querySelector('#desktop-alpha-frame').hidden
+                && document.querySelector('#desktop-alpha').dataset.control==='false'
+                && document.querySelector('#desktop-alpha-frame').dataset.frames==='0'";
+            cdp.wait_for(&tab, "viewer cleared after typing", cleared, WAIT)
+                .await;
+            let end = Instant::now() + WAIT;
+            loop {
+                let ended: bool = sqlx::query_scalar(
+                    "SELECT (state->>'ended'='revoked') IS TRUE
+                     FROM native_desktop_attempts WHERE device_id=$1 AND attempt_id=$2",
+                )
+                .bind(device)
+                .bind(attempt)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+                if ended {
+                    break;
+                }
+                assert!(Instant::now() < end, "missing end receipt after Close");
+                sleep(Duration::from_millis(150)).await;
+            }
+            verified = Some(attempt);
+            set_workstation_policy(&mut cdp, &tab, base, &path, false).await;
+            policy_demoted = true;
+            continue;
         }
         if let Ok(input) = fs::read_to_string(dir.join("action")) {
             fs::remove_file(dir.join("action")).unwrap();
             let action = input.trim();
+            if automated
+                && !matches!(
+                    action,
+                    "refresh" | "status" | "expired-control" | "close" | "finish"
+                )
+            {
+                panic!("manual evidence cannot satisfy automated typing")
+            }
             match action {
                 "refresh" if state["visible"] == false => navigate(&mut cdp, &tab, &url).await,
                 "notify" if matrix && state["visible"] == false && !policy_demoted => {
                     set_workstation_policy(&mut cdp, &tab, base, &path, true).await;
                 }
                 "confirm" if matrix && state["page"] == "sudo" && requested == "hold-passkey" => {
-                    cdp.click(&tab, CONFIRM).await;
+                    press(&mut cdp, &tab, CONFIRM).await;
                 }
                 "revoke" if matrix && state["visible"] == true && state["notify"] == true => {
                     let revision = cdp
@@ -429,9 +469,17 @@ async fn installed_windows_console() {
                     policy_demoted = true;
                 }
                 "status" => println!("LAB {state}"),
-                "typing-confirmed" if notify_mode && submitted > 0 => {
+                _ if notify_mode
+                    && manual_attempt
+                        .is_some_and(|id| action == format!("typing-confirmed {id}"))
+                    && state["state"] == "live" =>
+                {
+                    assert_eq!(manual_attempt, Some(typing::active(&server, device).await));
                     typing_confirmed = true;
-                    println!("LAB operator confirmed Notepad text");
+                    println!(
+                        "LAB source=human attempt={} Notepad confirmed",
+                        manual_attempt.unwrap()
+                    );
                 }
                 "policy-demote"
                     if notify_mode
@@ -443,9 +491,15 @@ async fn installed_windows_console() {
                     println!("LAB Ask first policy applied");
                 }
                 "control" | "view" | "reconnect" | "expired-control" | "hold-passkey"
+                | "allow-stop" | "deny" | "timeout"
                     if state["visible"] == false
                         && !policy_demoted
-                        && (matrix || action != "hold-passkey") =>
+                        && matches!(state["state"].as_str(), Some("idle" | "closed" | "error"))
+                        && (matrix
+                            || !matches!(
+                                action,
+                                "hold-passkey" | "allow-stop" | "deny" | "timeout"
+                            )) =>
                 {
                     if matches!(action, "expired-control" | "hold-passkey") {
                         sqlx::query("UPDATE sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE revoked_at IS NULL").execute(&server.state.db).await.unwrap();
@@ -468,31 +522,36 @@ async fn installed_windows_console() {
                         if action != "reconnect" {
                             expected_control = action != "view";
                         }
+                        manual_attempt = None;
                         requested = action.to_owned();
                         prompted = false;
                         sudo_pending = true;
                         requested_sockets = state["sockets"].as_u64().unwrap() + 1;
                         launch = Some(Instant::now());
-                        cdp.click(&tab, &selector).await;
+                        press(&mut cdp, &tab, &selector).await;
                         println!("LAB clicked {action}");
                     } else {
                         println!("LAB unavailable button");
                     }
                 }
-                "close" => cdp.click(&tab, "#desktop-alpha-close").await,
+                "close" => press(&mut cdp, &tab, "#desktop-alpha-close").await,
                 "notepad"
-                    if state["control"] == true
+                    if manual_attempt.is_none()
+                        && state["control"] == true
                         && state["visible"] == true
                         && state["state"] == "live" =>
                 {
-                    pointer(&mut cdp, &tab).await;
+                    hit(&mut cdp, &tab, "#desktop-alpha-frame", 0.65).await;
                     sleep(Duration::from_millis(350)).await;
                     let focused = cdp.eval(
                         &tab,
                         "document.hasFocus() && !document.hidden && document.activeElement === document.querySelector('#desktop-alpha-frame') && document.querySelector('#desktop-alpha').dataset.state==='live'",
                     ).await;
                     if focused == true {
+                        typing_confirmed = false;
+                        let attempt = typing::active(&server, device).await;
                         sentence(&mut cdp, &tab).await;
+                        manual_attempt = Some(attempt);
                         submitted += 1;
                         println!("LAB submitted pointer and fixed typing trial");
                     }
@@ -544,6 +603,22 @@ async fn installed_windows_console() {
         .await
         .unwrap();
         let audited = |event: &str| audit.iter().filter(|(action, _)| action == event).count();
+        let changes: Vec<_> = audit
+            .iter()
+            .filter(|(action, _)| action == "device.desktop_policy")
+            .map(|(_, detail)| detail["to_unattended_allowed"].clone())
+            .collect();
+        assert_eq!(changes, [json!(true), json!(false)]);
+        if automated {
+            let attempt = verified.expect("no verified typing series");
+            assert!(policy_demoted && resumed_control);
+            assert_eq!(audited("device.native_desktop.started"), 1);
+            assert_eq!(audited("device.native_desktop.ended"), 1);
+            assert_eq!(audited("device.native_desktop.outcome_unknown"), 0);
+            println!("LAB source=test-page attempt={attempt} verified missing period, two complete trials, Close and policy restoration");
+            server.stop().await;
+            return;
+        }
         assert!(audited("device.native_desktop.started") >= 3);
         assert!(audited("device.native_desktop.ended") >= 3);
         assert_eq!(audited("device.native_desktop.outcome_unknown"), 0);
@@ -551,12 +626,6 @@ async fn installed_windows_console() {
             .iter()
             .any(|(action, detail)| action == "device.native_desktop.ended"
                 && detail["reason"] == "local_stop"));
-        let changes: Vec<_> = audit
-            .iter()
-            .filter(|(action, _)| action == "device.desktop_policy")
-            .map(|(_, detail)| detail["to_unattended_allowed"].clone())
-            .collect();
-        assert_eq!(changes, [json!(true), json!(false)]);
         assert!(
             typing_confirmed && policy_demoted,
             "incomplete VM 107 operator checks"
@@ -564,7 +633,7 @@ async fn installed_windows_console() {
     }
     println!("LAB observations {observed}, invitations {invitations}");
     server.stop().await;
-    // Delivery and text fidelity still require independent observation on Windows.
+    // This branch uses human evidence for the editor, never test-page evidence.
     assert!(
         (notify_mode || saw_denial) && saw_view && saw_stop,
         "incomplete local consent checks"

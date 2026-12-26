@@ -83,6 +83,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Check the offline desktop typing target
+        run: node scripts/desktop-qa/check-logic.cjs
       - run: rustup show
       - name: Trust vectors match the independent reference encoder (ADR-0015)
         run: python3 -I docs/spec/trust_vectors.py | diff - crates/flyw8t-protocol/tests/vectors/trust.json
@@ -90,6 +92,16 @@ jobs:
       - name: Build the MCP adapter for the attended browser test
         run: cargo build --locked -p flyw8t-mcp --target $TARGET
       - run: dbus-run-session -- cargo test --workspace --target $TARGET -- --include-ignored --skip console_renders_cleanly_everywhere --nocapture
+      # The default suite exercises the enrolled relay. Opt in to just the
+      # simulated passkey case here. Other pilot cases require a private lab.
+      - name: Desktop passkey cancellation and single-use return
+        shell: bash
+        run: |
+          dbus-run-session -- cargo test --locked -p flyw8t-server --target "$TARGET" \
+            --features desktop-pilot --test support_browser -- --ignored --exact \
+            desktop_admission::desktop_header_admits_before_open_and_resumes_passkey_once \
+            | tee "$RUNNER_TEMP/desktop-passkey.log"
+          grep -q 'test result: ok. 1 passed' "$RUNNER_TEMP/desktop-passkey.log"
       - name: STD-008 UI capture (headless Chrome)
         run: dbus-run-session -- cargo test -p flyw8t-server --test ui_capture --target $TARGET -- --ignored
       - name: Consented screenshot through the stdio MCP executable
