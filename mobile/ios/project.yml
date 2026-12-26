@@ -28,6 +28,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(FLYWAT_BUNDLE)
         INFOPLIST_FILE: Host/Info.plist
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos27.*]: $(inherited) FLYWAT_CAPTUREKIT
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator27.*]: $(inherited) FLYWAT_CAPTUREKIT
         CODE_SIGN_ENTITLEMENTS: Host/Host.entitlements
   Broadcast:
     platform: iOS

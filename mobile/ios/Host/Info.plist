@@ -24,6 +24,10 @@
 	<string>$(FLYWAT_HOST)</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect directly to the technician for an approved screen share.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>screen-capture</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -90,6 +90,7 @@ private struct Support: View {
     @Published var waiting = false
     @Published var progress: ProgressInfo?
     private var pending: Handoff?
+    private var stopDisplay: (() -> Void)?
     private var reviewExpiry: Date?
     var showBroadcastPicker: Bool { pending != nil && progress == nil }
 
@@ -130,6 +131,21 @@ private struct Support: View {
         reviewExpiry = nil
         message = ""
         waiting = true
+        #if FLYWAT_CAPTUREKIT
+        if #available(iOS 27.0, *) {
+            message = "Choose the screen in the iPhone picker."
+            let capture = DisplayCapture(invitation, report: { [weak self] status in
+                self?.message = ""
+                self?.progress = status
+            }, finished: { [weak self] reason in
+                self?.stopDisplay = nil
+                self?.reset(reason)
+            })
+            stopDisplay = { capture.stop("Sharing stopped.") }
+            capture.present()
+            return
+        }
+        #endif
         let handoff = Handoff(invitation)
         pending = handoff
         do { try handoff.prepare() }
@@ -141,7 +157,7 @@ private struct Support: View {
 
     func refresh() {
         if let until = reviewExpiry, until < Date() { stop(); message = "Request expired." }
-        guard waiting else { return }
+        guard waiting, stopDisplay == nil else { return }
         if let value = Handoff.progress() {
             pending = nil
             if value.ended {
@@ -158,6 +174,7 @@ private struct Support: View {
     }
 
     func stop() {
+        if let stopDisplay { return stopDisplay() }
         let decline = invitation ?? pending?.invitation
         reset("Sharing stopped.")
         if let decline { Server.decline(decline) }
