@@ -2,6 +2,46 @@
 
 [Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trials below used VM 104 and VM 107. No production endpoint received it.
 
+## Native cold-boot acceptance remains open
+
+**Target for #57.** An authorized administrator uses **Request control** once in Edge on another computer. The enrolled Windows 11 x64 computer has booted with nobody present, RDP disabled and persistent endpoint opt-in. After Flyw8t MFA and any passkey check, the administrator sees the actual Windows sign-in screen, signs in through Windows, reaches the intended desktop, disconnects and reconnects to the same work. No local action, temporary approval, extra enrollment or hypervisor console may supply any part of this path.
+
+| Check | Current limit |
+| --- | --- |
+| Console state | The service can report a Windows observation independently of available targets. The Windows observer still needs a cold-boot run. A state report alone never grants access. |
+| Consent | The device page shows the saved preference and the agent's confirmation separately. Missing local opt-in keeps the request attended. No eligible person means **Ask first** cannot proceed. |
+| Sign-in and lock | The installed participant requires an unlocked user desktop. It cannot provide sign-in or locked-screen video, input, a visible notice or local Stop. The server issues signed-in grants only. |
+| Trust and continuity | The installed path lacks independently verified signed desktop grants. It ends the old attempt on change. There is no verified handoff to the intended new desktop within the same viewer. |
+
+For a physical pass, record signed server and agent revisions, Windows build, browser, device and attempt references, connection times, receipt outcomes and an independent confirmation of the intended user session. Verify the local notice, local Stop, loss of technician access, removal of opt-in, policy tightening and release of held input across transitions. Test lock, user switch, Ask first, view-only and reconnect separately. Keep credentials, screen content and typed input out of the record. A disabled button on a signed-out device is a reproducible failure of the unattended milestone.
+
+## VM 107 console status and consent, 2026-12-26 UTC
+
+**Development verification only.** VM 107 (FLYWAT-ALPHA) was already running Windows 11 Pro x64 build 26200 with RDP disabled. The existing canary stayed installed. A second 0.4.0 Windows GNU development build used separate service, display and directory names to avoid touching the canary's enrollment. Its unsigned SHA-256 was `37d17f1a87f1b47ddbce5001b0ed6f9ec66c009f3244843ee141c1d35d1f2dfe` on the build worker, staging media and installed path. The consent and desktop code was unchanged by those naming adjustments. A disposable Flyw8t server, PostgreSQL and Chromium ran on 10t7 with a software passkey and test MFA. The server identified the enrolled Windows guest from its authenticated connection and inventory. Neither desktop lab provider was armed. The guest had a shared LAN adapter. The temporary TLS forward accepted the guest's address only.
+
+| Check | Observed result |
+| --- | --- |
+| Signed out and connected | Guest management reported LogonUI with no interactive user or Explorer. The browser reported nobody available to approve. **Request control** was disabled. Attempting the action at 03:27 UTC produced zero sockets, zero frames and no desktop attempt. |
+| Offline and reconnect | Stopping only the disposable service changed the refreshed page to offline at 03:28 UTC. After the service restarted at 03:29 UTC, the same page showed signed out and online again. The original canary remained running. |
+| Signed-in attended control | The operator signed in locally and maximized a blank Notepad. Chromium completed a software passkey check before opening socket 1. The browser received an approval-required status with no picture. Attempt `b288e573-cbee-4064-9ce7-46156aa9b66e` started at 03:33:17 UTC. First picture took 51,916 ms including the local decision. The browser clicked the editor and typed the fixed 29-character sentence. The operator confirmed all characters including the period. |
+| Local Stop | The operator pressed Stop on the Windows notice. The same attempt ended with a successful `local_stop` receipt at 03:34:32 UTC. The browser cleared the canvas, reset its frame count and disabled input. |
+| No response | Request `8e1f4581-0bcd-48fe-b617-a3128354c7d3` waited from 03:34:45 to 03:35:45 UTC. The browser showed a timeout and closed with no frames or input. |
+| Deny | Request `a14ffd80-ee50-4b31-8586-a2fed36d4f22` at 03:36:57 UTC showed denial and closed by 03:36:59 with no frames or input. Neither unsuccessful request had a start receipt. The audit recorded `outcome_unknown` for both, so the distinction is browser evidence only. |
+| Consent changed during passkey verification | At 03:37:37 UTC the test administrator enabled the workstation preference with local opt-in in place. The browser paused at passkey verification. Removing endpoint opt-in before confirmation returned the browser to Ask first with a changed-request error. A second request started in Ask first. Restoring opt-in during verification produced the same error. At 03:38:47 UTC the counts were still three sockets and three attempts. Neither return opened a viewer. |
+| Signed-in unattended control | A fresh **Request control** completed a software passkey check before socket 4. Attempt `43d08c28-42ca-4aca-b98a-2840759b3d8a` started at 03:40:04 UTC. The browser received `approval=false` and showed the first picture after 2,872 ms. The operator confirmed the complete second sentence, a visible Stop notice without an approval prompt and removal of that notice on revocation. |
+| Live policy revocation | The administrator removed the workstation preference at 03:40:24 UTC during control. Flyw8t recorded a successful `revoked` end receipt at 03:40:25. The viewer closed, cleared its picture and disabled input. Refreshing the page showed Ask first. |
+| Locked and connected | The operator locked Windows. At 03:41:39 UTC the refreshed page showed locked, online and unavailable for control. There were still four sockets, no picture and no input. |
+
+The installed-agent fixture passed with zero support invitations. The test used a development tree based on `b64c390` and disposable device `def7f4de-64e9-4627-8a1c-e422a319f188`. Afterward the test service, its opt-in, files and staging disc were removed. The original service was running with its previous executable hash and RDP remained disabled.
+
+**Regression coverage.** The running VM server predated one additional fix that discards a confirmed passkey return if the target becomes unavailable. A PostgreSQL regression exercised loss and restoration of the same target. On the final sources, 233 library tests, 18 fleet tests, four PostgreSQL cases and two simulated Chromium cases passed on 10t7. Two library cases remained ignored. A server integration test also verified that an online agent lacking desktop support and an offline device produce different messages and both disable control.
+
+### What the remaining gaps mean
+
+- **Windows session boundary.** The service runs in session zero. The current participant requires a signed-in user's token and the ordinary unlocked input desktop. A signed-out machine cannot supply that token. Lock changes desktop eligibility, and the participant stops when the desktop changes. See [Microsoft's service interaction guidance](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services).
+- **Implementation scope.** This version has no installed sign-in or lock-screen provider, secure-desktop notice and Stop, or authorized transition into the intended desktop. It also lacks independent signed-grant enforcement in the live relay. The Windows session boundary alone does not establish that these product features are impossible.
+- **Verification scope.** The VM exercise cannot establish signed physical-machine acceptance, live identity-provider MFA, UAC, headless behavior, direct WebRTC or forced TURN. The earlier hypervisor sign-in and short native preview remain separate experiments.
+
 ## VM 107 signed-in native desktop, 2026-12-23
 
 **Passed on the isolated test server.** This test used the Flywat 0.3.1 line recorded at `f94d6db`. The successful sudo return ran before the final cancel-link correction. The simulated Chromium suite then passed both desktop admission tests including cancellation. Chromium on 10t7 used the device page and a software passkey. A second enrolled Windows service on FLYWAT-ALPHA used an unsigned x64 development build with SHA-256 `e0152f66627d8be7ae43a9b062a0282a154d4615b430304ce1c2137b9fb7a4df`. The Windows session was already signed in. The test had a separate database, enrollment and TLS listener. The operator added a shared LAN adapter. The Proxmox console bridge stayed disconnected. The Windows agent supplied display and input.
@@ -89,6 +129,15 @@ The final worker runs passed 233 library tests across the agent, domain, protoco
 The regression tests are in `crates/flyw8t-server/tests/support_browser/desktop_admission.rs`. The simulated relay test runs without the pilot feature. The mock passkey test and the manual installed-agent fixture require `desktop-pilot`. Select individual ignored tests. Never run the complete ignored suite against a live installation.
 
 For the manual test use a private disposable PostgreSQL database, Chromium, an empty protected `/check/private` directory (0700) and the isolated agent TLS path to loopback port 19445. Run `cargo test --locked -p flyw8t-server --features desktop-pilot --test support_browser installed_windows_console -- --ignored --nocapture`. Deliver the single-use enrollment handoff privately within 15 minutes. Never print it. Use only a dedicated disposable enrollment. The 45-minute operator loop reads one action at a time by atomic rename to `private/action` and reports non-content state in `private/status`. Start with `view` and local Deny, then `view` with Allow and local Stop. Use `expired-control` with Allow, then `notepad` only after the operator confirms an empty maximized test editor. Verify the result locally. Use `close` then `reconnect` with new consent and verify the same unsaved document. Use `close` then `finish`. For a signed-out check, have the operator sign out before `refresh`, verify the control stays disabled, then use `finish` from idle. The driver cannot attest text accuracy. Remove test identities and private files after the run.
+
+### Repeat the VM 107 consent checks
+
+Use the same private fixture with `FLYW8T_INSTALLED_WINDOWS_VM=107`, `FLYW8T_TEST_CONSENT_MATRIX=1` and the private listener address in `FLYW8T_TEST_AGENT_TLS_IP`. Start signed out with a disposable enrollment and local opt-in off. Wait for each status change before the next action.
+
+1. Check signed out, stop only the disposable service and use `refresh` to check offline. Restart it, refresh and confirm signed out again.
+2. Have the operator sign in locally, maximize a blank test editor and confirm readiness. Refresh. Use separate `control` requests for Allow followed by `notepad` and local Stop, no response for 60 seconds, and Deny. Compare the browser status with the attempt records.
+3. Enable local opt-in for this enrollment, then use `notify` to save the workstation preference. Use `hold-passkey`, wait for the sudo page, disable local opt-in, wait for the agent update and use `confirm`. Repeat in the other direction. Check for a changed request with no new socket or attempt each time.
+4. With both settings enabled, use `expired-control`. Check for a passkey before the socket, a visible notice with Stop and no approval request. Only use `notepad` after confirming the test editor is in front. Use `revoke` during control to remove the workstation preference. Verify that the picture clears and input stops. Check the audit. Have the operator lock Windows and use `refresh` to verify that the workstation remains online with control disabled. Use `finish`. Remove the disposable opt-in and service.
 
 ## Evidence by environment
 

@@ -152,7 +152,19 @@ impl std::fmt::Debug for PilotFrame {
 
 /// Negotiated on the authenticated device socket. Older agents receive no new commands.
 pub const CAP_DESKTOP_LIVE: &str = "desktop.signed_in.v1";
+/// Support for reporting physical console state independently of session targets.
+pub const CAP_CONSOLE_STATE: &str = "desktop.console_state.v1";
 pub const MAX_DESKTOP_FRAME: usize = 700 * 1024;
+
+/// A local observation only. No Windows user or session identifiers travel on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleState {
+    SignedOut,
+    Locked,
+    Unlocked,
+    Unavailable,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +173,9 @@ pub struct DesktopStatus {
     pub opted_in: bool,
     /// Opaque active session incarnations. No user names or Windows identifiers.
     pub targets: Vec<Uuid>,
+    /// Absent on legacy connections. Never interpret presence as authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<ConsoleState>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,11 +3,11 @@
 use crate::config::AgentConfig;
 use crate::desktop_policy::{
     read_local_opt_in, ConsentAttempt, ConsentTracker, Current, LocalConsentUi, LocalDecision,
-    LocalDesktop, LocalUiEvent, SignedInConsole, State,
+    LocalDesktop, LocalOptIn, LocalUiEvent, SignedInConsole, State,
 };
 use flyw8t_protocol::desktop::{
-    AppliedPolicy, Binding, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput,
-    DesktopStatus, EndReason, EndpointReport, PhysicalDesktop,
+    AppliedPolicy, Binding, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
+    DesktopInput, DesktopStatus, EndReason, EndpointReport, PhysicalDesktop,
 };
 use flyw8t_protocol::{AgentMsg, ServerMsg};
 use std::path::PathBuf;
@@ -34,6 +34,8 @@ pub(crate) struct Desktop {
     dir: PathBuf,
     policy: Option<AppliedPolicy>,
     console: Option<(SignedInConsole, Uuid)>,
+    report_console: bool,
+    last_opt_in: Option<LocalOptIn>,
     tracker: ConsentTracker,
     session: Option<Live>,
     tick: Interval,
@@ -62,6 +64,8 @@ impl Desktop {
             dir: cfg.state_dir.clone(),
             policy: None,
             console: None,
+            report_console: false,
+            last_opt_in: None,
             tracker: ConsentTracker::default(),
             session: None,
             tick,
@@ -92,14 +96,24 @@ impl Desktop {
     fn refresh(&mut self) -> Option<AgentMsg> {
         let policy = self.policy?;
         let observed = SignedInConsole::observe().ok();
-        if self.console.as_ref().map(|(c, _)| c) != observed.as_ref() {
+        let opt_in = read_local_opt_in(&self.dir, self.org?, self.device);
+        // A new opt-in generation invalidates tickets even after a fast off/on cycle.
+        if self.last_opt_in.replace(opt_in) != Some(opt_in)
+            || self.console.as_ref().map(|(c, _)| c) != observed.as_ref()
+        {
             self.console = observed.map(|c| (c, Uuid::new_v4()));
         }
-        let current = self.current()?;
         let status = DesktopStatus {
             policy,
-            opted_in: current.local_opt_in.is_enabled(),
-            targets: current.desktop.map(|d| d.incarnation).into_iter().collect(),
+            opted_in: opt_in.is_enabled(),
+            console: self.report_console.then(|| {
+                if self.console.is_some() {
+                    ConsoleState::Unlocked
+                } else {
+                    crate::terminal::windows_identity::console_state()
+                }
+            }),
+            targets: self.console.iter().map(|(_, id)| *id).collect(),
         };
         if self.status.as_ref() == Some(&status) {
             return None;
@@ -110,6 +124,7 @@ impl Desktop {
     fn open(&mut self, grant: ConsentGrant, technician: String) -> Option<Live> {
         let current = self.current()?;
         if self.session.is_some()
+            || self.last_opt_in != Some(current.local_opt_in)
             || grant.binding.desktop != PhysicalDesktop::SignedIn
             || grant.binding.attempt_id.is_nil()
             || grant.start_before > grant.active_until
@@ -143,6 +158,7 @@ impl Desktop {
                 organization_id,
                 device_id,
                 policy,
+                report_console,
             } if self.org == Some(organization_id)
                 && device_id == self.device
                 && policy.revision >= 0 =>
@@ -153,6 +169,7 @@ impl Desktop {
                 {
                     return self.stop(EndReason::Revoked);
                 }
+                self.report_console = report_console;
                 self.policy = Some(policy);
                 if let Some(reply) = self.check() {
                     return Some(reply);

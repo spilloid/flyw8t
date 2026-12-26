@@ -8,6 +8,7 @@
 //! Use view, close, expired-control, notepad, typing-confirmed, close, reconnect, local Stop,
 //! policy-demote, and finish in that order, waiting for the reported state after each action.
 //! For typing-confirmed, first verify that Notepad on Windows displays the complete test sentence.
+//! FLYW8T_TEST_CONSENT_MATRIX=1 on VM 107 starts in Ask first. See docs/desktop-acceptance.md.
 //! Use the Windows notice's Stop button for local Stop. No provider is armed.
 use super::*;
 use crate::common::ADMIN_EMAIL;
@@ -49,7 +50,13 @@ async fn snapshot(cdp: &mut Cdp, tab: &str) -> Value {
       const root=document.querySelector('#desktop-alpha');
       const canvas=document.querySelector('#desktop-alpha-frame');
       const status=document.querySelector('#desktop-alpha-status')?.textContent;
+      const hint=document.querySelector('#desktop-availability')?.textContent;
       return {
+        signedOut:hint?.includes('Nobody is signed in') || hint?.includes('Windows is signed out'),
+        locked:hint?.includes('Windows is locked'),
+        offline:hint?.includes('device is offline'),
+        notify:root?.dataset.unattended==='true',
+        revoked:status?.includes('could no longer confirm'),
         page:location.pathname==='/sudo'?'sudo':root?'device':'other',
         state:root?.dataset.state,
         frames:Number(canvas?.dataset.frames||0),
@@ -119,23 +126,16 @@ async fn set_workstation_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str
         WAIT,
     )
     .await;
-    let applied = if enabled {
-        "Unattended access is enabled on this workstation for authorized administrators."
-    } else {
-        "Ask first · Default policy"
-    };
     let wait = Instant::now() + WAIT;
     loop {
-        let policy = cdp
-            .eval(
-                tab,
-                "document.querySelector('#desktop-policy')?.textContent",
-            )
-            .await;
-        if policy
-            .as_str()
-            .is_some_and(|text| text.contains(applied) && text.contains("Applied by the agent."))
-        {
+        let applied = cdp.eval(tab, &format!(r#"(() => {{
+            const toggle = document.querySelector('#desktop-policy input[name=policy]');
+            const viewer = document.querySelector('#desktop-alpha');
+            return toggle?.checked === {enabled}
+                && viewer?.dataset.unattended === '{enabled}'
+                && document.querySelector('#desktop-header-policy')?.textContent.includes('Applied by the agent.');
+        }})()"#)).await;
+        if applied == true {
             return;
         }
         assert!(Instant::now() < wait, "workstation policy was not applied");
@@ -156,6 +156,8 @@ async fn set_workstation_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str
 async fn installed_windows_console() {
     let vm = InstalledVm::selected();
     let notify_mode = matches!(vm, InstalledVm::Notify107);
+    let matrix = std::env::var("FLYW8T_TEST_CONSENT_MATRIX").is_ok_and(|v| v == "1");
+    assert!(!matrix || notify_mode, "consent matrix requires VM 107");
     let (hostname, ip, org_name) = vm.identity();
     let ip = match std::env::var("FLYW8T_TEST_AGENT_TLS_IP") {
         Ok(value) if notify_mode => {
@@ -279,7 +281,12 @@ async fn installed_windows_console() {
     }
     let path = format!("/devices/{device}");
     let url = format!("{base}{path}");
-    if notify_mode {
+    if matrix {
+        assert!(server
+            .state
+            .registry
+            .has_capability(device, connection, CAP_CONSOLE_STATE));
+    } else if notify_mode {
         set_workstation_policy(&mut cdp, &tab, base, &path, true).await;
         println!("LAB Notify with Stop policy applied");
     }
@@ -291,6 +298,12 @@ async fn installed_windows_console() {
         WAIT,
     )
     .await;
+    let mut saw_timeout = false;
+    let mut saw_attended = false;
+    let mut saw_unattended = false;
+    let mut saw_revocation = false;
+    let mut saw_signed_out = false;
+    let mut saw_offline = false;
     let mut last = String::new();
     let mut observed = 0;
     let mut saw_view = false;
@@ -313,6 +326,20 @@ async fn installed_windows_console() {
         let state = snapshot(&mut cdp, &tab).await;
         assert_ne!(state["support"], true);
         let frames = state["frames"].as_u64().unwrap_or(0);
+        if matrix {
+            if state["signedOut"] == true || state["offline"] == true {
+                assert_eq!(state["available"], false);
+                assert_eq!(state["visible"], false);
+                saw_signed_out |= state["signedOut"] == true && state["offline"] == false;
+                saw_offline |= state["offline"] == true;
+            }
+            if state["revoked"] == true && policy_demoted {
+                assert_eq!(state["visible"], false);
+                assert_eq!(frames, 0);
+                saw_revocation = true;
+            }
+            saw_timeout |= state["timeout"] == true;
+        }
         if state["denied"] == true || state["timeout"] == true || state["stopped"] == true {
             assert_eq!(state["visible"], false);
             assert_eq!(frames, 0);
@@ -332,7 +359,12 @@ async fn installed_windows_console() {
         }
         if frames > 0 && state["visible"] == true {
             if let Some(started) = launch.take() {
-                if notify_mode {
+                if matrix {
+                    let notify = state["notify"] == true;
+                    assert_eq!(state["approval"], if notify { "false" } else { "true" });
+                    saw_attended |= expected_control && !notify;
+                    saw_unattended |= expected_control && notify;
+                } else if notify_mode {
                     assert_eq!(state["approval"], "false", "desktop prompted for approval");
                 }
                 assert_eq!(state["control"], expected_control);
@@ -364,13 +396,38 @@ async fn installed_windows_console() {
             println!("LAB sudo prompted before socket");
             sudo_pending = false;
             prompted = true;
-            cdp.click(&tab, CONFIRM).await;
+            if requested != "hold-passkey" {
+                cdp.click(&tab, CONFIRM).await;
+            }
         }
         if let Ok(input) = fs::read_to_string(dir.join("action")) {
             fs::remove_file(dir.join("action")).unwrap();
             let action = input.trim();
             match action {
                 "refresh" if state["visible"] == false => navigate(&mut cdp, &tab, &url).await,
+                "notify" if matrix && state["visible"] == false && !policy_demoted => {
+                    set_workstation_policy(&mut cdp, &tab, base, &path, true).await;
+                }
+                "confirm" if matrix && state["page"] == "sudo" && requested == "hold-passkey" => {
+                    cdp.click(&tab, CONFIRM).await;
+                }
+                "revoke" if matrix && state["visible"] == true && state["notify"] == true => {
+                    let revision = cdp
+                        .eval(
+                            &tab,
+                            "document.querySelector('#desktop-policy input[name=revision]').value",
+                        )
+                        .await;
+                    let result = admin
+                        .post(
+                            &server,
+                            &format!("{path}/desktop-policy"),
+                            &[("revision", revision.as_str().unwrap())],
+                        )
+                        .await;
+                    assert!(result.location().contains("m=desktop-policy-saved"));
+                    policy_demoted = true;
+                }
                 "status" => println!("LAB {state}"),
                 "typing-confirmed" if notify_mode && submitted > 0 => {
                     typing_confirmed = true;
@@ -385,10 +442,12 @@ async fn installed_windows_console() {
                     policy_demoted = true;
                     println!("LAB Ask first policy applied");
                 }
-                "control" | "view" | "reconnect" | "expired-control"
-                    if state["visible"] == false && !policy_demoted =>
+                "control" | "view" | "reconnect" | "expired-control" | "hold-passkey"
+                    if state["visible"] == false
+                        && !policy_demoted
+                        && (matrix || action != "hold-passkey") =>
                 {
-                    if action == "expired-control" {
+                    if matches!(action, "expired-control" | "hold-passkey") {
                         sqlx::query("UPDATE sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE revoked_at IS NULL").execute(&server.state.db).await.unwrap();
                     }
                     let button = match action {
@@ -455,6 +514,23 @@ async fn installed_windows_console() {
         .await
         .unwrap();
     assert_eq!(invitations, 0);
+    if matrix {
+        assert!(
+            saw_signed_out && saw_offline,
+            "missing online/offline comparison"
+        );
+        assert!(
+            saw_denial && saw_timeout && saw_stop,
+            "incomplete local outcomes"
+        );
+        assert!(
+            saw_attended && saw_unattended && saw_revocation,
+            "incomplete consent modes"
+        );
+        println!("LAB verified signed-out vs offline, denial, timeout, Stop, both control modes and live policy revocation");
+        server.stop().await;
+        return;
+    }
     if notify_mode {
         let audit: Vec<(String, Value)> = sqlx::query_as(
             "SELECT action, detail FROM audit_events

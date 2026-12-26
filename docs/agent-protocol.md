@@ -14,6 +14,12 @@ Live checks use the server instance holding the agent connection. An installatio
 
 Windows reports the session attached to the physical console and identifies its local versus RDP protocol separately. [Physical console session ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid) and [Windows session information classes](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ne-wtsapi32-wts_info_class).
 
+### Installed Windows desktop status
+
+With `desktop.console_state.v1` on the enrolled connection, the server requests `report_console` in `desktop_policy`. The service then includes `console` in `desktop_status` and reports changes as `signed_out`, `locked`, `unlocked` or `unavailable`. An older server does not request the field, so the agent omits it. Legacy agents continue to send opaque targets alone. No account name, Windows ID or desktop content is included. A missing participant token alone cannot distinguish sign-out from a failed query. Windows [session flags](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w) and console attachment must agree across observations.
+
+Only an unlocked console can supply targets under `desktop.signed_in.v1`. The registry clears contradictory status. The browser echoes the expected consent mode, and the server recomputes it from role, policy and enrollment opt-in at admission, passkey return, socket open and renewal. A mismatch ends the request. The installed agent changes target IDs on a new opt-in generation and independently checks the current desktop and consent before permitting media or input.
+
 ### Native desktop receipts
 
 A provider calls `desktop_receipts::reserve_live` after approving a session and before sending its grant. The agent must have advertised `desktop.receipts.v1` on that connection. A capability announcement alone gives the device no way to create an attempt. The provider keeps the returned receiver until the final outcome. The live registry allows one observer per device and up to 32 per server.

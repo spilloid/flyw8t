@@ -259,6 +259,7 @@ impl Agent {
         let native = false;
         if native {
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_LIVE.to_string());
+            capabilities.push(flyw8t_protocol::desktop::CAP_CONSOLE_STATE.to_string());
         }
         if native || provider.is_some() {
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS.to_string());

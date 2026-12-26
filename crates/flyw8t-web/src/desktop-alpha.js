@@ -15,6 +15,7 @@
   const targetSelect = document.getElementById("desktop-alpha-target");
   const available = panel.dataset.available === "true";
   const canControl = panel.dataset.canControl === "true";
+  const unattended = panel.dataset.unattended === "true";
   const context = canvas.getContext("2d", { alpha: false });
   const endpoint = new URL(panel.dataset.endpoint, location.href);
   const admission = new URL(`${endpoint.pathname}/admit`, endpoint);
@@ -292,7 +293,9 @@
       redirect: "error",
       cache: "no-store",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ csrf: panel.dataset.csrf, control: active.requestedControl, target, resume }),
+      body: JSON.stringify({
+        csrf: panel.dataset.csrf, control: active.requestedControl, target, resume, unattended,
+      }),
       signal: active.abort.signal,
     });
     const result = await response.json().catch(() => ({}));

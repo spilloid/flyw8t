@@ -424,13 +424,19 @@ fn enrolled_desktop_header_reports_permissions_policy_and_agent_availability() {
     assert!(html.contains(unavailable));
     assert!(html.contains(r#"data-available="false""#));
 
-    let policy = d.desktop_policy.as_mut().unwrap();
-    policy.source = DesktopPolicySource::Workstation;
-    policy.endpoint_opted_in = true;
+    d.desktop_policy.as_mut().unwrap().source = DesktopPolicySource::Workstation;
+    let html = device_page(&context, d.clone(), &[], false);
+    assert!(html.contains("Ask first · Local opt-in is unconfirmed"));
+    assert!(html.contains("desktop-policy enable"));
+    assert!(html.contains(r#"data-unattended="false""#));
+    assert!(!html.contains("Notify with Stop"));
+    d.desktop_policy.as_mut().unwrap().endpoint_opted_in = true;
     let html = device_page(&context, d.clone(), &[], false);
     assert!(html.contains("Notify with Stop · Workstation preference"));
+    assert!(html.contains(r#"data-unattended="true""#));
     context.is_admin = false;
     let html = device_page(&context, d, &[], false);
+    assert!(html.contains(r#"data-unattended="false""#));
     assert!(
         html.contains("Ask first · This workstation allows unattended access for administrators")
     );

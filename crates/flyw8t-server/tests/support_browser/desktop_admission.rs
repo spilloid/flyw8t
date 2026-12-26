@@ -10,8 +10,9 @@ use flyw8t_agent::AgentConfig;
 use flyw8t_protocol::{auth, AgentMsg, PROTOCOL_VERSION};
 use flyw8t_protocol::{
     desktop::{
-        AppliedPolicy, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput,
-        DesktopStatus, EndReason, EndpointReport, CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
+        AppliedPolicy, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
+        DesktopInput, DesktopStatus, EndReason, EndpointReport, CAP_CONSOLE_STATE,
+        CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
     },
     ServerMsg,
 };
@@ -441,7 +442,11 @@ impl Endpoint {
                 )),
                 agent_version: "desktop-fixture".into(),
                 physical_console_check: false,
-                capabilities: vec![CAP_DESKTOP_LIVE.into(), CAP_DESKTOP_RECEIPTS.into()],
+                capabilities: vec![
+                    CAP_DESKTOP_LIVE.into(),
+                    CAP_DESKTOP_RECEIPTS.into(),
+                    CAP_CONSOLE_STATE.into(),
+                ],
             })
             .await;
         assert!(
@@ -463,6 +468,7 @@ impl Endpoint {
                     organization_id,
                     device_id,
                     policy,
+                    report_console: true,
                 } = msg
                 {
                     assert_eq!((organization_id, device_id), (org, device));
@@ -480,6 +486,7 @@ impl Endpoint {
                                     policy,
                                     opted_in: false,
                                     targets: vec![target],
+                                    console: Some(ConsoleState::Unlocked),
                                 },
                             })
                             .await;

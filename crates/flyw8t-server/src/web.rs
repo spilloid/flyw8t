@@ -589,7 +589,11 @@ pub async fn device(
                 {
                     Some("The connected agent does not support enrolled Windows desktop sessions.")
                 }
-                _ => crate::desktop_admission::unavailable(&p, policy, status.as_ref()),
+                _ => status
+                    .as_ref()
+                    .ok_or(crate::desktop_admission::WAITING)
+                    .and_then(|s| crate::desktop_admission::resolve(&p, policy, s))
+                    .err(),
             };
             return desktop_html(flyw8t_web::device_page_with_desktop_status(
                 &context,

@@ -10,7 +10,8 @@ use crate::desktop_receipts::Route;
 #[cfg(feature = "desktop-pilot")]
 use flyw8t_domain::desktop::Endpoint;
 use flyw8t_protocol::desktop::{
-    Binding, DesktopEvent, DesktopStatus, EndpointReport, CAP_DESKTOP_LIVE,
+    Binding, ConsoleState, DesktopEvent, DesktopStatus, EndpointReport, CAP_CONSOLE_STATE,
+    CAP_DESKTOP_LIVE,
 };
 #[cfg(feature = "desktop-pilot")]
 use flyw8t_protocol::desktop::{Capability, PilotFrame, PilotGrant};
@@ -294,12 +295,15 @@ impl Registry {
         status: DesktopStatus,
     ) -> bool {
         let mut live = self.live.lock().unwrap();
-        if !live.conns.get(&device).is_some_and(|c| {
-            c.conn_id == connection && c.capabilities.iter().any(|v| v == CAP_DESKTOP_LIVE)
-        }) {
+        let Some(conn) = live.conns.get(&device).filter(|c| c.conn_id == connection) else {
             return false;
-        }
-        if status.targets.len() > 8
+        };
+        let supports = |cap: &str| conn.capabilities.iter().any(|v| v == cap);
+        if !supports(CAP_DESKTOP_LIVE)
+            || status.console.is_some() != supports(CAP_CONSOLE_STATE)
+            || (!status.targets.is_empty()
+                && status.console.is_some_and(|s| s != ConsoleState::Unlocked))
+            || status.targets.len() > 8
             || status
                 .targets
                 .iter()

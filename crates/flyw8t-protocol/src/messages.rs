@@ -87,6 +87,8 @@ pub enum ServerMsg {
         organization_id: Uuid,
         device_id: Uuid,
         policy: crate::desktop::AppliedPolicy,
+        #[serde(default)]
+        report_console: bool,
     },
     DesktopOpen {
         grant: Box<crate::desktop::ConsentGrant>,

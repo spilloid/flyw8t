@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::{
     TOKEN_STATISTICS, TOKEN_USER,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSActive, WTSClientProtocolType, WTSFreeMemory,
+    ProcessIdToSessionId, WTSActive as WTS_ACTIVE, WTSClientProtocolType, WTSFreeMemory,
     WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
     WTSINFOEXW, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSIONSTATE_LOCK,
     WTS_SESSIONSTATE_UNLOCK,
@@ -88,6 +88,48 @@ pub(super) fn console_logon_lost(expected: &Identity) -> bool {
     false
 }
 
+/// Read-only service observation when there is no eligible desktop participant.
+/// A failed token lookup alone is never proof that Windows is signed out.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn console_state() -> flyw8t_protocol::desktop::ConsoleState {
+    use flyw8t_protocol::desktop::ConsoleState::*;
+    use windows_sys::Win32::System::RemoteDesktop::WTSConnected as WTS_CONNECTED;
+    // SAFETY: the console ID query has no arguments.
+    let attached = || unsafe { WTSGetActiveConsoleSessionId() };
+    let session = attached();
+    if session == 0 || session == u32::MAX {
+        return Unavailable;
+    }
+    let read = || {
+        if wts_value::<u16>(session, WTSClientProtocolType).ok()? != 0 {
+            return None;
+        }
+        let info = wts_value::<WTSINFOEXW>(session, WTSSessionInfoEx).ok()?;
+        if info.Level != 1 {
+            return None;
+        }
+        // SAFETY: WTS reported level one. Only the presence bit leaves this query.
+        let level = unsafe { info.Data.WTSInfoExLevel1 };
+        if level.SessionId != session {
+            return None;
+        }
+        match (level.SessionState, level.UserName[0], level.SessionFlags) {
+            (WTS_ACTIVE | WTS_CONNECTED, 0, _) => Some(SignedOut),
+            (WTS_ACTIVE, _, flag) if flag == WTS_SESSIONSTATE_LOCK as i32 => Some(Locked),
+            (WTS_ACTIVE, _, flag) if flag == WTS_SESSIONSTATE_UNLOCK as i32 => Some(Unlocked),
+            _ => None,
+        }
+    };
+    let Some(first) = read() else {
+        return Unavailable;
+    };
+    if attached() == session && read() == Some(first) && attached() == session {
+        first
+    } else {
+        Unavailable
+    }
+}
+
 pub(crate) fn require_unlocked_console(session: u32) -> Result<()> {
     ensure!(
         session != 0
@@ -104,7 +146,7 @@ pub(crate) fn require_unlocked_console(session: u32) -> Result<()> {
     let level = unsafe { info.Data.WTSInfoExLevel1 };
     ensure!(
         level.SessionId == session
-            && level.SessionState == WTSActive
+            && level.SessionState == WTS_ACTIVE
             && level.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
             // SAFETY: querying the console ID requires no arguments.
             && unsafe { WTSGetActiveConsoleSessionId() } == session,

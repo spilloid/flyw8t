@@ -1,4 +1,4 @@
-//! Browser relay for an enrolled, signed-in console. The authenticated gateway owns
+//! Browser relay for an enrolled physical console. The authenticated gateway owns
 //! the route. A browser can neither supply an endpoint grant nor report its outcome.
 use crate::auth::Principal;
 use crate::desktop_admission::{recheck, Request};
@@ -7,8 +7,8 @@ use axum::extract::ws::{Message, WebSocket};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flyw8t_domain::desktop::{Attempt, Endpoint, State};
 use flyw8t_protocol::desktop::{
-    Binding, Capability, ConsentGrant, DesktopEvent, DesktopInput, EndReason, PhysicalDesktop,
-    Technician, MAX_DESKTOP_FRAME,
+    Binding, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput, EndReason,
+    PhysicalDesktop, Technician, MAX_DESKTOP_FRAME,
 };
 use flyw8t_protocol::ServerMsg;
 use serde_json::json;
@@ -86,9 +86,7 @@ pub(crate) async fn run(
         start_before: now + START,
     };
     let mut policy = r.policy.applied();
-    if viewer.role != flyw8t_domain::Role::Admin {
-        policy.mode = flyw8t_protocol::desktop::ConsentMode::AskFirst;
-    }
+    policy.mode = r.consent;
     let grant = ConsentGrant {
         organization_id: r.organization,
         device_id: r.device,
@@ -173,8 +171,7 @@ impl Live {
         rx: &mut mpsc::Receiver<DesktopEvent>,
         proof: &mut watch::Receiver<State>,
     ) -> &'static str {
-        let approval = self.viewer.role != flyw8t_domain::Role::Admin
-            || !self.request.policy.allows_unattended();
+        let approval = self.request.consent == ConsentMode::AskFirst;
         let waiting = json!({"type":"waiting","approval":approval});
         if !send(ws, Message::Text(waiting.to_string().into())).await {
             return "closed";

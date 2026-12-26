@@ -913,6 +913,11 @@ async fn on_message(
                             organization_id: organization,
                             device_id,
                             policy: policy.applied(),
+                            report_console: state.registry.has_capability(
+                                device_id,
+                                conn_id,
+                                flyw8t_protocol::desktop::CAP_CONSOLE_STATE,
+                            ),
                         },
                     );
                 }
