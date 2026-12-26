@@ -30,6 +30,12 @@ The agent advertises `desktop.grant.v1` and the same name followed by a dot and 
 
 The optional `desktop_open.signature` is standard padded base64 of an Ed25519 signature over [grant_message](../crates/flyw8t-protocol/src/desktop.rs). The message is a domain-separated JSON tuple with the complete typed grant and the displayed technician label. The binding includes the browser session and a digest of the spent ticket. The opaque target is newly generated per connection and Windows logon generation. On successful admission the browser receives this target alongside the one-use ticket. **Reconnect** and renewal must resubmit it. A replacement target needs a fresh viewer selection. No grant carries across a change of desktop.
 
+### Ending a live desktop
+
+The original ticket is spent once. A failed initial admission leaves no target for Reconnect. The browser must issue a fresh explicit request. Once streaming, the relay stops renewing if ten seconds elapse without another completed frame write. A delayed write cannot restore a lapsed lease. The browser independently bounds the time since a decoded picture. Neither check proves a person saw the display. The endpoint can remain connected for management after the viewer ends.
+
+The agent rejects clock rollback within a live attempt and keeps a time floor when discarding expired replay records on a connection. The signed deadline travels to the Windows participant. The participant and media thread bound work by both UTC and elapsed time. Discard expired queued input and still attempt held-input cleanup. The complete technician label and capability must fit the local notice. Missing release evidence stays unknown.
+
 ### Native desktop receipts
 
 A provider calls `desktop_receipts::reserve_live` after approving a session and before sending its grant. The agent must have advertised `desktop.receipts.v1` on that connection. A capability announcement alone gives the device no way to create an attempt. The provider keeps the returned receiver until the final outcome. The live registry allows one observer per device and up to 32 per server.

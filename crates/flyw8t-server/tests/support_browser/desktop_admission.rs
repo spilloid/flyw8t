@@ -880,6 +880,30 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         )
         .unwrap();
     }
+    // An initial failure before admission has no target to reconnect to.
+    // Simulate losing the admission response, without a socket or a grant.
+    cdp.eval(
+        &tab,
+        r#"(() => {
+            const original = window.fetch;
+            window.fetch = function(url, ...args) {
+                if (new URL(url, location.href).pathname.endsWith('/desktop/admit')) {
+                    window.fetch = original;
+                    return Promise.reject(new Error('fixture admission transport failure'));
+                }
+                return original.call(this, url, ...args);
+            };
+        })()"#,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
+    cleared(&mut cdp, &tab, "could not be opened").await;
+    assert_eq!(
+        cdp.eval(&tab, "document.querySelector('#desktop-alpha-reconnect').hidden && document.activeElement.id === 'desktop-alpha-control'").await,
+        true,
+        "an unbound retry would silently choose the next available Windows logon"
+    );
+
     // Keyboard shortcuts must reach the same policy check and picker as a click.
     // Intercept only this test's default navigation, leaving the application intact.
     assert_eq!(cdp.eval(&tab,r#"(() => {

@@ -177,6 +177,8 @@ pub enum Blocked {
     LocalUiUnavailable,
     #[error("the deadline for local approval or notice elapsed")]
     StartExpired,
+    #[error("desktop authorization clock moved backwards")]
+    ClockRollback,
     #[error("desktop authorization expired")]
     AuthorizationExpired,
     #[error("this desktop attempt is not waiting for that local event")]
@@ -200,6 +202,7 @@ impl Blocked {
 #[derive(Default)]
 pub struct ConsentTracker {
     admitted: HashMap<Uuid, OffsetDateTime>,
+    last_observed: Option<OffsetDateTime>,
 }
 
 impl ConsentTracker {
@@ -220,6 +223,12 @@ impl ConsentTracker {
     }
 
     fn begin(&mut self, grant: ConsentGrant, current: Current) -> Result<ConsentAttempt, Blocked> {
+        // Even a rejected open can prune old IDs. Never let a wall-clock
+        // correction make one of those grants valid on this connection again.
+        if self.last_observed.is_some_and(|last| current.now < last) {
+            return Err(Blocked::ClockRollback);
+        }
+        self.last_observed = Some(current.now);
         self.admitted.retain(|_, until| *until > current.now);
         if self.admitted.len() >= 1024 || self.admitted.contains_key(&grant.binding.attempt_id) {
             return Err(Blocked::Replay);
@@ -236,6 +245,7 @@ impl ConsentTracker {
 pub struct ConsentAttempt {
     grant: ConsentGrant,
     local_opt_in: LocalOptIn,
+    last_observed: OffsetDateTime,
     local_deadline: OffsetDateTime,
     state: State,
 }
@@ -249,6 +259,7 @@ impl ConsentAttempt {
         let mut attempt = Self {
             grant,
             local_opt_in: current.local_opt_in,
+            last_observed: current.now,
             local_deadline: grant
                 .start_before
                 .min(current.now.saturating_add(PROMPT_TIMEOUT)),
@@ -317,6 +328,10 @@ impl ConsentAttempt {
         if let State::Ended(reason) = self.state {
             return Err(reason);
         }
+        if current.now < self.last_observed {
+            return self.end(Blocked::ClockRollback);
+        }
+        self.last_observed = current.now;
         if let Err(reason) = self.validate(current) {
             return self.end(reason);
         }
@@ -599,6 +614,38 @@ mod tests {
             .unwrap();
         assert_eq!(fresh.state(), State::WaitingForNotice);
         assert!(!fresh.permits(signed_in, Capability::ControlInput));
+    }
+
+    #[test]
+    fn clock_rollback_cannot_reopen_a_pruned_attempt() {
+        let (grant, current) = scenario(ConsentMode::AskFirst);
+        let mut tracker = ConsentTracker::default();
+        tracker.begin(grant, current).unwrap();
+        let mut expired = current;
+        expired.now = grant.active_until;
+        assert!(tracker.begin(grant, expired).is_err());
+        assert_eq!(
+            tracker.begin(grant, current).unwrap_err(),
+            Blocked::ClockRollback
+        );
+        let mut next = grant;
+        next.binding.attempt_id = id(33);
+        next.start_before += Duration::minutes(3);
+        next.active_until += Duration::minutes(3);
+        tracker.begin(next, expired).unwrap();
+    }
+
+    #[test]
+    fn clock_rollback_ends_live_authority_permanently() {
+        let (grant, current) = scenario(ConsentMode::NotifyWithStop);
+        let mut attempt = ConsentTracker::default().begin(grant, current).unwrap();
+        attempt.notify_shown(grant.binding, current).unwrap();
+        attempt.start(current).unwrap();
+        let mut later = current;
+        later.now += Duration::seconds(45);
+        assert!(attempt.permits(later, Capability::ViewScreen));
+        assert!(!attempt.permits(current, Capability::ViewScreen));
+        assert!(!attempt.permits(later, Capability::ViewScreen));
     }
 
     #[test]

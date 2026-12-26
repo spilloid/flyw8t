@@ -151,7 +151,7 @@ impl Desktop {
             || grant.binding.desktop != PhysicalDesktop::SignedIn
             || grant.binding.attempt_id.is_nil()
             || grant.start_before > grant.active_until
-            || grant.active_until > current.now + Duration::from_secs(305)
+            || grant.active_until > current.now + crate::desktop_media::MAX_GRANT_LIFETIME
             || grant.binding.technician.user_id.is_nil()
             || grant.binding.technician.browser_session_id.is_nil()
             || grant.binding.peer_sha256 == [0; 32]
@@ -168,6 +168,7 @@ impl Desktop {
             grant.binding.capability,
             grant.policy.mode,
             (grant.start_before - current.now).try_into().ok()?,
+            grant.active_until,
         )
         .ok()?;
         Some(Live {

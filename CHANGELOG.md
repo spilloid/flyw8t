@@ -4,6 +4,10 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Windows participants reject altered technician labels, size the notice for the full identity and access description, and discard pending input at grant expiry. A backward clock change cannot restore a pruned desktop authorization.
+
+- A stalled enrolled desktop stream now triggers Stop even when the browser timer is suspended. A failed request without a selected logon returns focus to the original action and offers no unbound reconnect.
+
 - Desktop Reconnect and renewal retain the selected Windows logon. A replacement session requires a fresh request. The enrolled signed-in relay supports [independently pinned desktop grants](docs/agent-protocol.md#signed-desktop-opens). Windows sign-in control remains unavailable.
 
 - Device Activity distinguishes an explicit native desktop denial and a displayed prompt timeout when a capable agent confirms the event. Older ambiguous events and lost observation remain unknown.

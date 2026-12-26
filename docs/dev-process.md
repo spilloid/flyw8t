@@ -1,5 +1,11 @@
 # Development process log
 
+## 2026-12-26 · #57 independent expiry and recovery
+
+Reviewed the preserved desktop patch at `83cc36e` separately from unrelated job edits. On 10t7 the isolated original desktop patch passed 489 default workspace checks with the UI and compiled parity cases run separately. Workspace and Windows GNU agent Clippy passed. Independent same-family review found the signed label could be shortened, queued input could exceed grant expiry and a delayed socket write could renew a stalled relay. The participant now measures the full notice, rejects altered names and limits queued work by UTC and elapsed time. The relay checks proof and time around asynchronous writes. A busy video stream shares selection with Stop and input.
+
+In a disposable copy, clock rollback first restored a pruned grant and retained live authority. Both tests failed. With one frame and two open sockets the relay was still renewing after 15 seconds. A failed first admission exposed an unbound Reconnect button. After correction, both clock tests, the stalled relay with an independent Stop and receipt check, and Chromium focus and reconnect passed. The parity gate passed 23 Python tests, 19 adapter tests and four integration cases including both feature sets. The final Linux run passed 491 workspace tests with the UI capture and compiled parity case separated as in CI. The simulated passkey return passed with the pilot feature. Linux workspace and Windows GNU agent all-target Clippy passed. The [Windows ledger](desktop-acceptance.md#lifecycle-verification--2026-12-26-utc) records the initial runtime fault and the successful component run. Physical acceptance and independent cross-family review remain open.
+
 ## 2026-12-26 · #57 desktop grants and session replacement
 
 Local review of the installed Windows service, admission route, relay, participant and browser. The optional signer binds the visible technician and the grant. The signed-in participant retains its ordinary-desktop guard. The viewer previously dropped its selected target on Reconnect. A replacement on the same connection produced a third socket. Binding reconnect and renewal to the earlier target kept the count at two with no extra database attempt. A new selection succeeded.

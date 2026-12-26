@@ -60,6 +60,7 @@
   const endMessages = new Map([
     ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
     ["verification_unavailable", "Flywat could not complete the access check. Reconnect to try again."],
+    ["media_stalled", "The desktop stopped sending frames. Reconnect to continue."],
     ["transport_lost", "The desktop lost its connection to the Windows agent. Reconnect when the agent is online."],
     ["worker_exited", "The Windows desktop helper exited. Check that Windows is unlocked and reconnect."],
     ["endpoint_stopped", "The Windows agent ended this desktop session. Reconnect to request a new session."],
@@ -95,7 +96,7 @@
     control.disabled = active || !available || !canControl;
     close.hidden = !active;
     reauthenticate.hidden = active || !needsReauthentication;
-    reconnect.hidden = active || needsReauthentication || lastRequestedControl === undefined;
+    reconnect.hidden = active || needsReauthentication || !lastTarget;
     if (!reconnect.hidden) {
       reconnect.textContent = lastRequestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
@@ -159,7 +160,8 @@
     setControls(false);
     setStatus(state, message);
     if (restoreFocus && !document.hidden) {
-      (needsReauthentication ? reauthenticate : reconnect).focus();
+      const retry = needsReauthentication ? reauthenticate : reconnect;
+      (retry.hidden ? (active.requestedControl ? control : view) : retry).focus();
     }
   }
 
@@ -206,7 +208,7 @@
           ? "Control approved. Focus the desktop to send input."
           : "Connected in view-only mode.");
       }
-      armTimeout(active, 10000, "The desktop stopped sending frames. Reconnect to continue.");
+      armTimeout(active, 10000, endMessages.get("media_stalled"));
     } catch {
       finish(active, "error", "The desktop frame could not be displayed.", true);
     } finally {
@@ -461,7 +463,9 @@
 
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
-  const resumeTarget = () => connect(lastRequestedControl, { target: lastTarget });
+  const resumeTarget = () => {
+    if (lastTarget) connect(lastRequestedControl, { target: lastTarget });
+  };
   reconnect.addEventListener("click", resumeTarget);
   reauthenticate.addEventListener("click", resumeTarget);
   targetForm.addEventListener("submit", event => {

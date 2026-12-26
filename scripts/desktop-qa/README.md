@@ -18,6 +18,13 @@ The enrolled test opens the real Flyw8t viewer against a simulated endpoint. One
 
 The enrolled browser case provisions a disposable grant signer, verifies the signed identity with the agent library and counts sockets and database attempts across a simulated Windows logon replacement. Expect the stale **Reconnect** to show a changed-request error with no additional socket or attempt. A fresh explicit selection must succeed. Run the PostgreSQL case `desktop_key_mismatch_never_creates_an_unsigned_fallback` in `--test desktop_admission` for an online device with missing or inconsistent key configuration. Keep the [signer](../../docs/agent-protocol.md#signed-desktop-opens) separate from local opt-in and test credentials.
 
+## Lifecycle regression checks
+
+- Run `cargo test --locked -p flyw8t-agent --lib clock_rollback` for the replay cache and a live attempt.
+- Run `cargo test --locked -p flyw8t-server --test desktop_admission live_desktop_distinguishes -- --ignored` with disposable PostgreSQL. Expect a stalled picture to end the viewer, the agent to receive Stop, and the database to retain the started state until the matching cleanup receipt.
+- The enrolled Chromium case also loses its first admission response before opening a socket. Confirm focus goes back to Request control, there is no unbound Reconnect and a fresh request works.
+- On Windows exercise the library tests `notice_must_preserve_the_exact_technician`, `notice_measurement_rejects_a_clipped_technician` and `queued_input_cannot_apply_after_the_monotonic_deadline`. The last case uses a queue and a synthetic callback. A real foreground notice, visible Stop and end-to-end input cleanup still require the installed trial.
+
 ## Focused installed-agent trial
 
 Use the [private installed-agent fixture](../../docs/desktop-acceptance.md#repeat-the-vm-107-consent-checks) on a dedicated signed-in, unlocked VM 107 with a single display and US keyboard. Check the service revision, agent connection, account availability, local opt-in for the disposable enrollment, effective workstation policy, Edge, Chromium and database before requesting operator time. Do not change any existing enrollment, account or permissions. This is an alternative to the consent matrix. It has no authority to grant consent.

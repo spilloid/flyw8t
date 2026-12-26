@@ -964,6 +964,23 @@ async fn live_desktop_distinguishes_endpoint_failures_and_verification_timeout()
         },
     ));
 
+    // The agent can stop producing video while both sockets stay connected.
+    // No browser timer or endpoint disconnection should be needed to stop input.
+    let (mut stalled, silent) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut stalled, silent, connection).await;
+    let end = tokio::time::timeout(Duration::from_secs(15), stalled.next())
+        .await
+        .expect("relay kept renewing a session with no new frames")
+        .unwrap()
+        .unwrap();
+    let status: Value = serde_json::from_str(end.to_text().unwrap()).unwrap();
+    assert_eq!(status, json!({"type":"ended","reason":"media_stalled"}));
+    assert_eq!(input_command(&mut agent, silent).await, DesktopInput::Stop);
+    assert_eq!(server.state.registry.current_conn(device), Some(connection));
+    wait_state(&server, silent, State::Started).await;
+    receipt_end(&server, silent, connection, EndReason::Revoked).await;
+    expect_closed(&mut stalled).await;
+
     // A browser cannot manufacture an endpoint timeout.
     let (mut browser, forged) = open(&server, &admin, &path, target, true, &mut agent).await;
     send(&mut browser, json!({"type": "timeout"})).await;

@@ -10,12 +10,61 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use time::OffsetDateTime;
 use tokio::sync::mpsc as async_queue;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
 
 // Absorb short input bursts while the worker is encoding a frame.
 pub(crate) const INPUT_BUFFER: usize = 128;
+pub(crate) const MAX_GRANT_LIFETIME: Duration = Duration::from_secs(305);
+
+/// Stop at the signed UTC deadline or the original elapsed-time limit,
+/// whichever comes first. A wall-clock adjustment cannot extend the limit.
+#[derive(Clone, Copy)]
+pub(crate) struct GrantDeadline {
+    active_until: OffsetDateTime,
+    monotonic: Instant,
+}
+
+impl GrantDeadline {
+    pub(crate) fn new(active_until: OffsetDateTime) -> Result<Self> {
+        let now = Instant::now();
+        let remaining: Duration = (active_until - OffsetDateTime::now_utc()).try_into()?;
+        ensure!(
+            !remaining.is_zero() && remaining <= MAX_GRANT_LIFETIME,
+            "invalid desktop authorization lifetime"
+        );
+        let monotonic = now
+            .checked_add(remaining)
+            .ok_or_else(|| anyhow::anyhow!("invalid desktop authorization deadline"))?;
+        Ok(Self {
+            active_until,
+            monotonic,
+        })
+    }
+
+    pub(crate) fn monotonic(self) -> Instant {
+        self.monotonic
+    }
+
+    fn remaining(self) -> Duration {
+        let wall: Duration = (self.active_until - OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or_default();
+        wall.min(self.monotonic.saturating_duration_since(Instant::now()))
+    }
+
+    pub(crate) fn check(self) -> Result<()> {
+        ensure!(!self.remaining().is_zero(), "desktop authorization expired");
+        Ok(())
+    }
+
+    fn while_active(self, apply: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.check()?;
+        apply()
+    }
+}
 
 pub(crate) struct Media {
     commands: mpsc::SyncSender<DesktopInput>,
@@ -24,14 +73,14 @@ pub(crate) struct Media {
 }
 
 impl Media {
-    pub fn start(capability: Capability, session: u32) -> Result<Self> {
+    pub fn start(capability: Capability, session: u32, deadline: GrantDeadline) -> Result<Self> {
         let (commands, rx) = mpsc::sync_channel(INPUT_BUFFER);
         let (tx, pictures) = async_queue::channel(2);
         let worker = std::thread::Builder::new()
             .name("flyw8t-user-display".into())
             .spawn(move || {
                 let mut held = Held::default();
-                let _ = run(session, capability, rx, tx, &mut held);
+                let _ = run(session, capability, rx, tx, &mut held, deadline);
                 held.release(session)
             })?;
         Ok(Self {
@@ -71,8 +120,10 @@ fn run(
     commands: mpsc::Receiver<DesktopInput>,
     pictures: async_queue::Sender<Vec<u8>>,
     held: &mut Held,
+    deadline: GrantDeadline,
 ) -> Result<()> {
     ensure!(ordinary_desktop(session), "desktop unavailable");
+    deadline.check()?;
     // SAFETY: only changes DPI awareness of this short-lived worker thread.
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -82,9 +133,11 @@ fn run(
     let mut first = true;
     let mut next = Instant::now();
     while !pictures.is_closed() {
+        deadline.check()?;
         if Instant::now() >= next {
             ensure!(ordinary_desktop(session), "desktop changed");
             next = Instant::now() + Duration::from_millis(125);
+            deadline.check()?;
             for (keyframe, unit) in encoder.encode(screen.read()?)? {
                 ensure!(
                     !first || keyframe,
@@ -92,12 +145,16 @@ fn run(
                 );
                 first = false;
                 ensure!(ordinary_desktop(session), "desktop changed");
+                deadline.check()?;
                 pictures
                     .try_send(unit)
                     .map_err(|_| anyhow::anyhow!("desktop receiver is too slow"))?;
             }
         }
-        match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
+        let wait = next
+            .saturating_duration_since(Instant::now())
+            .min(deadline.remaining());
+        match commands.recv_timeout(wait) {
             Ok(DesktopInput::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(input) => {
                 if pictures.is_closed() {
@@ -109,7 +166,7 @@ fn run(
                         && screen.same_size(),
                     "input unavailable"
                 );
-                held.apply(input, &screen, session)?;
+                deadline.while_active(|| held.apply(input, &screen, session))?;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -452,6 +509,29 @@ fn virtual_key(code: &str) -> Option<(u16, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_input_cannot_apply_after_the_monotonic_deadline() {
+        let mut deadline = GrantDeadline::new(OffsetDateTime::now_utc() + Duration::from_secs(60))
+            .expect("grant is active");
+        let (commands, pending) = mpsc::sync_channel(1);
+        deadline.check().unwrap();
+        commands.try_send(DesktopInput::Wheel { delta: 1 }).unwrap();
+
+        // Even when the wall clock still sees time left, the queue cannot
+        // extend the original elapsed-time limit.
+        deadline.monotonic = Instant::now();
+        let input = pending.try_recv().unwrap();
+        let mut applied = None;
+        assert!(deadline
+            .while_active(|| {
+                applied = Some(input);
+                Ok(())
+            })
+            .is_err());
+        assert!(applied.is_none());
+    }
+
     #[test]
     fn physical_key_codes_are_bounded() {
         assert_eq!(virtual_key("KeyW"), Some((VK_W, false)));

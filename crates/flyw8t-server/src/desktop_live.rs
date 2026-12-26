@@ -22,6 +22,8 @@ use uuid::Uuid;
 const IO: Duration = Duration::from_secs(2);
 const START: Duration = Duration::from_secs(60);
 const ACTIVE: Duration = Duration::from_secs(300);
+// Independent of the viewer timeout. A suspended tab cannot enforce the lease.
+const FRAME_GAP: Duration = Duration::from_secs(10);
 
 async fn send(ws: &mut WebSocket, message: Message) -> bool {
     matches!(timeout(IO, ws.send(message)).await, Ok(Ok(())))
@@ -238,7 +240,7 @@ impl Live {
         let mut tick = tokio::time::interval(Duration::from_millis(750));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let r = self.request;
-        let mut ready = false;
+        let mut frame_deadline = None;
         loop {
             if self.state.registry.current_conn(r.device) != Some(r.connection) {
                 return "transport_lost";
@@ -253,10 +255,22 @@ impl Live {
                 State::Stopping | State::OutcomeUnknown => return "unavailable",
                 _ => {}
             }
+            let ready = frame_deadline.is_some();
+            let deadline = frame_deadline.unwrap_or(self.start + START);
+            if self.start.elapsed() >= ACTIVE {
+                return "reauthenticate";
+            }
+            if Instant::now() >= deadline {
+                return if ready {
+                    "media_stalled"
+                } else {
+                    "start_unconfirmed"
+                };
+            }
+            // Keep browser Stop and input eligible even with a full video queue.
             tokio::select! {
-                biased;
                 _ = tokio::time::sleep_until(self.start + ACTIVE) => return "reauthenticate",
-                _ = tokio::time::sleep_until(self.start + START), if !ready => return "start_unconfirmed",
+                _ = tokio::time::sleep_until(deadline) => continue,
                 changed = proof.changed() => {
                     if changed.is_err() { return "unavailable" }
                 }
@@ -264,12 +278,16 @@ impl Live {
                     if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
                         return reason
                     }
+                    if Instant::now() >= deadline || self.start.elapsed() >= ACTIVE { continue }
                     let renew = ServerMsg::DesktopKeepAlive { binding: self.binding };
                     if !self.state.registry.send_on(r.device, r.connection, renew) {
                         return "unavailable"
                     }
                 }
                 event = rx.recv() => {
+                    // A confirmed end closes the frame queue too. Preserve the
+                    // receipt even when both futures become ready together.
+                    if matches!(*proof.borrow(), State::Ended(_) | State::OutcomeUnknown) { continue }
                     let failure = match event {
                         Some(DesktopEvent::Declined) => Some(ConsentFailure::Declined),
                         Some(DesktopEvent::Timeout) => Some(ConsentFailure::TimedOut),
@@ -289,15 +307,21 @@ impl Live {
                         if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
                             return reason
                         }
+                        if *proof.borrow() != State::Started || Instant::now() >= deadline { continue }
                         let response = json!({"type":"ready","control":r.control});
                         if !send(ws, Message::Text(response.to_string().into())).await {
                             return "closed"
                         }
-                        ready = true;
                     }
                     if *proof.borrow() != State::Started { return "access_revoked" }
                     if self.start.elapsed() >= ACTIVE { return "reauthenticate" }
+                    if Instant::now() >= deadline { continue }
                     if !send(ws, Message::Binary(frame.into())).await { return "closed" }
+                    // A slow socket write must not renew an already expired lease.
+                    let sent = Instant::now();
+                    if sent < deadline && *proof.borrow() == State::Started {
+                        frame_deadline = Some(sent + FRAME_GAP);
+                    }
                 }
                 msg = ws.recv() => {
                     let text = match msg {
@@ -310,6 +334,7 @@ impl Live {
                     if !ready || !r.control || *proof.borrow() != State::Started {
                         return "access_revoked"
                     }
+                    if Instant::now() >= deadline || self.start.elapsed() >= ACTIVE { continue }
                     if !self.input(input) { return "unavailable" }
                 }
             }
