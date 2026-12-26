@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- MCP clients with scoped read access can inspect device status, latest inventory observations, recent jobs and individual outcome evidence with [three read tools](docs/mcp.md#inspect-a-device-and-recent-work).
+
 - Device MCP discovery now follows the credential's current permissions and local diagnostics opt-in. The [release check](docs/mcp-parity.md) compares production actions, typed schemas and executable PostgreSQL and browser evidence.
 
 - The [technician console](docs/console.md) brings device actions, connection state, the age of the latest report and recent activity together. Search authorized devices by name or address with **Cmd/Ctrl + K**. Star a device for quick access in this browser.

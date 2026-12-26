@@ -430,6 +430,27 @@ async fn stdio_mcp_parity() {
     )
     .await;
 
+    let diagnostic = admin
+        .run(&server, home.device_id, &[("action", "process.top")])
+        .await;
+    wait_state(&server, diagnostic, "completed", WAIT).await;
+    device_and_job_read_workflow(
+        &server,
+        &mut tech_client,
+        &mut admin_client,
+        &mut jobs_client,
+        &stop,
+        ScopedReadFixture {
+            home: home.device_id,
+            foreign: foreign.device_id,
+            home_org,
+            known_job: job,
+            diagnostic,
+            unknown_job,
+        },
+    )
+    .await;
+
     // Change the existing token after it has advertised and executed the job
     // tool. A caller may keep the previous tool schema in memory indefinitely.
     sqlx::query("UPDATE api_tokens SET scopes = ARRAY['read'] WHERE id = $1")
@@ -455,7 +476,14 @@ async fn stdio_mcp_parity() {
         -32000
     );
     denied(&mut tech_client, "device_list", json!({}), "revoked").await;
-    assert_eq!(job_count(&server).await, 2);
+    denied(
+        &mut tech_client,
+        "job_detail",
+        json!({"job_id":job}),
+        "revoked",
+    )
+    .await;
+    assert_eq!(job_count(&server).await, 3);
 
     for client in [
         admin_client,
@@ -471,4 +499,134 @@ async fn stdio_mcp_parity() {
     stop.cancel();
     running.await.unwrap().unwrap();
     server.stop().await;
+}
+
+struct ScopedReadFixture {
+    home: Uuid,
+    foreign: Uuid,
+    home_org: Uuid,
+    known_job: Uuid,
+    diagnostic: Uuid,
+    unknown_job: Uuid,
+}
+
+async fn device_and_job_read_workflow(
+    server: &TestServer,
+    scoped: &mut Mcp,
+    administrator: &mut Mcp,
+    jobs_only: &mut Mcp,
+    stop: &CancellationToken,
+    fixture: ScopedReadFixture,
+) {
+    let home = json!({"device_id":fixture.home});
+    let foreign = json!({"device_id":fixture.foreign});
+    let scoped_count = job_count(server).await;
+    let live = success(scoped, "device_detail", home.clone()).await;
+    assert_eq!(live["device"]["display_name"], "First MCP device");
+    assert_eq!(live["device"]["connection"]["state"], "connected");
+    assert_eq!(
+        live["device"]["organization"]["id"],
+        fixture.home_org.to_string()
+    );
+
+    let observed: (time::OffsetDateTime, String, Value) = sqlx::query_as(
+        "SELECT received_at, source, data FROM inventory_snapshots
+         WHERE device_id = $1 ORDER BY received_at DESC LIMIT 1",
+    )
+    .bind(fixture.home)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    let inventory = &live["device"]["latest_inventory"];
+    use time::format_description::well_known::Rfc3339;
+    let received_at =
+        time::OffsetDateTime::parse(inventory["received_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    assert_eq!(received_at, observed.0);
+    assert_eq!(inventory["source"], observed.1);
+    assert_eq!(
+        inventory["reported"]["hardware"]["cpu_logical_cores"],
+        observed.2["hardware"]["cpu_logical_cores"]
+    );
+    for key in ["fields", "notes", "credential", "inventory", "recent_jobs"] {
+        assert!(live["device"].get(key).is_none());
+    }
+
+    let history = success(scoped, "device_jobs", home.clone()).await;
+    let rows = history["jobs"].as_array().unwrap();
+    assert_eq!(history["device_id"], fixture.home.to_string());
+    assert_eq!(history["truncated"], false);
+    assert_eq!(rows.len(), 2);
+    let expected: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT id, action, state, verification FROM jobs WHERE device_id = $1
+         ORDER BY created_at DESC, id DESC",
+    )
+    .bind(fixture.home)
+    .fetch_all(&server.state.db)
+    .await
+    .unwrap();
+    for (row, (id, action, state, verification)) in rows.iter().zip(expected) {
+        assert_eq!(row["id"], id.to_string());
+        assert_eq!(row["action"], action);
+        assert_eq!(row["state"], state);
+        assert_eq!(row["verification"], verification);
+        assert!(row.get("params").is_none());
+    }
+
+    for (id, action) in [
+        (fixture.known_job, "system.info"),
+        (fixture.diagnostic, "process.top"),
+    ] {
+        let known = success(scoped, "job_detail", json!({"job_id":id})).await;
+        let job = &known["job"];
+        assert_eq!(job["id"], id.to_string());
+        assert_eq!(job["action"], action);
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["verification"], "verified");
+        assert_eq!(job["outcome"]["label"], "Succeeded");
+        assert_eq!(job["result_recorded"], true);
+        assert!(job["finished_at"].is_string());
+        for key in ["stdout", "stderr", "result", "params", "events"] {
+            assert!(job.get(key).is_none());
+        }
+    }
+    let unknown = json!({"job_id":fixture.unknown_job});
+    let report = success(administrator, "job_detail", unknown.clone()).await;
+    assert_eq!(report["job"]["state"], "outcome_unknown");
+    assert_eq!(report["job"]["outcome"]["label"], "Outcome unknown");
+    assert_eq!(report["job"]["result_recorded"], false);
+    assert_eq!(report["job"]["finished_at"], Value::Null);
+    denied(
+        scoped,
+        "job_detail",
+        unknown,
+        "unavailable to the credential",
+    )
+    .await;
+    for tool in ["device_detail", "device_jobs"] {
+        denied(
+            scoped,
+            tool,
+            foreign.clone(),
+            "unavailable to the credential",
+        )
+        .await;
+        denied(jobs_only, tool, home.clone(), "lacks the required").await;
+    }
+    denied(
+        jobs_only,
+        "job_detail",
+        json!({"job_id":fixture.known_job}),
+        "lacks the required",
+    )
+    .await;
+
+    stop.cancel();
+    common::wait_for("agent disconnected", WAIT, || async {
+        server.state.registry.current_conn(fixture.home).is_none()
+    })
+    .await;
+    let offline = success(scoped, "device_detail", home).await;
+    assert_eq!(offline["device"]["connection"]["state"], "disconnected");
+    assert_eq!(offline["device"]["latest_inventory"], *inventory);
+    assert_eq!(job_count(server).await, scoped_count);
 }

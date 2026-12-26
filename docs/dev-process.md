@@ -1,5 +1,9 @@
 # Development process log
 
+## 2026-12-26 · Device and job reads
+
+Same-family review of read scope, tenant checks, UUID validation and bounded response projection. The existing history route can return an empty list for an inaccessible device. The adapter first checks scoped detail. The executable matched persisted device and job state, including a second diagnostic, an unresolved dispatch and inventory after disconnect. Three gaps closed against the baseline in `f8e195c`. Full inventory, older rows, job streams and event history remain separate.
+
 ## 2026-12-26 · Desktop QA and MCP coverage
 
 Same-family implementation and review. Desktop QA reran 64 synthetic trials, four verifier checks, browser relay typing and passkey return on Linux. Installed Windows observation remains pending. The MCP review found a role-blind listing and a schema that omitted accepted null queries. Credential-specific discovery and exact schema comparisons now cover both. The source review found orphan product actions and reused evidence could slip through. Added reverse ownership checks and a new-call requirement. Review still needs to assess runtime reachability and semantics inside a handler.

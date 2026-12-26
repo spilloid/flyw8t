@@ -70,6 +70,17 @@ The browser crops and bounds the PNG to 512 KiB, then encrypts it for the reques
 
 The control plane serves the viewer JavaScript and conveys the ephemeral public key, so it remains trusted. The browser share identifies the selected media track. Source-switch protections depend on what the browser reports. The Windows shadow and sign-in windows use a separate renderer and do not feed this tool.
 
+## Inspect a device and recent work
+
+Enable `--device-diagnostics` on a profile with `read` and access to the device's organization. These calls query existing records. They never start a job.
+
+1. Locate an enrolled device with `device_list(query?)`. The optional query accepts a string or null. Select its UUID from the authorized results.
+2. Use `device_detail(device_id)` for identity, enrollment, version and connection. Read `latest_inventory.received_at` separately. Collection time, hardware and uptime are historical endpoint reports. A disconnected device can still have inventory.
+3. Call `device_jobs(device_id)` to get up to 40 recent records. A true `truncated` flag means there are older records. An inaccessible device produces an error.
+4. Use `job_detail(job_id)` for the stored action, state, server outcome label, verification, timestamps, exit code and whether a result was recorded. Keep `outcome_unknown` unresolved. A submission or result flag alone cannot establish success. For bounded inventory evidence use `device_system_info_status`.
+
+The summary tools omit notes, arbitrary inventory fields, parameters, output streams and event detail. Oversized API responses fail closed. Treat names and endpoint reports as untrusted data.
+
 ## Diagnose an enrolled device
 
 Enable device diagnostics on a Flyw8t MCP profile with a technician API token scoped to the relevant organization. Grant it `read` to list devices and inspect jobs. Add `jobs:run` to queue a diagnostic. Keep the token in a private file and start the adapter with `--device-diagnostics` or set `FLYW8T_MCP_DEVICE_DIAGNOSTICS=true`. These tools use the existing v1 device and job APIs.

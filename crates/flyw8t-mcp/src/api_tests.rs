@@ -156,6 +156,9 @@ async fn advertises_diagnostics_only_after_opt_in() {
             json!({"support_screenshot":false,"background_terminal_status":true,"device_read":true,"device_run_diagnostics":true}),
             vec![
                 "device_list",
+                "device_detail",
+                "device_jobs",
+                "job_detail",
                 "device_system_info",
                 "device_system_info_status",
                 "device_terminal_handoff",
@@ -382,6 +385,85 @@ async fn status_only_exposes_system_info_evidence() {
         } else {
             assert_eq!(response["result"]["isError"], true);
             assert!(!response.to_string().contains("Windows"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn device_detail_validates_uuid_and_projects_the_scoped_observation() {
+    let response_body = json!({
+        "id":DEVICE, "hostname":"workstation", "organization":{"id":REQUEST,"name":"Fixture"},
+        "connection":{"state":"disconnected","last_seen":"2026-11-27T20:00:00Z"},
+        "retired":false, "enrolled_at":"2026-11-26T19:00:00Z",
+        "inventory":{"received_at":"2026-11-26T20:00:01Z","source":"periodic","report":{
+            "collected_at":"2026-11-26T20:00:00Z","hardware":{"cpu_logical_cores":8,"memory_total_bytes":4096},
+            "uptime_secs":10,"network":["fixture-private"]
+        }},
+        "notes":"fixture-private", "fields":[{"value":"fixture-private"}],
+        "credential":{"fingerprint":"fixture-private"}
+    });
+    let (mut server, thread) = fixture(true, "200 OK", response_body, |headers, body| {
+        assert!(headers.starts_with(&format!("GET /api/v1/devices/{DEVICE} ")));
+        assert!(body.is_empty());
+    });
+    let invalid = call(&mut server, "device_detail", json!({"device_id":"../jobs"})).await;
+    assert_eq!(invalid["result"]["isError"], true);
+    let valid = call(&mut server, "device_detail", json!({"device_id":DEVICE})).await;
+    thread.join().unwrap();
+    let device = &valid["result"]["structuredContent"]["device"];
+    assert_eq!(device["connection"]["state"], "disconnected");
+    assert_eq!(
+        device["latest_inventory"]["reported"]["hardware"]["cpu_logical_cores"],
+        8
+    );
+    assert_eq!(
+        device["latest_inventory"]["received_at"],
+        "2026-11-26T20:00:01Z"
+    );
+    assert!(!valid.to_string().contains("fixture-private"));
+}
+
+#[tokio::test]
+async fn device_jobs_rejects_an_inaccessible_device_before_querying_history() {
+    let (mut server, thread) = fixture(
+        true,
+        "404 Not Found",
+        json!({"error":"not found"}),
+        |headers, body| {
+            assert!(headers.starts_with(&format!("GET /api/v1/devices/{DEVICE} ")));
+            assert!(body.is_empty());
+        },
+    );
+    let valid = call(&mut server, "device_jobs", json!({"device_id":DEVICE})).await;
+    thread.join().unwrap();
+    assert_eq!(valid["result"]["isError"], true);
+    assert!(valid["result"].get("structuredContent").is_none());
+}
+
+#[tokio::test]
+async fn job_detail_verifies_the_uuid_and_omits_raw_job_data() {
+    for returned_id in [JOB, DEVICE] {
+        let job = json!({
+            "id":returned_id, "device_id":DEVICE, "organization":{"id":REQUEST,"name":"Fixture"},
+            "action":"script.run", "state":"completed", "verification":"verified",
+            "created_at":"2026-11-26T19:00:00Z", "deliver_by":"2026-11-26T20:00:00Z",
+            "request_channel":"web","timeout_secs":20,"outcome":{"label":"Succeeded"},
+            "params":"fixture-private","result":{"value":"fixture-private"},
+            "stdout":{"data":"fixture-private","truncated":false},"events":[{"detail":"fixture-private"}]
+        });
+        let (mut server, thread) = fixture(true, "200 OK", job, |headers, _| {
+            assert!(headers.starts_with(&format!("GET /api/v1/jobs/{JOB} ")));
+        });
+        let response = call(&mut server, "job_detail", json!({"job_id":JOB})).await;
+        thread.join().unwrap();
+        assert!(!response.to_string().contains("fixture-private"));
+        if returned_id == JOB {
+            let data = &response["result"]["structuredContent"]["job"];
+            assert_eq!(data["outcome"]["label"], "Succeeded");
+            assert_eq!(data["result_recorded"], true);
+            assert_eq!(data["action"], "script.run");
+        } else {
+            assert_eq!(response["result"]["isError"], true);
         }
     }
 }
