@@ -243,7 +243,10 @@
     if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
     const video = $('remote');
     if (video) {
-      if (mobile) video.srcObject?.getTracks().forEach(track => track.stop());
+      if (mobile) {
+        video.onpause = null;
+        video.srcObject?.getTracks().forEach(track => track.stop());
+      }
       video.srcObject = null;
       if (mobile) video.load();
     }
@@ -430,13 +433,14 @@
     let reported = false;
     let securityCheckStarted = false;
     let securityReady = false;
+    let playing = !mobile;
     let frameGeneration = 0;
     // Once interrupted, an already decoded frame may still be visible in the element.
     // A fresh frame confirms recovery even if the server still has both original reports.
     let framesAtInterruption = null;
     const video = $('remote');
     function reportReady() {
-      if (!reported && securityReady && conn.connectionState === 'connected'
+      if (!reported && securityReady && playing && conn.connectionState === 'connected'
           && (role === 'participant' || frameReady)) {
         reported = true;
         send({ type: 'media', state: 'connected' });
@@ -516,7 +520,22 @@
       if (video) {
         if (mobile) {
           e.track.onended = () => endHere('closed', 'The phone stopped sharing.');
+          video.muted = true;
+          video.playsInline = true;
           video.srcObject = new MediaStream([e.track]);
+          // A paused element can still report decoded frames. Require actual
+          // playback before allowing this viewer to report a live session.
+          const playbackFailed = () => {
+            if (!stale(conn, mine)) endHere('connection_failed', 'Phone video stopped playing. Start a new invitation in Chrome.');
+          };
+          video.onpause = playbackFailed;
+          video.play().then(() => {
+            if (stale(conn, mine)) return;
+            if (video.paused) { playbackFailed(); return; }
+            playing = true;
+            watchFrame();
+            reportReady();
+          }).catch(playbackFailed);
         } else {
           video.srcObject = e.streams[0] || new MediaStream([e.track]);
           screenshots.watchSource(video.srcObject, e.track);

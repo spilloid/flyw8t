@@ -40,6 +40,8 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
   el('support').dataset = { role, session: SID, ice: '[]', state: role === 'participant' ? 'authorizing' : 'waiting', control: control ? '1' : '0' };
   if (mobile) {
     Object.assign(el('support').dataset, { mobile: '1', inviteMs: '600000' });
+    el('remote').paused = true;
+    el('remote').play = async function () { this.paused = false; };
     el('mobile-link').value = 'https://rmm.example/mobile/join#unit-test';
   }
   let clock = 0, timer, historyPath;
@@ -208,6 +210,25 @@ function assertStopped(t) {
   assert.equal(t.sas(), '');
   assert.equal(t.el('mobile-replace').hidden, false);
 }
+
+test('phone playback rejection or pause clears the viewer even after decoding', async () => {
+  const t = await phoneViewer();
+  await t.recv(state('connecting'));
+  await t.recv(offer());
+  const pc = t.peers[0];
+  const video = t.el('remote');
+  video.play = async () => { throw new Error('Playback blocked'); };
+  Object.assign(video, { readyState: 4, videoWidth: 720, videoHeight: 1280 });
+  pc.ontrack({ track: t.track, streams: [] });
+  pc.connect();
+  await settle();
+  assert.equal(t.sent('media').length, 0);
+  assertStopped(t);
+  const live = await livePhone();
+  assert.equal(live.el('remote').paused, false);
+  live.el('remote').onpause();
+  assertStopped(live);
+});
 
 test('phone viewer supports zoom, excludes screenshots, stops locally and clears the last frame', async () => {
   const t = await livePhone();
