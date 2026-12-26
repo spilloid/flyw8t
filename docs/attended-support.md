@@ -234,3 +234,66 @@ Choose **Join Session** on the device page. One active browser support session y
 For **RDP**, the deployment operator sets `FLYW8T_GUACAMOLE_URL` to the HTTPS base address of an existing Guacamole gateway. A Flyw8t administrator opens **Configure browser RDP** on the Windows device and saves the matching Guacamole client URL. Use a Guacamole connection whose Windows target and access grants match that enrolled device. Guacamole authenticates the technician and applies its RDP permissions. Flyw8t records the requested handoff in Device Activity. It cannot confirm that the Windows sign-in succeeded.
 
 **Terminal** and **Run Script** remain in Flyw8t. The device page’s **Direct Windows tools** section carries the existing Technician launch options.
+
+## Attended phone viewing on alpha
+
+Sign in and open **Support → Share a phone screen**. Select the organization
+and choose **Create phone invitation** while on a voice call. Stay on that
+viewer page. The participant can scan the QR, tap the private link, or type the
+nine-digit join code in Flywat Support. **New invitation** retires an unused
+invitation. If someone has already joined, end that session first.
+
+Use the public **Android setup** page at `/mobile` ahead of time. The QR at
+`/mobile/setup.png` contains only that page's URL. If Android blocks the APK,
+leave protections enabled and stop setup. There is no web capture fallback.
+The verified Android link targets only `/mobile/join`. The single-use token is
+in its fragment. Page loads and install downloads never redeem it. If a link
+opens the browser, return to the original message after installation or open
+the app directly and use the join code.
+
+Check the server and technician, close sensitive screens and review the
+notification warning. After **Share screen**, choose **Entire screen** in
+Android for cross-app help. The app itself and protected content can appear
+blank. Read the six-digit security codes aloud before showing anything private.
+Stop immediately on a mismatch. The voice call remains separate. The viewer
+offers zoom and **Connection details** without displaying network addresses.
+
+The immutable mobile invitation event marks a view-only session in the existing
+state machine. It cannot grant MCP screenshots or control. Mobile and browser
+redemptions are disjoint. Both use the existing rate budgets. The app redeems
+explicitly, receives a single-use credential in the HTTPS response and spends
+it in the authorization header of the signaling upgrade. No reconnect or
+renegotiation can restore a stopped share. A two-hour absolute limit begins
+at approval, independent of the invitation TTL and desktop session cap.
+Server heartbeats carry the remaining time. Each endpoint can shorten its
+local deadline and must close on a silent or lost connection.
+
+### Deployment and checks
+
+Use `FLYW8T_ENVIRONMENT=alpha` and a configured HTTPS public origin. Mount
+the verified APK read-only at `/opt/flywat/mobile/android.apk`. Supply its
+lowercase SHA-256 in `FLYW8T_ANDROID_SHA256` and the colon-delimited SHA-256
+certificate fingerprint in `FLYW8T_ANDROID_SIGNER`. On every release verify
+the APK signature, package and scoped intent filter before publishing those
+pins. A missing or mismatched file suppresses the download and domain
+association. Restart the alpha server when changing the release. Mobile ICE
+uses `FLYW8T_MOBILE_ICE_SERVERS` when set, otherwise the existing ICE array.
+STUN alone does not guarantee connectivity through restrictive NAT.
+
+The PostgreSQL tests use a disposable database. Supply the compiled adapter
+via `FLYW8T_TEST_MCP_BINARY` to exercise discovery, session status and denied
+screenshot calls. Run the support suite and the browser test below. Set
+`FLYW8T_TEST_PHONE_WALL_CLOCK=1` to run the two-hour signaling deadline check
+in real time instead of moving the fixture's consent timestamp.
+
+```sh
+cargo test --locked -p flyw8t-server --test support -- --ignored
+cargo test --locked -p flyw8t-server --test support_browser -- --exact mobile_invitation_and_signed_out_setup --ignored
+node --test crates/flyw8t-web/tests/support.test.mjs
+```
+
+A signaling test does not establish that screen frames arrived. Separately
+test on a consenting phone, compare the security codes, verify a fresh
+number in Calculator, rotate, and check both Stop paths, OS revocation,
+network loss, and expiry. Do not log links, codes, addresses, screen content
+or credentials.

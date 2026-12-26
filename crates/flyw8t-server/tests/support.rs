@@ -1610,3 +1610,6 @@ async fn the_consent_page_always_links_the_helper() {
     );
     server.stop().await;
 }
+
+#[path = "support/mobile.rs"]
+mod mobile;

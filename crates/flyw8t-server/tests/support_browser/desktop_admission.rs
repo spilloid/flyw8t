@@ -109,7 +109,7 @@ async fn hit(cdp: &mut Cdp, tab: &str, selector: &str, fraction: f64) {
     }
 }
 
-async fn press(cdp: &mut Cdp, tab: &str, selector: &str) {
+pub(super) async fn press(cdp: &mut Cdp, tab: &str, selector: &str) {
     hit(cdp, tab, selector, 0.5).await;
 }
 
@@ -232,6 +232,13 @@ async fn wait_for_connection(cdp: &mut Cdp, tab: &str, device_path: &str, contro
 async fn start_tls_server(
     signer: Option<flyw8t_server::config::DesktopSigner>,
 ) -> (TestServer, String, String, String) {
+    start_tls_environment(signer, false).await
+}
+
+pub(super) async fn start_tls_environment(
+    signer: Option<flyw8t_server::config::DesktopSigner>,
+    alpha: bool,
+) -> (TestServer, String, String, String) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -251,11 +258,14 @@ async fn start_tls_server(
     config.public_url = base.clone();
     config.tls = Some((cert_path, key_path));
     config.desktop_signer = signer;
+    config.is_alpha = alpha;
     let server = start(config).await;
     (server, base, cert_pem, spki_pin)
 }
 
-async fn chromium(spki_pin: &str) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
+pub(super) async fn chromium(
+    spki_pin: &str,
+) -> (Cdp, String, tokio::process::Child, tempfile::TempDir) {
     let chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium"]
         .into_iter()
         .map(PathBuf::from)

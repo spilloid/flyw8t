@@ -3335,6 +3335,27 @@ pub fn support_list_page(
         }
     });
     let no_orgs = orgs.is_empty().then(|| view! { <p class="flash bad">"You are not assigned to any organization, so you cannot start a session. Ask an administrator."</p> });
+    let phone = (ctx.is_alpha && device.is_none() && !orgs.is_empty()).then(|| {
+        let choices = orgs
+            .iter()
+            .map(|o| view! { <option value=o.id.to_string()>{o.name.clone()}</option> })
+            .collect_view();
+        view! {
+            <section class="card phone-setup">
+                <h2>"Share a phone screen"</h2>
+                <p>"View only, for up to 2 hours. Either person can stop. Stay on your call for audio."</p>
+                <p><a href="/mobile">"Android setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download setup QR"</a>
+                    <span class="muted">" · Setup works ahead of time. Create the invitation during the call."</span>
+                </p>
+                <form id="mobile-create" method="post" action="/support" class="inline-form">
+                    <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                    <input type="hidden" name="capability" value="mobile"/>
+                    <label>"Phone support organization"<select name="organization" required=true>{choices}</select></label>
+                    <button type="submit">"Create phone invitation"</button>
+                </form>
+            </section>
+        }
+    });
     let org_options = orgs
         .into_iter()
         .map(|o| view! { <option value=o.id.to_string()>{o.name}</option> })
@@ -3373,6 +3394,7 @@ pub fn support_list_page(
         <h1>{if scoped { "Join Session" } else { "Support" }}</h1>
         {no_orgs}
         {invite}
+        {phone}
         <section class="card">
             <h2>"Start an attended session"</h2>
             {request}
@@ -3388,7 +3410,60 @@ pub fn support_list_page(
 }
 
 pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &str) -> String {
-    let title = format!("Support session {}", fmt::short_id(s.id));
+    support_session_page_with_invite(ctx, s, ice_servers, None)
+}
+
+/// Render the one-time invitation alongside the viewer so the technician is
+/// already attached when the participant approves. No second tab or redirect.
+pub fn support_session_page_with_invite(
+    ctx: &PageCtx,
+    s: SupportSessionView,
+    ice_servers: &str,
+    invite: Option<SupportInvite>,
+) -> String {
+    let title = if s.mobile {
+        "Share a phone screen".to_string()
+    } else {
+        format!("Support session {}", fmt::short_id(s.id))
+    };
+    let mobile = if s.mobile { "1" } else { "0" };
+    let phone_invite = invite
+        .filter(|i| {
+            i.session_id == s.id && s.mobile && !s.observer && !s.terminal && s.state == "waiting"
+        })
+        .map(|i| {
+            let qr = qr_svg(&i.link, "Scan to open this single-use phone invitation");
+            view! {
+                <section id="mobile-invite" class="card">
+                    {qr}
+                    <div>
+                        <h2>"Join with the phone camera or a link"</h2>
+                        <p>"Keep this page open. Ask them to scan the QR, or text the link directly to their phone."</p>
+                        <label>"Single-use invitation link"
+                            <input type="text" readonly=true autocomplete="off" spellcheck="false" id="mobile-link" value=i.link/>
+                        </label>
+                        <div class="copy-controls">
+                            <button id="copy-mobile-link" type="button">"Copy link"</button>
+                            <span id="mobile-copy-status" role="status"></span>
+                        </div>
+                        <p>"Or enter this 9-digit join code in Flywat Support"</p>
+                        <p id="mobile-code" class="code-big">{i.code}</p>
+                        <p class="muted">"Expires in "<span id="invite-remaining">{i.minutes}" minutes"</span>" or when used."</p>
+                    </div>
+                </section>
+            }
+        });
+    let hide_replace = !s.terminal && s.state != "waiting";
+    let replace = (s.mobile && !s.observer).then(|| view! {
+        <form method="post" action="/support" id="mobile-replace" class="inline-form" hidden=hide_replace>
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="capability" value="mobile"/>
+            <input type="hidden" name="replace" value=s.id.to_string()/>
+            <button class="secondary" type="submit">"New invitation"</button>
+            <span class="muted">"Replaces the previous link and join code."</span>
+        </form>
+    });
+    let invite_ms = (s.invite_expires_at - s.now).whole_milliseconds().max(0);
     let end_url = format!("/support/{}/end", s.id);
     let live = !s.terminal;
     let end_form = live.then(|| {
@@ -3433,12 +3508,20 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
     let body = view! {
         <p class="crumbs"><a href="/support">"Support"</a>" / "</p>
         <h1>{title.clone()}" "<span id="state-badge" class=support_badge_class(state)>{label}</span></h1>
-        <div id="support" data-role="technician" data-session=s.id.to_string() data-control=control data-csrf=ctx.csrf.clone() data-ice=ice_servers.to_string() data-state=data_state>
+        <div id="support" data-role="technician" data-session=s.id.to_string() data-control=control data-csrf=ctx.csrf.clone() data-ice=ice_servers.to_string() data-state=data_state data-mobile=mobile data-invite-ms=invite_ms.to_string()>
             <p class="lead" id="state" aria-live="polite">{label}</p>
             <p class="muted" id="peer" aria-live="polite" hidden=true></p>
             <p class="flash bad" id="error" aria-live="assertive"></p>
             {observer}
             {ended}
+            {phone_invite}
+            {replace}
+            {s.mobile.then(|| view! {
+                <p class="phone-summary">
+                    <strong>{s.organization.clone()}</strong>" · View only · "
+                    <span id="phone-remaining">"Up to 2 hours"</span>
+                </p>
+            })}
             <dl class="facts card">
                 <dt>"Organization"</dt><dd>{s.organization.clone()}</dd>
                 {linked}
@@ -3448,13 +3531,31 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
                 <dt>"Invitation valid until"</dt><dd>{fmt::timestamp(s.invite_expires_at)}</dd>
             </dl>
             <div id="sas-box" class="card sas" hidden=true>
-                <strong>"Security code: "</strong><span id="sas" class="mono"></span>
-                <p class="muted">"Ask them to read the code on their screen. If it is different, end the session: someone may be in the middle."</p>
+                <strong>{if s.mobile { "6-digit security code " } else { "Security code: " }}</strong><span id="sas" class="mono"></span>
+                <p class="muted">"Ask them to read the code on their screen. If it is different, end the session immediately."</p>
             </div>
             <section id="viewer" class="card" hidden=true>
                 <h2>"Their shared screen"</h2>
-                <video id="remote" autoplay=true muted=true playsinline=true></video>
-                <p id="screenshot-status" class="muted" role="status" hidden=true></p>
+                {if s.mobile {
+                    view! {
+                        <label class="inline">"Zoom"
+                            <select id="phone-zoom">
+                                <option value="fit">"Fit screen"</option>
+                                <option value="wide">"Full width"</option>
+                                <option value="double">"Double width"</option>
+                            </select>
+                        </label>
+                        <div id="phone-viewport" data-zoom="fit" tabindex="0" role="region" aria-label="Shared phone screen">
+                            <video id="remote" autoplay=true muted=true playsinline=true></video>
+                        </div>
+                        <p class="muted">"Protected content may appear blank."</p>
+                    }.into_any()
+                } else {
+                    view! {
+                        <video id="remote" autoplay=true muted=true playsinline=true></video>
+                        <p id="screenshot-status" class="muted" role="status" hidden=true></p>
+                    }.into_any()
+                }}
                 <details id="connection-details">
                     <summary>"Connection details"</summary>
                     <dl class="facts">
@@ -3487,6 +3588,53 @@ fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -
             </body>
         </html>
     })
+}
+
+/// Both pages are inert. Only the app reads an invitation fragment, and no
+/// link on this page includes it. Previewing or installing cannot redeem it.
+pub fn mobile_page(join: bool, apk_available: bool) -> String {
+    let title = if join {
+        "Join a phone session"
+    } else {
+        "Set up Flywat Support"
+    };
+    let download = if apk_available {
+        view! {
+            <p><a class="button" href="/mobile/android.apk" download="Flywat-Support.apk">"Download for Android"</a></p>
+            <p class="muted">"Open the signed APK from Downloads. If installation is blocked, leave your security settings on and tell your technician."</p>
+        }.into_any()
+    } else {
+        view! { <p class="flash">"The Android download is unavailable. If you already installed Flywat Support, you can still use it."</p> }.into_any()
+    };
+    let reopen = join.then(|| view! {
+        <section class="phone-reopen">
+            <h2>"Already installed?"</h2>
+            <p>"Tap the original link again in your message, or scan the invitation again with your camera."</p>
+            <p>"If you land here again, open Flywat Support, enter the 9-digit join code from your technician and tap Review request."</p>
+        </section>
+    });
+    participant_shell(
+        title,
+        false,
+        view! {
+            <div class="phone-install">
+                <p class="muted">"Flywat alpha · Android"</p>
+                <h1>{title}</h1>
+                <p>"Installing or opening this page shares nothing. You choose when to start and can stop at any time."</p>
+                {reopen}
+                {download}
+                <h2>"When you’re on the call"</h2>
+                <ol class="steps">
+                    <li>"Tap the fresh invitation link or scan its QR code. Tap Review request in Flywat Support."</li>
+                    <li>"Check who is asking. Close private screens and hide sensitive notifications."</li>
+                    <li>"Tap Share screen. To show more than one app, choose Entire screen if offered. Confirm in Android."</li>
+                    <li>"Compare the 6-digit security code aloud. Stop if the codes differ."</li>
+                </ol>
+                <p><strong>"To end sharing, tap Stop in the app or the sharing notification."</strong></p>
+                <p>"Only your screen is shared, for up to 2 hours. Protected screens may look blank. If the devices can’t connect across networks, stop and stay on your call."</p>
+            </div>
+        },
+    )
 }
 
 pub fn support_entry_page(error: Option<String>) -> String {
@@ -3639,10 +3787,9 @@ pub fn support_consent_page(v: SupportConsentView, ice_servers: &str) -> String 
 
 /// A QR code as one SVG path built from the module matrix: markup, not a script or an image
 /// resource, so it passes the console's `default-src 'none'` policy.
-fn qr_svg(data: &str) -> impl IntoView {
+fn qr_svg(data: &str, label: &'static str) -> impl IntoView {
     let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
-        return view! { <p class="muted">"QR code unavailable; enter the key by hand."</p> }
-            .into_any();
+        return view! { <p class="muted">"QR code unavailable. Use manual entry."</p> }.into_any();
     };
     let width = code.width();
     let quiet = 4;
@@ -3659,7 +3806,7 @@ fn qr_svg(data: &str) -> impl IntoView {
     let size = width + 2 * quiet;
     let view_box = format!("0 0 {size} {size}");
     view! {
-        <svg class="qr" viewBox=view_box role="img" aria-label="QR code for your authenticator app" shape-rendering="crispEdges">
+        <svg class="qr" viewBox=view_box role="img" aria-label=label shape-rendering="crispEdges">
             <rect width="100%" height="100%" fill="#fff"/>
             <path d=d fill="#000"/>
         </svg>
@@ -3718,7 +3865,7 @@ pub fn mfa_setup_page(v: MfaSetupView) -> String {
             <ol class="steps">
                 <li>"Scan this with an authenticator app (for example Aegis, 2FAS, Google Authenticator or a password manager)."</li>
             </ol>
-            {qr_svg(&v.otpauth_uri)}
+            {qr_svg(&v.otpauth_uri, "QR code for your authenticator app")}
             <p class="muted">"Can't scan? Enter this key for "<strong>{v.email}</strong>" (time-based, 6 digits, 30 seconds):"</p>
             <pre class="output secret" id="totp-key">{v.secret}</pre>
             <ol class="steps" start="2">
@@ -4968,6 +5115,93 @@ mod tests {
             is_alpha: false,
             family: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mobile_install_and_reopen_pages_are_inert() {
+        for join in [true, false] {
+            for available in [true, false] {
+                let html = mobile_page(join, available);
+                assert_eq!(html.contains("/mobile/android.apk"), available);
+                assert_eq!(html.contains("9-digit join code"), join);
+                assert!(!html.contains("<form"));
+                assert!(!html.contains("<script"));
+                assert!(!html.contains("/api/"));
+                assert!(!html.contains("/mobile/join"));
+                assert!(html.contains("2 hours"));
+                assert!(html.contains("Stop"));
+            }
+        }
+    }
+
+    #[test]
+    fn phone_invitation_is_scoped_to_alpha_and_the_creator() {
+        let context = PageCtx {
+            is_alpha: true,
+            ..ctx()
+        };
+        let orgs = vec![OrgRef {
+            id: Uuid::nil(),
+            name: "Sample".into(),
+        }];
+        let stable = ctx();
+        let start = |ctx: &PageCtx, orgs| support_list_page(ctx, vec![], orgs, None, None, true);
+        let form = start(&context, orgs.clone());
+        assert!(form.contains("Share a phone screen"));
+        assert!(form.contains("Create phone invitation"));
+        assert!(form.contains("up to 2 hours"));
+        assert!(form.contains("/mobile/setup.png"));
+        assert!(!start(&stable, orgs).contains("mobile-create"));
+        assert!(!start(&context, vec![]).contains("mobile-create"));
+
+        let id = Uuid::nil();
+        let now = context.now;
+        let invitation = SupportInvite {
+            session_id: id,
+            code: "123 456 789".into(),
+            link: "https://support.example/mobile/join#fixture".into(),
+            entry_url: "https://support.example/mobile".into(),
+            minutes: 10,
+        };
+        let mut session = SupportSessionView {
+            id,
+            mobile: true,
+            created_by: "Technician".into(),
+            organization: "Sample".into(),
+            linked_device: None,
+            observer: false,
+            note: None,
+            state: "waiting",
+            state_label: "Waiting",
+            terminal: false,
+            capabilities: vec!["view_screen".into()],
+            created_at: now,
+            invite_expires_at: now + Duration::minutes(10),
+            ended_at: None,
+            end_reason: None,
+            now,
+        };
+        let render =
+            |s| support_session_page_with_invite(&context, s, "[]", Some(invitation.clone()));
+        let html = render(session.clone());
+        assert!(html.contains(r#"data-mobile="1""#));
+        assert!(html.contains(r#"data-invite-ms="600000""#));
+        assert!(html.contains(r#"class="qr""#));
+        assert!(html.contains(&invitation.link));
+        assert!(html.contains(&invitation.code));
+        assert!(html.contains("Copy link"));
+        assert!(html.contains("New invitation"));
+        assert!(html.contains("6-digit security code"));
+        assert!(html.contains("Up to 2 hours"));
+        assert!(!html.contains("screenshot-status"));
+        session.observer = true;
+        let observed = render(session.clone());
+        assert!(!observed.contains(&invitation.link));
+        assert!(!observed.contains("mobile-replace"));
+        assert!(!observed.contains("/static/support.js"));
+        session.observer = false;
+        session.state = "authorizing";
+        assert!(!render(session).contains(&invitation.code));
     }
 
     #[test]

@@ -795,6 +795,8 @@ pub struct SupportDevice {
 #[derive(Debug, Clone, Serialize)]
 pub struct SupportSessionView {
     pub id: Uuid,
+    /// A phone can only grant attended viewing and has its own hard deadline.
+    pub mobile: bool,
     pub created_by: String,
     pub organization: String,
     #[serde(skip)]

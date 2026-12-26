@@ -32,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub(crate) mod mobile;
 pub(crate) mod screenshot;
 
 const MAX_SIGNAL_BYTES: usize = 64 * 1024;
@@ -111,6 +112,7 @@ impl Who {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum In {
+    Heartbeat,
     ScreenshotPermission { grant_id: Uuid, allow: bool },
     Approve,
     ApproveWindowView,
@@ -123,6 +125,9 @@ enum In {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Out {
+    Heartbeat {
+        remaining_ms: Option<i64>,
+    },
     ScreenshotConsent {
         recipient: String,
         grant_id: Uuid,
@@ -765,7 +770,22 @@ pub async fn create(
     note: Option<String>,
     device: Option<Uuid>,
 ) -> AppResult<Created> {
+    create_invitation(state, p, organization, control, note, device, None).await
+}
+
+async fn create_invitation(
+    state: &Shared,
+    p: &Principal,
+    organization: Uuid,
+    control: bool,
+    note: Option<String>,
+    device: Option<Uuid>,
+    phone: Option<mobile::Invitation>,
+) -> AppResult<Created> {
     p.require(Permission::RunSupportSessions)?;
+    if phone.is_some() && (!state.config.is_alpha || control || device.is_some()) {
+        return Err(AppError::NotFound);
+    }
     if control && device.is_some() {
         return Err(AppError::BadRequest(
             "Linked support sessions share the screen only.".into(),
@@ -810,6 +830,11 @@ pub async fn create(
         .bind(format!("support-create:{}", p.user_id))
         .execute(&mut *tx)
         .await?;
+    let replaced = if let Some(mobile::Invitation::Replace(old)) = phone {
+        mobile::invalidate(&mut tx, p, organization, old).await?
+    } else {
+        None
+    };
     let (live,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM support_sessions WHERE created_by = $1
             AND state IN ('created', 'waiting', 'authorizing', 'awaiting_helper', 'connecting', 'connected', 'disconnecting')",
@@ -848,17 +873,24 @@ pub async fn create(
         SupportState::Created,
         SupportState::Waiting,
         &format!("user:{}", p.email),
-        "invited",
+        if phone.is_some() {
+            "mobile_invited"
+        } else {
+            "invited"
+        },
         "",
     )
     .await?;
     Audit::user(p, "support.create")
         .org(organization)
         .target("support_session", id)
-        .detail(json!({ "capabilities": capabilities, "linked_device_id": device }))
+        .detail(json!({ "capabilities": capabilities, "linked_device_id": device, "mobile": phone.is_some() }))
         .record(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(old) = replaced {
+        state.support.publish(old, SupportState::Revoked);
+    }
     Ok(Created { id, code, invite })
 }
 
@@ -876,6 +908,7 @@ async fn bind(
     digest: &[u8],
     ip: &str,
     user_agent: &str,
+    mobile: bool,
 ) -> anyhow::Result<Option<(Uuid, String)>> {
     let participant = auth::random_secret(32);
     let column = match via {
@@ -885,10 +918,12 @@ async fn bind(
     let mut tx = state.db.begin().await?;
     let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
         "SELECT id, organization_id FROM support_sessions
-          WHERE {column} = $1 AND state = 'waiting' AND invite_expires_at > now()
+          WHERE {column} = $1 AND state = 'waiting' AND invite_expires_at > clock_timestamp()
+          AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited') = $2
           FOR UPDATE"
     ))
     .bind(digest)
+    .bind(mobile)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, org)) = row else {
@@ -945,7 +980,8 @@ async fn participant_session(
         return Ok(None);
     };
     let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, state FROM support_sessions WHERE participant_hash = $1")
+        sqlx::query_as("SELECT id, state FROM support_sessions WHERE participant_hash = $1
+            AND NOT EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')")
             .bind(auth::digest(raw))
             .fetch_optional(&state.db)
             .await?;
@@ -992,6 +1028,7 @@ fn with_csp(mut resp: Response) -> Response {
 fn session_view(row: SessionRow, viewer: Uuid, now: OffsetDateTime) -> SupportSessionView {
     let st = SupportState::parse(&row.state).unwrap_or(SupportState::Closed);
     SupportSessionView {
+        mobile: row.mobile,
         id: row.id,
         created_by: row.email,
         organization: row.organization.unwrap_or_else(|| "—".into()),
@@ -1012,6 +1049,8 @@ fn session_view(row: SessionRow, viewer: Uuid, now: OffsetDateTime) -> SupportSe
 
 #[derive(sqlx::FromRow)]
 struct SessionRow {
+    mobile: bool,
+    organization_id: Option<Uuid>,
     id: Uuid,
     created_by_id: Uuid,
     email: String,
@@ -1027,7 +1066,9 @@ struct SessionRow {
     end_reason: Option<String>,
 }
 
-const SESSION_SELECT: &str = "SELECT s.id, s.created_by AS created_by_id, u.email, o.name AS organization, s.note, s.state,
+const SESSION_SELECT: &str = "SELECT s.id, s.organization_id,
+                                     EXISTS (SELECT 1 FROM support_events WHERE session_id = s.id AND kind = 'mobile_invited') AS mobile,
+                                     s.created_by AS created_by_id, u.email, o.name AS organization, s.note, s.state,
                                      s.linked_device_id, coalesce(d.display_name, d.hostname) AS linked_device_name,
                                      s.capabilities, s.created_at, s.invite_expires_at, s.ended_at, s.end_reason
                                 FROM support_sessions s JOIN users u ON u.id = s.created_by
@@ -1189,6 +1230,9 @@ pub async fn create_handler(
         ) {
             return Err(AppError::RateLimited);
         }
+        if form.get("capability") == Some("mobile") {
+            return mobile::issue(&state, &p, &form).await;
+        }
         let org = form
             .get("organization")
             .and_then(|o| o.parse::<Uuid>().ok())
@@ -1239,12 +1283,17 @@ pub async fn session_page(
 ) -> Response {
     match visible_session(&state, &p, id).await {
         Ok(row) => {
+            let ice = if row.mobile {
+                mobile::ice(&state)
+            } else {
+                state.config.ice_servers.clone()
+            };
             let view = session_view(row, p.user_id, OffsetDateTime::now_utc());
             with_csp(
                 Html(flyw8t_web::support_session_page(
                     &crate::web::ctx(&p, None),
                     view,
-                    &state.config.ice_servers,
+                    &ice,
                 ))
                 .into_response(),
             )
@@ -1301,6 +1350,7 @@ async fn spend(
     credential: &str,
     ip: String,
     headers: &HeaderMap,
+    mobile: bool,
 ) -> Response {
     if !state
         .limiter
@@ -1351,10 +1401,13 @@ async fn spend(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    match bind(state, via, &digest, &ip, ua).await {
-        Ok(Some((_, participant))) => {
+    match bind(state, via, &digest, &ip, ua, mobile).await {
+        Ok(Some((id, participant))) => {
             if let Some(r) = reservation {
                 state.limiter.refund(r);
+            }
+            if mobile {
+                return mobile::credentials(state, id, participant).await;
             }
             let cookie = participant_cookie(state, &participant, 4 * 3600);
             ([(header::SET_COOKIE, cookie)], Redirect::to("/s/session")).into_response()
@@ -1387,7 +1440,7 @@ pub async fn enter_code(
             "Enter the 9-digit code you were given.",
         );
     }
-    spend(&state, Via::Code, &code, ip, &headers).await
+    spend(&state, Via::Code, &code, ip, &headers, false).await
 }
 
 /// `GET /s/{invite}`: a page with a Continue button. Opening the link spends nothing, so a
@@ -1420,7 +1473,7 @@ pub async fn spend_invite(
     if invite.len() > 100 {
         return participant_error(StatusCode::NOT_FOUND, "That link is not valid.");
     }
-    spend(&state, Via::Link, &invite, ip, &headers).await
+    spend(&state, Via::Link, &invite, ip, &headers, false).await
 }
 
 async fn consent_page(state: &Shared, headers: &HeaderMap) -> Response {
@@ -1498,15 +1551,23 @@ pub async fn technician_ws(
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
     // Only the technician the participant is shown (the creator) may receive signaling.
-    let control = match visible_session(&state, &p, id).await {
+    let (control, mobile) = match visible_session(&state, &p, id).await {
         Ok(row) if row.created_by_id == p.user_id => {
-            row.capabilities.iter().any(|c| c == "control_input")
+            if row.mobile && !matches!(row.state.as_str(), "waiting" | "authorizing") {
+                return StatusCode::CONFLICT.into_response();
+            }
+            (
+                row.capabilities.iter().any(|c| c == "control_input"),
+                row.mobile,
+            )
         }
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let who = Who::User(Box::new(p));
     ws.max_message_size(MAX_SIGNAL_BYTES)
-        .on_upgrade(move |socket| run_socket(state, socket, id, Side::Technician, control, who))
+        .on_upgrade(move |socket| {
+            run_socket(state, socket, id, Side::Technician, control, mobile, who)
+        })
 }
 
 pub async fn participant_ws(
@@ -1526,7 +1587,7 @@ pub async fn participant_ws(
             };
             ws.max_message_size(MAX_SIGNAL_BYTES)
                 .on_upgrade(move |socket| {
-                    run_socket(state, socket, id, Side::Participant, control, who)
+                    run_socket(state, socket, id, Side::Participant, control, false, who)
                 })
         }
         _ => StatusCode::UNAUTHORIZED.into_response(),
@@ -1590,6 +1651,7 @@ async fn run_socket(
     id: Uuid,
     side: Side,
     control: bool,
+    mobile: bool,
     who: Who,
 ) {
     let (mut sink, mut stream) = socket.split();
@@ -1621,6 +1683,9 @@ async fn run_socket(
             recheck: recheck.clone(),
         },
     );
+    if mobile && replaced {
+        end_or_force(&state, id, side, &who, "mobile socket replaced").await;
+    }
     let _ = who
         .audit("support.attach")
         .target("support_session", id)
@@ -1646,6 +1711,9 @@ async fn run_socket(
         state.support.publish(id, st);
     }
 
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(4));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_reply = Instant::now();
     let mut bucket = Bucket::new();
     let mut every = tokio::time::interval_at(
         tokio::time::Instant::now() + SESSION_RECHECK,
@@ -1683,6 +1751,12 @@ async fn run_socket(
                     }
                 }
             }
+            _ = heartbeat.tick(), if mobile => {
+                if last_reply.elapsed() >= Duration::from_secs(15)
+                    || !mobile::heartbeat(&state, id, side).await {
+                    break;
+                }
+            }
             Some(msg) = rx.recv() => {
                 // A peer that stops reading must not keep this task from noticing the end.
                 tokio::select! {
@@ -1717,6 +1791,15 @@ async fn run_socket(
                     state.support.send(id, side, Out::Error { message: "malformed message".into() });
                     continue;
                 };
+                if mobile {
+                    match &msg {
+                        In::Heartbeat => { last_reply = Instant::now(); continue; }
+                        In::ScreenshotPermission { .. } => break,
+                        In::Signal {data} if !mobile::valid_signal(side, data) => break,
+                        In::Approve if side == Side::Participant && !state.support.present(id, Side::Technician) => break,
+                        _ => {}
+                    }
+                }
                 if let Err(e) = on_message(&state, id, side, conn_id, &who, msg).await {
                     tracing::warn!(session = %id, error = %format!("{e:#}"), "support message failed");
                     break;
@@ -1738,7 +1821,7 @@ async fn run_socket(
         Ok(Some(st)) => {
             let live = matches!(st, SupportState::Connecting | SupportState::Connected)
                 || (side != Side::Technician && st == SupportState::AwaitingHelper);
-            if live {
+            if live || (mobile && !st.is_terminal()) {
                 end_or_force(&state, id, side, &who, reason).await;
             } else if !st.is_terminal() {
                 state.support.publish(id, st);
@@ -1768,6 +1851,7 @@ async fn on_message(
         );
     };
     match (side, msg) {
+        (_, In::Heartbeat) => {}
         (_, In::ScreenshotPermission { grant_id, allow }) => {
             screenshot::permission(state, id, side, conn_id, who, grant_id, allow).await?;
         }
@@ -1939,15 +2023,17 @@ async fn is_control(state: &Shared, id: Uuid) -> anyhow::Result<bool> {
 /// The browser's Allow. The session's capabilities and state are read under one row lock, so
 /// the choice between "media now" (view) and "the helper next" (control) cannot go stale.
 async fn browser_allow(state: &Shared, id: Uuid, who: &Who) -> anyhow::Result<bool> {
+    let approved = Instant::now();
     let mut tx = state.db.begin().await?;
-    let row: Option<(String, Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT state, organization_id, 'control_input' = ANY (capabilities)
+    let row: Option<(String, Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT state, organization_id, 'control_input' = ANY (capabilities),
+                  EXISTS (SELECT 1 FROM support_events WHERE session_id = $1 AND kind = 'mobile_invited')
            FROM support_sessions WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((current, org, control)) = row else {
+    let Some((current, org, control, mobile)) = row else {
         return Ok(false);
     };
     if SupportState::parse(&current) != Some(SupportState::Authorizing) {
@@ -1992,6 +2078,15 @@ async fn browser_allow(state: &Shared, id: Uuid, who: &Who) -> anyhow::Result<bo
         state.support.open_relay(id);
     }
     state.support.publish(id, to);
+    if mobile {
+        mobile::start_deadline(state, id, approved);
+        for side in [Side::Technician, Side::Participant] {
+            if !mobile::heartbeat(state, id, side).await {
+                end_or_force(state, id, side, &Who::System, "missing mobile peer").await;
+                break;
+            }
+        }
+    }
     if control {
         state.support.send(
             id,
@@ -2107,7 +2202,9 @@ pub async fn helper_ws(
         Ok(Some(id)) => {
             let who = Who::Helper { ip };
             ws.max_message_size(MAX_SIGNAL_BYTES)
-                .on_upgrade(move |socket| run_socket(state, socket, id, Side::Helper, true, who))
+                .on_upgrade(move |socket| {
+                    run_socket(state, socket, id, Side::Helper, true, false, who)
+                })
         }
         Ok(None) => {
             let _ = Audit::anonymous("support", "helper", "support.helper.attach")
@@ -2192,7 +2289,15 @@ pub async fn helper_download(
 
 pub async fn sweep(state: &Shared) -> anyhow::Result<()> {
     use SupportState::*;
-    let rules: [(&str, f64, SupportState, SupportState, &str); 5] = [
+    let rules: [(&str, f64, SupportState, SupportState, &str); 6] = [
+        (
+            "state = 'connected' AND consented_at + make_interval(secs => $1) <= now()
+                AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')",
+            mobile::LIMIT as f64,
+            Connected,
+            Closed,
+            "phone sharing time limit reached",
+        ),
         (
             "state = 'awaiting_helper' AND awaiting_helper_at + make_interval(secs => $1) <= now()",
             AWAITING_HELPER_TIMEOUT_SECS,

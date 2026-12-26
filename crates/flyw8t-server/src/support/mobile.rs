@@ -1,0 +1,415 @@
+//! Phone participants use the existing attended state machine. The immutable
+//! invitation event selects the transport even after both invite hashes are gone.
+use super::*;
+use axum::Json;
+use flyw8t_web::model::SupportInvite;
+
+pub(super) const LIMIT: u64 = 2 * 60 * 60;
+
+#[derive(Clone, Copy)]
+pub(super) enum Invitation {
+    New,
+    Replace(Uuid),
+}
+
+pub(super) fn ice(state: &Shared) -> String {
+    std::env::var("FLYW8T_MOBILE_ICE_SERVERS")
+        .ok()
+        .filter(|s| serde_json::from_str::<Vec<Value>>(s).is_ok())
+        .unwrap_or_else(|| state.config.ice_servers.clone())
+}
+
+/// Runs under the same per-technician creation lock and transaction as issuance.
+/// A redemption that won the race must never be silently replaced.
+pub(super) async fn invalidate(
+    tx: &mut PgConnection,
+    p: &Principal,
+    org: Uuid,
+    old: Uuid,
+) -> AppResult<Option<Uuid>> {
+    let status: String = sqlx::query_scalar(
+        "SELECT state FROM support_sessions WHERE id = $1 AND created_by = $2 AND organization_id = $3
+         AND EXISTS (SELECT 1 FROM support_events WHERE session_id = $1 AND kind = 'mobile_invited')
+         FOR UPDATE")
+        .bind(old).bind(p.user_id).bind(org).fetch_optional(&mut *tx).await?
+        .ok_or(AppError::NotFound)?;
+    match SupportState::parse(&status) {
+        Some(st) if st.is_terminal() => return Ok(None),
+        Some(SupportState::Waiting) => {}
+        _ => {
+            return Err(AppError::Conflict(
+                "End the current session before inviting someone again.".into(),
+            ))
+        }
+    }
+    apply(
+        tx,
+        old,
+        SupportState::Waiting,
+        SupportState::Revoked,
+        &format!("user:{}", p.email),
+        "ended",
+        "invitation replaced",
+    )
+    .await?;
+    Audit::user(p, "support.end")
+        .org(org)
+        .target("support_session", old)
+        .detail(json!({"state":"revoked","reason":"invitation replaced"}))
+        .record(tx)
+        .await?;
+    Ok(Some(old))
+}
+
+pub(super) async fn issue(state: &Shared, p: &Principal, form: &Form) -> AppResult<Response> {
+    if !state.config.is_alpha || form.get("device").is_some() {
+        return Err(AppError::NotFound);
+    }
+    let (org, action) = if let Some(id) = form.get("replace") {
+        let id = id.parse().map_err(|_| AppError::NotFound)?;
+        let row = visible_session(state, p, id).await?;
+        if !row.mobile || row.created_by_id != p.user_id {
+            return Err(AppError::NotFound);
+        }
+        (
+            row.organization_id.ok_or(AppError::NotFound)?,
+            Invitation::Replace(id),
+        )
+    } else {
+        (
+            form.get("organization")
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| AppError::BadRequest("Choose an organization.".into()))?,
+            Invitation::New,
+        )
+    };
+    let Created { id, code, invite } =
+        create_invitation(state, p, org, false, None, None, Some(action)).await?;
+    let row = visible_session(state, p, id).await?;
+    let invitation = SupportInvite {
+        session_id: id,
+        code: format!("{} {} {}", &code[..3], &code[3..6], &code[6..]),
+        link: format!("{}/mobile/join#{invite}", state.config.public_url),
+        entry_url: format!("{}/mobile", state.config.public_url),
+        minutes: state.config.support_invite_ttl.as_secs() / 60,
+    };
+    Ok(with_csp(
+        Html(flyw8t_web::support_session_page_with_invite(
+            &crate::web::ctx(p, None),
+            session_view(row, p.user_id, OffsetDateTime::now_utc()),
+            &ice(state),
+            Some(invitation),
+        ))
+        .into_response(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Redemption {
+    invite: Option<String>,
+    code: Option<String>,
+}
+
+pub(crate) async fn redeem(
+    State(state): State<Shared>,
+    crate::client_ip::ClientIp(ip): crate::client_ip::ClientIp,
+    headers: HeaderMap,
+    Json(input): Json<Redemption>,
+) -> Response {
+    if !state.config.is_alpha || headers.contains_key(header::ORIGIN) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let (via, value) = match (input.invite, input.code) {
+        (Some(s), None)
+            if s.len() == 43
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            (Via::Link, s)
+        }
+        (None, Some(s)) if s.len() == 9 && s.bytes().all(|b| b.is_ascii_digit()) => (Via::Code, s),
+        _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
+    };
+    spend(&state, via, &value, ip, &headers, true).await
+}
+
+pub(super) async fn credentials(state: &Shared, id: Uuid, token: String) -> Response {
+    let result: Result<(String, String, String), _> = sqlx::query_as(
+        "SELECT u.display_name, u.email, o.name FROM support_sessions s
+         JOIN users u ON u.id = s.created_by JOIN organizations o ON o.id = s.organization_id
+         WHERE s.id = $1 AND s.state = 'authorizing'",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await;
+    let Ok((name, email, org)) = result else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    Json(json!({"session":id,"token":token,"technician":format!("{name} ({email})"),
+        "organization":org,"ice_servers":serde_json::from_str::<Vec<Value>>(&ice(state)).unwrap_or_default()})).into_response()
+}
+
+pub(crate) async fn socket(
+    ws: WebSocketUpgrade,
+    State(state): State<Shared>,
+    crate::client_ip::ClientIp(ip): crate::client_ip::ClientIp,
+    headers: HeaderMap,
+) -> Response {
+    if !state.config.is_alpha || headers.contains_key(header::ORIGIN) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(secret) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .filter(|s| s.len() == 43)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    // The credential is consumed by this upgrade. A second socket cannot
+    // inherit consent or silently resume capture, even after a restart.
+    let id: Result<Option<Uuid>,_> = sqlx::query_scalar(
+        "UPDATE support_sessions SET participant_hash = NULL WHERE participant_hash = $1
+         AND state = 'authorizing' AND bound_at + interval '5 minutes' > clock_timestamp()
+         AND capabilities = ARRAY['view_screen']::text[] AND linked_device_id IS NULL
+         AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')
+         RETURNING id").bind(auth::digest(secret)).fetch_optional(&state.db).await;
+    let Ok(Some(id)) = id else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    ws.max_message_size(MAX_SIGNAL_BYTES)
+        .on_upgrade(move |socket| {
+            run_socket(
+                state,
+                socket,
+                id,
+                Side::Participant,
+                false,
+                true,
+                Who::Participant { ip },
+            )
+        })
+}
+
+pub(super) fn valid_signal(side: Side, data: &Value) -> bool {
+    if data.as_object().map(|o| o.len()) != Some(1) {
+        return false;
+    }
+    if let Some(commit) = data["commit"].as_str() {
+        return side == Side::Technician
+            && commit.len() == 64
+            && commit.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(candidate) = data["candidate"]["candidate"].as_str() {
+        return candidate.starts_with("candidate:") && !candidate.contains(['\r', '\n']);
+    }
+    let kind = if side == Side::Participant {
+        "offer"
+    } else {
+        "answer"
+    };
+    let Some(sdp) = data["sdp"]["sdp"].as_str() else {
+        return false;
+    };
+    let mut media = sdp.lines().filter(|l| l.starts_with("m="));
+    data["sdp"]["type"] == kind
+        && media.next().is_some_and(|m| m.starts_with("m=video "))
+        && media.next().is_none()
+        && !sdp.contains("a=sctp-port:")
+}
+
+pub(super) async fn heartbeat(state: &Shared, id: Uuid, side: Side) -> bool {
+    let remaining: Result<Option<Option<i64>>, _> = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM (consented_at - clock_timestamp())) * 1000)::bigint + $2
+         FROM support_sessions WHERE id=$1 AND ended_at IS NULL",
+    )
+    .bind(id)
+    .bind((LIMIT * 1000) as i64)
+    .fetch_optional(&state.db)
+    .await;
+    let Ok(Some(remaining_ms)) = remaining else {
+        return false;
+    };
+    if remaining_ms.is_some_and(|t| t <= 0) {
+        return false;
+    }
+    state
+        .support
+        .send(id, side, Out::Heartbeat { remaining_ms })
+}
+
+pub(super) fn start_deadline(state: &Shared, id: Uuid, approved: Instant) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep_until((approved + Duration::from_secs(LIMIT)).into()).await;
+        if state.support.present(id, Side::Participant) {
+            state.support.seal(id);
+            end_or_force(
+                &state,
+                id,
+                Side::Participant,
+                &Who::System,
+                "phone sharing time limit reached",
+            )
+            .await;
+        }
+    });
+}
+
+// A deployment mounts the independently verified release read-only and pins
+// its digest and public certificate. Never serve an unpinned or changed file.
+struct Release {
+    bytes: Bytes,
+    signer: String,
+}
+static APK: tokio::sync::OnceCell<Release> = tokio::sync::OnceCell::const_new();
+async fn release() -> Option<&'static Release> {
+    APK.get_or_try_init(|| async {
+        let signer = std::env::var("FLYW8T_ANDROID_SIGNER").map_err(|_| ())?;
+        let pin = std::env::var("FLYW8T_ANDROID_SHA256").map_err(|_| ())?;
+        if signer.len() != 95
+            || !signer
+                .split(':')
+                .all(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(());
+        }
+        let path = "/opt/flywat/mobile/android.apk";
+        if tokio::fs::metadata(path).await.map_err(|_| ())?.len() > 96 * 1024 * 1024 {
+            return Err(());
+        }
+        let data = tokio::fs::read(path).await.map_err(|_| ())?;
+        if !data.starts_with(b"PK")
+            || hex::encode(ring::digest::digest(&ring::digest::SHA256, &data)) != pin
+        {
+            return Err(());
+        }
+        Ok(Release {
+            bytes: Bytes::from(data),
+            signer,
+        })
+    })
+    .await
+    .ok()
+}
+
+pub(crate) async fn apk(State(state): State<Shared>) -> Response {
+    if state.config.is_alpha {
+        if let Some(r) = release().await {
+            return (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        "application/vnd.android.package-archive",
+                    ),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"Flywat-Support.apk\"",
+                    ),
+                ],
+                r.bytes.clone(),
+            )
+                .into_response();
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+pub(crate) async fn association(State(state): State<Shared>) -> Response {
+    if state.config.is_alpha {
+        if let Some(r) = release().await {
+            return Json(
+                json!([{"relation":["delegate_permission/common.handle_all_urls"],
+                "target":{"namespace":"android_app","package_name":"us.spillerstech.flywat.support",
+                    "sha256_cert_fingerprints":[r.signer]},
+                "relation_extensions":{"delegate_permission/common.handle_all_urls":{
+                    "dynamic_app_link_components":[{"/":"/mobile/join"}]}}}]),
+            )
+            .into_response();
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+async fn page(state: &Shared, join: bool) -> Response {
+    if !state.config.is_alpha {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        [(header::REFERRER_POLICY, "no-referrer")],
+        Html(flyw8t_web::mobile_page(join, release().await.is_some())),
+    )
+        .into_response()
+}
+pub(crate) async fn setup(State(state): State<Shared>) -> Response {
+    page(&state, false).await
+}
+pub(crate) async fn landing(State(state): State<Shared>) -> Response {
+    page(&state, true).await
+}
+
+pub(crate) async fn qr(State(state): State<Shared>) -> AppResult<Response> {
+    if !state.config.is_alpha {
+        return Err(AppError::NotFound);
+    }
+    let png = setup_png(&format!("{}/mobile", state.config.public_url))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"Flywat-setup.png\"",
+            ),
+        ],
+        png,
+    )
+        .into_response())
+}
+
+fn setup_png(url: &str) -> anyhow::Result<Vec<u8>> {
+    let code = qrcode::QrCode::with_error_correction_level(url, qrcode::EcLevel::Q)?;
+    let scale = 16;
+    let width = (code.width() + 8) * scale;
+    let mut pixels = vec![255u8; width * width];
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        for (x, p) in row.iter_mut().enumerate() {
+            let (i, j) = (x / scale, y / scale);
+            if (4..code.width() + 4).contains(&i)
+                && (4..code.width() + 4).contains(&j)
+                && code[(i - 4, j - 4)] == qrcode::Color::Dark
+            {
+                *p = 0;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width as u32, width as u32);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&pixels)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_rejects_extra_transports_and_inverted_roles() {
+        let offer = |sdp: &str| json!({"sdp":{"type":"offer","sdp":sdp}});
+        let video = offer("m=video 9 UDP/TLS/RTP/SAVPF 96\r\n");
+        assert!(valid_signal(Side::Participant, &video));
+        assert!(!valid_signal(Side::Technician, &video));
+        for extra in ["audio", "application", "video"] {
+            assert!(!valid_signal(
+                Side::Participant,
+                &offer(&format!("m=video 9\r\nm={extra} 9\r\n"))
+            ));
+        }
+        assert!(!valid_signal(
+            Side::Participant,
+            &json!({"commit":"c".repeat(64)})
+        ));
+    }
+}

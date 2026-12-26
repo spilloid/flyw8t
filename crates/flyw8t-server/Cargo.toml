@@ -22,6 +22,8 @@ desktop-pilot = ["flyw8t-protocol/desktop-pilot", "flyw8t-web/desktop-pilot"]
 native-media-test = ["flyw8t-helper/native-media-test"]
 
 [dependencies]
+png = "0.18"
+qrcode = { version = "0.14", default-features = false }
 flyw8t-protocol.workspace = true
 flyw8t-domain.workspace = true
 flyw8t-web.workspace = true

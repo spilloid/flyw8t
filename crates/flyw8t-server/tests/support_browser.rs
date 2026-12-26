@@ -82,9 +82,11 @@ impl Cdp {
     }
 
     async fn open(&mut self, url: &str) -> String {
-        let target = self
-            .call(None, "Target.createTarget", json!({"url": url}))
-            .await["targetId"]
+        self.open_target(json!({"url": url})).await
+    }
+
+    async fn open_target(&mut self, params: Value) -> String {
+        let target = self.call(None, "Target.createTarget", params).await["targetId"]
             .as_str()
             .unwrap()
             .to_string();
@@ -211,6 +213,179 @@ async fn http_json(port: u16, path: &str) -> Value {
     text.split_once("\r\n\r\n")
         .and_then(|(_, b)| serde_json::from_str(b).ok())
         .unwrap_or(Value::Null)
+}
+
+/// Real HTTPS, sign-in, invitation controls and an independent signed-out
+/// browser context. Never print or persist the link, QR, clipboard or code.
+/// This is UI regression coverage and does not simulate mobile consent.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "launches Chromium and needs PostgreSQL"]
+async fn mobile_invitation_and_signed_out_setup() {
+    use desktop_admission::{chromium, press, start_tls_environment};
+    const WAIT: Duration = Duration::from_secs(15);
+    let (server, base, _, spki) = start_tls_environment(None, true).await;
+    let admin = server.admin_sudo().await;
+    admin.create_org(&server, "Sample").await;
+    let (mut cdp, tech, mut child, _profile) = chromium(&spki).await;
+    let guest = cdp
+        .call(None, "Target.createBrowserContext", json!({}))
+        .await;
+    let phone = cdp
+        .open_target(json!({
+            "url": format!("{base}/mobile"),
+            "browserContextId": guest["browserContextId"]
+        }))
+        .await;
+    cdp.wait_for(
+        &phone,
+        "signed-out setup without capture",
+        "document.querySelector('h1')?.innerText === 'Set up Flywat Support' &&
+         !document.querySelector('script,form,video')",
+        WAIT,
+    )
+    .await;
+    cdp.call(
+        Some(&tech),
+        "Page.navigate",
+        json!({"url": format!("{base}/login")}),
+    )
+    .await;
+    cdp.wait_for(
+        &tech,
+        "sign-in form",
+        "!!document.querySelector('input[name=password]')",
+        WAIT,
+    )
+    .await;
+    cdp.eval(
+        &tech,
+        &format!(
+            "document.querySelector('input[name=email]').value = {};
+         document.querySelector('input[name=password]').value = {}; true",
+            json!(ADMIN_EMAIL),
+            json!(ADMIN_PASSWORD)
+        ),
+    )
+    .await;
+    press(&mut cdp, &tech, "form[action='/login'] button").await;
+    cdp.wait_for(
+        &tech,
+        "console",
+        "location.pathname === '/' && !!document.querySelector('header.top')",
+        WAIT,
+    )
+    .await;
+    cdp.call(
+        Some(&tech),
+        "Page.navigate",
+        json!({"url": format!("{base}/support")}),
+    )
+    .await;
+    cdp.wait_for(
+        &tech,
+        "phone invitation form",
+        "document.querySelector('#mobile-create button')?.innerText === 'Create phone invitation'",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &tech, "#mobile-create button").await;
+    let issued = r#"(() => {
+        const form = document.querySelector('#support');
+        const qr = document.querySelector('#mobile-invite svg.qr');
+        const link = document.querySelector('#mobile-link');
+        return !!(form && form.dataset.mobile === '1' && form.dataset.state === 'waiting' &&
+            location.pathname === '/support/' + form.dataset.session &&
+            qr?.getBoundingClientRect().width >= 220 && qr.querySelector('path') &&
+            qr.querySelector('rect').getAttribute('fill') === '#fff' &&
+            link?.value.startsWith(location.origin + '/mobile/join#') &&
+            new URL(link.value).hash.length === 44 &&
+            /^\d{3} \d{3} \d{3}$/.test(document.querySelector('#mobile-code').innerText) &&
+            document.querySelector('#state').innerText.includes('Waiting for the phone'));
+    })()"#;
+    cdp.wait_for(&tech, "one-time link and QR", issued, WAIT)
+        .await;
+    let previous = cdp
+        .eval(&tech, "document.querySelector('#support').dataset.session")
+        .await;
+    let link = cdp
+        .eval(&tech, "document.querySelector('#mobile-link').value")
+        .await;
+    press(&mut cdp, &tech, "#copy-mobile-link").await;
+    cdp.wait_for(
+        &tech,
+        "browser clipboard write",
+        "document.querySelector('#mobile-copy-status')?.innerText.startsWith('Link copied')",
+        WAIT,
+    )
+    .await;
+    cdp.call(Some(&phone), "Page.navigate", json!({"url":link}))
+        .await;
+    cdp.wait_for(
+        &phone,
+        "signed-out app fallback without onward secrets",
+        "location.pathname === '/mobile/join' &&
+         document.querySelector('.phone-reopen')?.innerText.includes('9-digit join code') &&
+         !document.querySelector('script,form,video') &&
+         [...document.links].every(a => !a.hash && !a.search && a.origin === location.origin)",
+        WAIT,
+    )
+    .await;
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT state = 'waiting' AND invite_hash IS NOT NULL AND code_hash IS NOT NULL
+          AND participant_hash IS NULL FROM support_sessions WHERE id = $1::uuid",
+    )
+    .bind(previous.as_str().unwrap())
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert!(
+        untouched,
+        "opening the copied invitation must not bind a participant"
+    );
+    press(&mut cdp, &tech, "#mobile-replace button").await;
+    cdp.wait_for(
+        &tech,
+        "new invitation",
+        &format!("({issued}) && document.querySelector('#support').dataset.session !== {previous}"),
+        WAIT,
+    )
+    .await;
+    assert!(
+        cdp.eval(&tech, "document.querySelector('#mobile-link').value")
+            .await
+            != link
+    );
+    let invalidated: bool = sqlx::query_scalar(
+        "SELECT state = 'revoked' AND invite_hash IS NULL AND code_hash IS NULL
+          AND participant_hash IS NULL FROM support_sessions WHERE id = $1::uuid",
+    )
+    .bind(previous.as_str().unwrap())
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert!(invalidated);
+    press(&mut cdp, &tech, "#end-live").await;
+    cdp.wait_for(
+        &tech,
+        "local invitation removal",
+        "document.querySelector('#support')?.dataset.state === 'ended' &&
+         !document.querySelector('#mobile-invite')",
+        WAIT,
+    )
+    .await;
+    wait_for("both invitations invalidated", WAIT, || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*) = 2 AND bool_and(ended_at IS NOT NULL AND code_hash IS NULL
+             AND invite_hash IS NULL AND participant_hash IS NULL) FROM support_sessions",
+        )
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+    })
+    .await;
+    let _ = child.kill().await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

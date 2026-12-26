@@ -19,6 +19,7 @@
   // A control session: the native helper captures and takes input (ADR-0012); this page only
   // consents, shows status, offers the helper and can end it.
   const control = root.dataset.control === '1';
+  const mobile = role === 'technician' && root.dataset.mobile === '1';
   const sessionId = root.dataset.session || '';
   const ice = JSON.parse(root.dataset.ice || '[]');
   const $ = (id) => document.getElementById(id);
@@ -35,6 +36,7 @@
   let cert = null;
   let commitment = null; // participant: the technician's commitment, from signaling
   let committed = false; // technician: commitment sent
+  let committing = false;
   let acceptedSdp = false; // exactly one remote offer (technician) or answer (participant)
   const pendingIce = [];
   const maxPendingIce = 64;
@@ -52,8 +54,93 @@
   let routeGeneration = 0;
   let routeTimer;
 
+  // Use elapsed time even if the system clock changes. Wall time catches a
+  // suspended browser on systems whose monotonic clock pauses during sleep.
+  const started = mobile ? performance.now() : 0;
+  const wall = Date.now();
+  const elapsed = () => Math.max(performance.now() - started, Date.now() - wall);
+  let lastHeartbeat = 0;
+  const phoneLimitMs = 7200 * 1000;
+  let phoneDeadline = Infinity;
+  let phoneTimer;
+  let expiryTimer;
+  const countdown = (ms) => {
+    const seconds = Math.max(0, Math.ceil(ms / 1000));
+    const minutes = Math.floor(seconds / 60);
+    const prefix = minutes < 60 ? minutes : Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0');
+    return prefix + ':' + String(seconds % 60).padStart(2, '0');
+  };
+
+  function clearInvite() {
+    const link = $('mobile-link');
+    if (link) link.value = '';
+    $('mobile-invite')?.remove();
+  }
+
+  function tightenDeadline(remaining) {
+    const limit = elapsed() + Math.min(remaining, phoneLimitMs);
+    if (limit >= phoneDeadline) return;
+    phoneDeadline = limit;
+    clearTimeout(expiryTimer);
+    // The status clock is only for display. Schedule teardown separately.
+    expiryTimer = setTimeout(() => endHere('closed', 'Sharing stopped at the 2-hour limit.'),
+      Math.max(0, limit - elapsed()));
+  }
+
+  function checkPhone() {
+    if (ended) return false;
+    const now = elapsed();
+    if (now >= phoneDeadline) {
+      endHere('closed', 'Sharing stopped at the 2-hour limit.');
+      return false;
+    }
+    if (now - lastHeartbeat >= 15000) {
+      endHere('connection_failed', 'The server stopped responding. Sharing stopped. Create a new invitation to try again.');
+      return false;
+    }
+    if (Number.isFinite(phoneDeadline)) {
+      setText('phone-remaining', countdown(phoneDeadline - now) + ' remaining');
+    } else if (sessionState === 'waiting' && $('mobile-invite')) {
+      const left = Number(root.dataset.inviteMs) - now;
+      if (left <= 0) {
+        endHere('expired', 'Invitation expired. Create a new invitation.');
+        return false;
+      }
+      setText('invite-remaining', countdown(left));
+    }
+    return true;
+  }
+
+  function bindPhoneViewer() {
+    $('remote').disablePictureInPicture = true;
+    $('remote').disableRemotePlayback = true;
+    // Refreshing the viewer must not resubmit the create form.
+    if ($('mobile-invite')) history.replaceState(null, '', `/support/${sessionId}`);
+    $('copy-mobile-link')?.addEventListener('click', async () => {
+      const link = $('mobile-link');
+      if (!checkPhone() || sessionState !== 'waiting' || !link?.value) return;
+      try {
+        await navigator.clipboard.writeText(link.value);
+        setText('mobile-copy-status', 'Link copied. Send it privately.');
+      } catch (_) {
+        link.focus();
+        link.select();
+        setText('mobile-copy-status', 'Link selected. Use Copy on your device.');
+      }
+    });
+    const zoom = $('phone-zoom');
+    zoom.addEventListener('change', () => {
+      const viewport = $('phone-viewport');
+      viewport.dataset.zoom = zoom.value;
+      viewport.scrollTo(0, 0);
+    });
+    document.addEventListener('visibilitychange', checkPhone);
+    phoneTimer = setInterval(checkPhone, 500);
+    checkPhone();
+  }
+
   const send = (msg) => { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)); };
-  const screenshots = attendedScreenshots({
+  const screenshots = mobile ? null : attendedScreenshots({
     root, role, session: sessionId, element: $, send,
     source: () => role === 'technician' ? $('remote')?.srcObject : stream,
     usable: () => !ended && !control && pc?.connectionState === 'connected' && (role === 'participant' || frameReady),
@@ -90,6 +177,8 @@
   }
 
   function contextHint(state) {
+    if (mobile && state === 'waiting') return $('mobile-invite') ? '' : 'Choose New invitation to replace a lost link or code.';
+    if (mobile && state === 'authorizing') return 'Ask them to review the request, tap Share screen and choose Entire screen for help across apps.';
     if (state === 'interrupted') return 'The screen connection was interrupted. Check that both devices are still online.';
     if (role === 'technician') {
       if (state === 'created' || state === 'waiting') return 'Send the participant the invitation link or code.';
@@ -112,9 +201,20 @@
       state = 'interrupted';
       label = 'Screen interrupted';
     } else if (state === 'connected' && !(control && role === 'participant')
-      && (pc?.connectionState !== 'connected' || (role === 'technician' && !frameReady))) {
+      && (pc?.connectionState !== 'connected' || (role === 'technician' && !frameReady)
+        || (mobile && root.dataset.sas !== 'shown'))) {
       state = 'connecting';
       label = 'Waiting for the screen';
+    }
+    if (mobile) {
+      label = ({
+        waiting: 'Waiting for the phone to join',
+        authorizing: 'Waiting for approval on the phone',
+        connecting: 'Connecting to the phone…',
+        connected: 'Live · View only',
+      })[state] || label;
+      if (state !== 'waiting') clearInvite();
+      show('mobile-replace', state === 'waiting');
     }
     root.dataset.state = state;
     setText('state', label);
@@ -134,7 +234,7 @@
 
   // Stop every local media resource. Safe to call any number of times.
   function stopMedia() {
-    screenshots.clear();
+    screenshots?.clear();
     epoch += 1; // anything still in flight (a screen picker, an offer, an answer) is now stale
     pendingIce.length = 0;
     iceReadyPeer = drainingIce = null;
@@ -142,13 +242,25 @@
     refreshRoute();
     if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
     const video = $('remote');
-    if (video) video.srcObject = null;
+    if (video) {
+      if (mobile) video.srcObject?.getTracks().forEach(track => track.stop());
+      video.srcObject = null;
+      if (mobile) video.load();
+    }
   }
 
   function finish(state, label) {
     stopMedia();
     if (ended) return;
     ended = true;
+    if (mobile) {
+      clearInterval(phoneTimer);
+      clearTimeout(expiryTimer);
+      clearInvite();
+      setText('sas', '');
+      setText('phone-remaining', 'Stopped');
+      show('mobile-replace', true);
+    }
     delayedHint('');
     root.dataset.state = 'ended';
     setText('state', label);
@@ -166,8 +278,10 @@
 
   // End from this page: stop locally first, then tell the server if it can still hear us.
   function endHere(state, label) {
+    if (ended) return;
     finish(state, label);
     send({ type: 'end' });
+    if (mobile) ws?.close();
   }
 
   // Exactly one media section, carrying video: the screen. Anything else (a second section, a
@@ -243,15 +357,19 @@
       remote = certificates();
     }
     if (!remote.length) {
-      if (control) {
+      if (control || mobile) {
         root.dataset.sas = 'unavailable';
-        endHere('connection_failed', 'This browser could not verify the helper connection. Try a browser that can show the security code.');
+        endHere('connection_failed', 'This browser could not verify the connection. Try a browser that can show the security code.');
         return false;
       }
       root.dataset.sas = 'unavailable';
       setText('sas', 'not available in this browser');
       show('sas-box', true);
       return true;
+    }
+    if (mobile && (!remote[0]?.byteLength || transport.state !== 'connected')) {
+      endHere('connection_failed', 'Stopped because the phone certificate could not be verified.');
+      return false;
     }
     const theirs = await sha256(remote[0]);
     if (stale(conn, mine0)) return false;
@@ -329,7 +447,10 @@
       securityCheckStarted = true;
       try {
         securityReady = await securityCheck(conn, mine);
-        if (!stale(conn, mine)) reportReady();
+        if (!stale(conn, mine)) {
+          reportReady();
+          if (mobile) render();
+        }
       } catch (_) {
         if (!stale(conn, mine)) {
           endHere('connection_failed', 'The screen connection stopped because its security check could not finish.');
@@ -340,7 +461,7 @@
       if (!video?.srcObject || conn.connectionState !== 'connected' || frameReady) return;
       const check = ++frameGeneration;
       const received = () => {
-        if (stale(conn, mine) || check !== frameGeneration || conn.connectionState !== 'connected') return;
+        if (frameReady || stale(conn, mine) || check !== frameGeneration || conn.connectionState !== 'connected') return;
         frameReady = true;
         video.onloadeddata = video.ontimeupdate = null;
         reportReady();
@@ -350,6 +471,11 @@
         received();
       } else if (video.requestVideoFrameCallback) {
         video.requestVideoFrameCallback(received);
+        // The phone stays visually covered while verification runs. Browsers
+        // can defer a paint callback on covered video even after decoding.
+        if (mobile) video.onloadeddata = () => {
+          if (video.readyState >= 2 && video.videoWidth > 0) received();
+        };
       } else {
         video.onloadeddata = received;
         video.ontimeupdate = () => {
@@ -357,7 +483,12 @@
         };
       }
     }
-    pc.onicecandidate = (e) => { if (e.candidate && !stale(conn, mine)) send({ type: 'signal', data: { candidate: e.candidate.toJSON() } }); };
+    pc.onicecandidate = (e) => {
+      if (!e.candidate || stale(conn, mine)) return;
+      // A browser can signal the end of a generation with an empty candidate.
+      if (mobile && !e.candidate.candidate) return;
+      send({ type: 'signal', data: { candidate: e.candidate.toJSON() } });
+    };
     pc.onconnectionstatechange = () => {
       if (stale(conn, mine)) return;
       refreshRoute();
@@ -366,6 +497,10 @@
         reportReady();
         void checkBeforeReporting();
       } else if (conn.connectionState === 'disconnected' || conn.connectionState === 'failed') {
+        if (mobile) {
+          endHere('connection_failed', 'Phone connection lost. Sharing stopped.');
+          return;
+        }
         screenshots.clear(true);
         frameGeneration += 1;
         frameReady = false;
@@ -379,8 +514,13 @@
       if (shown || e.track.kind !== 'video') { refuseTopology(); return; }
       shown = true;
       if (video) {
-        video.srcObject = e.streams[0] || new MediaStream([e.track]);
-        screenshots.watchSource(video.srcObject, e.track);
+        if (mobile) {
+          e.track.onended = () => endHere('closed', 'The phone stopped sharing.');
+          video.srcObject = new MediaStream([e.track]);
+        } else {
+          video.srcObject = e.streams[0] || new MediaStream([e.track]);
+          screenshots.watchSource(video.srcObject, e.track);
+        }
       }
       watchFrame();
     };
@@ -388,6 +528,10 @@
 
   async function onSignal(data) {
     if (ended) return;
+    if (mobile && (!committed || !['connecting', 'connected'].includes(sessionState))) {
+      endHere('connection_failed', 'Stopped because signaling arrived before approval and verification.');
+      return;
+    }
     const mine = epoch;
     if (data.commit && role === 'participant') {
       if (commitment === null) commitment = String(data.commit);
@@ -444,15 +588,25 @@
     sessionState = msg.state;
     sessionLabel = msg.label;
     peerPresent = msg.peer_present;
+    if (mobile && (msg.state === 'connecting' || msg.state === 'connected')) {
+      tightenDeadline(phoneLimitMs);
+      if (!checkPhone()) return;
+    }
     render();
     if (msg.state !== 'connecting') return;
-    if (role === 'technician' && !committed) {
-      committed = true;
+    if (role === 'technician' && !committed && !committing) {
+      committing = true;
       const mine = epoch;
       await certReady;
-      const commit = await commitTo(localFingerprint());
+      const fp = localFingerprint();
+      if (mobile && !/^[a-f0-9]{64}$/.test(fp)) {
+        endHere('connection_failed', 'Stopped because this browser lacks a usable security certificate.');
+        return;
+      }
+      const commit = await commitTo(fp);
       if (stale(undefined, mine)) return;
       send({ type: 'signal', data: { commit } });
+      committed = true;
     } else if (role === 'participant') {
       await maybeStartSharing();
     }
@@ -468,19 +622,32 @@
         if (!ended) allow.disabled = false;
       };
     }
-    ws.onmessage = async (event) => {
+    const handleMessage = async (event) => {
       if (ended) return;
       const msg = JSON.parse(event.data);
-      if (msg.type === 'state') {
+      if (mobile && !checkPhone()) return;
+      if (msg.type === 'heartbeat' && mobile) {
+        lastHeartbeat = elapsed();
+        if (msg.remaining_ms !== null) {
+          if (!Number.isSafeInteger(msg.remaining_ms) || msg.remaining_ms < 0) {
+            endHere('connection_failed', 'Stopped because the session timer could not be verified.');
+            return;
+          }
+          tightenDeadline(msg.remaining_ms);
+        }
+        if (checkPhone()) send({ type: 'heartbeat' });
+      } else if (msg.type === 'state') {
         await onState(msg);
       } else if (msg.type === 'signal') {
         await onSignal(msg.data || {});
-      } else if (typeof msg.type === 'string' && msg.type.startsWith('screenshot_') && !control) {
+      } else if (typeof msg.type === 'string' && msg.type.startsWith('screenshot_') && !control && !mobile) {
         await screenshots.message(msg);
       } else if (msg.type === 'ended') {
         finish(msg.state, msg.label);
         if (msg.state === 'connection_failed') {
-          setText('peer', 'Check that both devices are online before starting a new session.');
+          setText('peer', mobile
+            ? 'Different networks may block the connection. Stay on your call and check both devices before trying a new invitation.'
+            : 'Check that both devices are online before starting a new session.');
           show('peer', true);
         }
       } else if (msg.type === 'helper' && control && role === 'participant') {
@@ -489,9 +656,16 @@
         if (link && typeof msg.download === 'string' && msg.download.startsWith('/s/helper/')) link.href = msg.download;
         show('helper-box', true);
       } else if (msg.type === 'error') {
+        if (mobile) {
+          endHere('connection_failed', 'Sharing stopped after a signaling error. Create a new invitation to try again.');
+          return;
+        }
         setText('error', msg.message);
       }
     };
+    ws.onmessage = mobile ? event => handleMessage(event).catch(() => {
+      endHere('connection_failed', 'Could not verify the phone connection. Sharing stopped.');
+    }) : handleMessage;
     // Without the server, nobody could end this session through it: end it here.
     const lost = () => finish('connection_failed', 'Disconnected from the server, so the session was stopped here. Reload the page to see its state.');
     ws.onclose = lost;
@@ -562,5 +736,8 @@
     }
   }
   window.addEventListener('pagehide', () => endHere('closed', 'Ended'));
-  if (root.dataset.state !== 'ended') connect();
+  if (root.dataset.state !== 'ended') {
+    if (mobile) bindPhoneViewer();
+    if (!ended) connect();
+  }
 })();
