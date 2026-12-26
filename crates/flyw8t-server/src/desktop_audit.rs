@@ -7,7 +7,9 @@ use crate::auth::{self, Principal};
 use crate::error::{AppError, AppResult};
 use crate::Shared;
 use flyw8t_domain::access::Permission;
-use flyw8t_domain::desktop::{self, Attempt, AuditKind, Binding, Endpoint, Event, Rejected, State};
+use flyw8t_domain::desktop::{
+    self, Attempt, AuditKind, Binding, ConsentFailure, Endpoint, Event, Rejected, State,
+};
 use flyw8t_domain::support::Capability;
 use serde_json::json;
 use sqlx::{types::Json, PgConnection};
@@ -120,11 +122,15 @@ pub async fn observe(
         Ok(None) => return Ok(ResultOfObservation::AlreadyObserved),
         Err(rejected) => return Ok(ResultOfObservation::Rejected(rejected)),
     };
-    let from_device = matches!(event, Event::EndpointReport { .. });
+    let from_device = matches!(
+        event,
+        Event::EndpointReport { .. } | Event::ConsentFailed { .. }
+    );
     if from_device {
         require_current_device(&mut tx, attempt.endpoint).await?;
     }
-    if transition.to == State::Started {
+    let before_start = matches!(transition.to, State::Started | State::ConsentFailed(_));
+    if before_start {
         // Check the technician session after any wait for the device's locks.
         require_current_authority(&mut tx, &attempt, technician.ok_or(AppError::Unauthorized)?)
             .await?;
@@ -134,7 +140,7 @@ pub async fn observe(
     let recorded_at = sqlx::query_scalar::<_, OffsetDateTime>("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
-    if transition.to == State::Started && recorded_at >= start_before {
+    if before_start && recorded_at >= start_before {
         return Ok(ResultOfObservation::Rejected(Rejected::StartExpired));
     }
     if from_device && state.registry.current_conn(key.device_id) != Some(connection_id) {
@@ -150,6 +156,13 @@ pub async fn observe(
         let entry = match audit.kind {
             AuditKind::Started => {
                 Audit::device(audit.device_id, "device", "device.native_desktop.started")
+            }
+            AuditKind::ConsentFailed(reason) => {
+                let action = match reason {
+                    ConsentFailure::Declined => "device.native_desktop.consent_declined",
+                    ConsentFailure::TimedOut => "device.native_desktop.consent_timed_out",
+                };
+                Audit::device(audit.device_id, "device", action).denied()
             }
             AuditKind::Ended(reason) => {
                 detail["reason"] = json!(reason);

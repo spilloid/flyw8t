@@ -154,6 +154,9 @@ impl std::fmt::Debug for PilotFrame {
 pub const CAP_DESKTOP_LIVE: &str = "desktop.signed_in.v1";
 /// Support for reporting physical console state independently of session targets.
 pub const CAP_CONSOLE_STATE: &str = "desktop.console_state.v1";
+/// Declined and Timeout come only from the visible Ask first prompt. Older agents
+/// could report a dismissal as Declined or a startup deadline as Timeout.
+pub const CAP_DESKTOP_PROMPT_OUTCOME: &str = "desktop.prompt_outcome.v1";
 pub const MAX_DESKTOP_FRAME: usize = 700 * 1024;
 
 /// A local observation only. No Windows user or session identifiers travel on the wire.

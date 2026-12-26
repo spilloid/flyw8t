@@ -7,39 +7,6 @@ use std::{ffi::OsString, path::Path, time::Duration};
 use uuid::Uuid;
 
 impl Mcp {
-    async fn start_screenshot(binary: OsString, server: &TestServer) -> Self {
-        let admin = server.admin_sudo().await;
-        let reveal = admin
-            .post(
-                server,
-                "/admin/tokens",
-                &[
-                    ("name", "Support assistant"),
-                    ("scope", "support:screenshot"),
-                    ("ttl_days", "1"),
-                ],
-            )
-            .await;
-        assert_eq!(
-            reveal.status.as_u16(),
-            200,
-            "could not issue fixture credential"
-        );
-        let token =
-            extract(&reveal.body, r"(fw8_[A-Za-z0-9_-]{43})").expect("new fixture credential");
-        let mut client = Self::start(binary, server, token, false);
-        client.initialize().await;
-        let list = client.call("tools/list", json!({})).await;
-        for name in ["support_screenshot", "support_session_status"] {
-            assert!(list["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == name));
-        }
-        client
-    }
-
     async fn shot(&mut self, session_id: &str, request_id: Uuid) -> Value {
         self.call(
             "tools/call",

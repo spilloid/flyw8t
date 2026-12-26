@@ -1,5 +1,9 @@
 # Development process log
 
+## 2026-12-26 · Native consent receipt review
+
+Same-family review of the agent participant, live relay, durable transitions and permission checks. Two findings changed the implementation. A window close or old timer cannot attest a Deny click or displayed prompt expiry. Explicit outcomes now require a capability on the matching connection. A committed refusal could also leave its route busy during reconnect. The relay removes the attempt-owned registration before announcing closure. Rechecked the ordinary input desktop at the click, kept the original authorization deadline and tested legacy ambiguity, notice-only sessions, confirmed end and receipt isolation. See [runtime evidence and limitations](desktop-acceptance.md).
+
 ## 2026-12-26 · Device and job reads
 
 Same-family review of read scope, tenant checks, UUID validation and bounded response projection. The existing history route can return an empty list for an inaccessible device. The adapter first checks scoped detail. The executable matched persisted device and job state, including a second diagnostic, an unresolved dispatch and inventory after disconnect. Three gaps closed against the baseline in `f8e195c`. Full inventory, older rows, job streams and event history remain separate.

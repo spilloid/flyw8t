@@ -2,6 +2,21 @@
 
 [Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trials below used VM 104 and VM 107. No production endpoint received it.
 
+## Consent evidence follow-up · 2026-12-26
+
+The original VM 107 rows below remain unchanged. They captured different browser messages for Deny and timeout, and two durable unknowns. No one can safely reconstruct those decisions from the browser.
+
+The updated Windows participant reports a Deny button event or a displayed prompt's own 55-second deadline on an ordinary signed-in desktop. This leaves up to five seconds inside the existing 60-second admission window for startup and delivery. A timeout means the prompt expired without approval. It says nothing about who saw it. Pending window dismissal, service startup failure, legacy ambiguous events, transport loss and a browser deadline cannot establish either decision.
+
+The server requires `desktop.prompt_outcome.v1` on the authenticated connection, Ask first, a pending matching binding, current authority and a timely transaction. Device Activity distinguishes `device.native_desktop.consent_declined` and `device.native_desktop.consent_timed_out`. Both refuse access. Neither records a session start. A confirmed end still needs the matching endpoint receipt. Missing evidence keeps its original uncertainty.
+
+| Evidence | Observed result |
+| --- | --- |
+| Linux domain and PostgreSQL on 10t7 | Five desktop domain tests, three admission tests and the atomic receipt test passed. Cases include stale bindings, replay, forged notice responses, legacy agents, late reports and local Stop. |
+| Chromium with a simulated enrolled endpoint | The visible viewer cleared on each refusal. SQL returned exactly one matching device audit event per attempt. Reconnect, input, Stop and policy revocation passed again. |
+| Real MCP executable | A screenshot-scoped client could neither read support status nor capture with a native attempt ID after refusal, timeout, an unconfirmed attempt or an established session ending. |
+| Windows | Cross-target agent Clippy passed for Windows GNU. Installed prompt, timer, local Stop and typing observer verification with this build are pending. No new VM 107 run, cold boot, lock-screen access or release acceptance is claimed. |
+
 ## Native cold-boot acceptance remains open
 
 **Target for #57.** An authorized administrator uses **Request control** once in Edge on another computer. The enrolled Windows 11 x64 computer has booted with nobody present, RDP disabled and persistent endpoint opt-in. After Flyw8t MFA and any passkey check, the administrator sees the actual Windows sign-in screen, signs in through Windows, reaches the intended desktop, disconnects and reconnects to the same work. No local action, temporary approval, extra enrollment or hypervisor console may supply any part of this path.

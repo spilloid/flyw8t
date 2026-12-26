@@ -14,7 +14,9 @@
 use super::*;
 use crate::common::ADMIN_EMAIL;
 use crate::desktop_pilot::{sign_in, wait_for_windows};
-use flyw8t_protocol::desktop::{CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS};
+use flyw8t_protocol::desktop::{
+    CAP_DESKTOP_LIVE, CAP_DESKTOP_PROMPT_OUTCOME, CAP_DESKTOP_RECEIPTS,
+};
 use std::{fs, io::Write, os::unix::fs::PermissionsExt, path::Path};
 use tokio::time::{sleep, Instant};
 
@@ -225,6 +227,15 @@ async fn installed_windows_console() {
             .registry
             .has_capability(device, connection, cap));
     }
+    if matrix || !notify_mode {
+        assert!(
+            server
+                .state
+                .registry
+                .has_capability(device, connection, CAP_DESKTOP_PROMPT_OUTCOME),
+            "the installed Windows agent cannot confirm prompt outcomes"
+        );
+    }
     let path = format!("/devices/{device}");
     let url = format!("{base}{path}");
     if matrix {
@@ -244,6 +255,7 @@ async fn installed_windows_console() {
         WAIT,
     )
     .await;
+    let mut prior_attempts: Option<Vec<Uuid>> = None;
     let mut saw_timeout = false;
     let mut saw_attended = false;
     let mut saw_unattended = false;
@@ -318,7 +330,35 @@ async fn installed_windows_console() {
                         state[outcome], true,
                         "unexpected consent outcome, intended case pending"
                     );
-                    saw_timeout |= outcome == "timeout";
+                    if let Some(previous) = prior_attempts.take() {
+                        // Only a fresh attempt for this click can satisfy the matrix.
+                        let decisions: Vec<(String, String, String)> = sqlx::query_as(
+                            "SELECT a.action, a.outcome, a.actor_type FROM native_desktop_attempts n
+                             JOIN audit_events a ON a.target_id = n.device_id
+                               AND a.organization_id = n.organization_id
+                               AND a.detail->>'attempt_id' = n.attempt_id::text
+                             WHERE n.organization_id = $1 AND n.device_id = $2
+                               AND n.attempt_id <> ALL($3)
+                               AND a.action LIKE 'device.native_desktop.%'",
+                        )
+                        .bind(org)
+                        .bind(device)
+                        .bind(previous)
+                        .fetch_all(&server.state.db)
+                        .await
+                        .unwrap();
+                        let action = if outcome == "timeout" {
+                            "device.native_desktop.consent_timed_out"
+                        } else {
+                            "device.native_desktop.consent_declined"
+                        };
+                        assert_eq!(
+                            decisions,
+                            [(action.into(), "denied".into(), "device".into())]
+                        );
+                        saw_timeout |= outcome == "timeout";
+                        saw_denial |= outcome == "denied";
+                    }
                 }
             }
         }
@@ -326,7 +366,7 @@ async fn installed_windows_console() {
             assert_eq!(state["visible"], false);
             assert_eq!(state["control"], false);
             assert_eq!(frames, 0);
-            saw_denial |= state["denied"] == true && (!matrix || requested == "deny");
+            saw_denial |= state["denied"] == true && !matrix;
             saw_stop |= state["stopped"] == true && (!matrix || requested == "allow-stop");
         }
         if state["state"] == "waiting" {
@@ -522,6 +562,21 @@ async fn installed_windows_console() {
                         if action != "reconnect" {
                             expected_control = action != "view";
                         }
+                        prior_attempts = if matrix && matches!(action, "deny" | "timeout") {
+                            Some(
+                                sqlx::query_scalar(
+                                    "SELECT attempt_id FROM native_desktop_attempts
+                                 WHERE organization_id = $1 AND device_id = $2",
+                                )
+                                .bind(org)
+                                .bind(device)
+                                .fetch_all(&server.state.db)
+                                .await
+                                .unwrap(),
+                            )
+                        } else {
+                            None
+                        };
                         manual_attempt = None;
                         requested = action.to_owned();
                         prompted = false;
@@ -585,6 +640,10 @@ async fn installed_windows_console() {
         assert!(
             saw_attended && saw_unattended && saw_revocation,
             "incomplete consent modes"
+        );
+        assert!(
+            prior_attempts.is_none(),
+            "consent receipt check still pending"
         );
         println!("LAB verified signed-out vs offline, denial, timeout, Stop, both control modes and live policy revocation");
         server.stop().await;

@@ -288,6 +288,12 @@ impl Desktop {
                 }
             }
             LocalUiEvent::Declined | LocalUiEvent::TimedOut => {
+                if s.attempt.state() != State::WaitingForApproval
+                    || s.last.elapsed() > Duration::from_secs(4)
+                    || s.attempt.check(current).is_err()
+                {
+                    return self.stop(EndReason::Revoked).into_iter().collect();
+                }
                 let response = if matches!(event_ui, LocalUiEvent::Declined) {
                     DesktopEvent::Declined
                 } else {

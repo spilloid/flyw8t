@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use flyw8t_protocol::desktop::{Capability, ConsentMode};
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW;
@@ -21,11 +22,15 @@ const ALLOW: usize = 100;
 const DENY: usize = 101;
 const STOP: usize = 102;
 const DESKTOP_CHECK: usize = 1;
+// Leave time to deliver the prompt's own result before the 60-second grant expires.
+// A delayed launch can still expire without any confirmed consent outcome.
+const PROMPT_LIFETIME: Duration = Duration::from_secs(55);
 
 struct Window {
     session: u32,
     events: mpsc::Sender<Observation>,
     connected: Cell<bool>,
+    prompted: Cell<Option<Instant>>,
     connected_text: Vec<u16>,
     message: Cell<HWND>,
     allow: Cell<HWND>,
@@ -62,6 +67,7 @@ pub(super) fn show(
         session: identity.session,
         events,
         connected: Cell::new(false),
+        prompted: Cell::new(None),
         connected_text,
         message: Cell::new(null_mut()),
         allow: Cell::new(null_mut()),
@@ -142,6 +148,11 @@ pub(super) fn show(
         }
         ShowWindow(window, if ask { SW_SHOW } else { SW_SHOWNOACTIVATE });
         let shown = if ask {
+            if IsWindowVisible(state.allow.get()) == 0 || IsWindowVisible(state.deny.get()) == 0 {
+                DestroyWindow(window);
+                anyhow::bail!("the desktop consent controls are unavailable");
+            }
+            state.prompted.set(Some(Instant::now()));
             Ok(())
         } else {
             show_stop(window, &state)
@@ -213,6 +224,7 @@ unsafe fn show_stop(window: HWND, state: &Window) -> Result<()> {
             "the desktop Stop control is unavailable"
         );
     }
+    state.prompted.set(None);
     state.connected.set(true);
     state.events.try_send(Observation::Ready)?;
     Ok(())
@@ -264,22 +276,42 @@ unsafe extern "system" fn window_proc(
             } else {
                 0
             };
+            let prompt = state.prompted.get();
+            // Closing a pending window can mean shutdown or dismissal. It is
+            // not a Deny click. Closing the participant pipe fails closed.
+            if message == WM_CLOSE && !state.connected.get() {
+                DestroyWindow(window);
+                return 0;
+            }
+            if prompt.is_some()
+                && (message == WM_TIMER || command == DENY || command == ALLOW)
+                && (IsWindowVisible(window) == 0
+                    || IsWindowVisible(state.allow.get()) == 0
+                    || IsWindowVisible(state.deny.get()) == 0
+                    || IsIconic(window) != 0)
+            {
+                DestroyWindow(window);
+                return 0;
+            }
             let close = if desktop_changed {
                 Some(Observation::DesktopChanged)
-            } else if message == WM_CLOSE {
-                Some(if state.connected.get() {
-                    Observation::Stopped
-                } else {
-                    Observation::Declined
-                })
-            } else if command == STOP && state.connected.get() && lparam as HWND == state.stop.get()
+            } else if message == WM_TIMER
+                && wparam == DESKTOP_CHECK
+                && prompt.is_some_and(|shown| shown.elapsed() >= PROMPT_LIFETIME)
+            {
+                Some(Observation::TimedOut)
+            } else if state.connected.get()
+                && (message == WM_CLOSE || (command == STOP && lparam as HWND == state.stop.get()))
             {
                 Some(Observation::Stopped)
-            } else if command == DENY
-                && !state.connected.get()
-                && lparam as HWND == state.deny.get()
-            {
-                Some(Observation::Declined)
+            } else if command == DENY && prompt.is_some() && lparam as HWND == state.deny.get() {
+                // Recheck the active input desktop at the click, including
+                // a UAC switch between timer ticks.
+                if ordinary_desktop(state.session) {
+                    Some(Observation::Declined)
+                } else {
+                    Some(Observation::DesktopChanged)
+                }
             } else {
                 None
             };
@@ -288,8 +320,8 @@ unsafe extern "system" fn window_proc(
                 DestroyWindow(window);
                 return 0;
             }
-            if command == ALLOW && !state.connected.get() && lparam as HWND == state.allow.get() {
-                if show_stop(window, state).is_err() {
+            if command == ALLOW && prompt.is_some() && lparam as HWND == state.allow.get() {
+                if !ordinary_desktop(state.session) || show_stop(window, state).is_err() {
                     DestroyWindow(window);
                 }
                 return 0;

@@ -2,13 +2,14 @@
 //! the route. A browser can neither supply an endpoint grant nor report its outcome.
 use crate::auth::Principal;
 use crate::desktop_admission::{recheck, Request};
+use crate::desktop_audit::{self, AttemptKey, ResultOfObservation};
 use crate::{desktop_receipts, Shared};
 use axum::extract::ws::{Message, WebSocket};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use flyw8t_domain::desktop::{Attempt, Endpoint, State};
+use flyw8t_domain::desktop::{Attempt, ConsentFailure, Endpoint, Event, State};
 use flyw8t_protocol::desktop::{
     Binding, Capability, ConsentGrant, ConsentMode, DesktopEvent, DesktopInput, EndReason,
-    PhysicalDesktop, Technician, MAX_DESKTOP_FRAME,
+    PhysicalDesktop, Technician, CAP_DESKTOP_PROMPT_OUTCOME, MAX_DESKTOP_FRAME,
 };
 use flyw8t_protocol::ServerMsg;
 use serde_json::json;
@@ -165,6 +166,52 @@ impl Live {
             },
         )
     }
+    // Only the registry's stream for this authenticated agent and exact grant
+    // can reach this method. Neither browser messages nor relay timers qualify.
+    async fn consent_failed(&self, reason: ConsentFailure) -> &'static str {
+        let r = self.request;
+        if r.consent != ConsentMode::AskFirst
+            || !self.state.registry.has_capability(
+                r.device,
+                r.connection,
+                CAP_DESKTOP_PROMPT_OUTCOME,
+            )
+        {
+            return "unavailable";
+        }
+        if let Err(reason) = recheck(&self.state, &self.viewer, r, false).await {
+            return reason;
+        }
+        let key = AttemptKey {
+            organization_id: r.organization,
+            device_id: r.device,
+            attempt_id: self.binding.attempt_id,
+        };
+        let event = Event::ConsentFailed {
+            from: Endpoint {
+                organization_id: r.organization,
+                device_id: r.device,
+                connection_id: r.connection,
+            },
+            binding: self.binding,
+            reason,
+        };
+        let record = desktop_audit::observe(&self.state, key, event, Some(&self.viewer));
+        match timeout(IO, record).await {
+            Ok(Ok(ResultOfObservation::Applied(State::ConsentFailed(confirmed)))) => {
+                // Release this attempt before the browser can reconnect. The
+                // observer's cleanup also checks the attempt ID, so it cannot
+                // remove a replacement route or rewrite the terminal decision.
+                self.state.registry.remove_desktop(r.device, key.attempt_id);
+                match confirmed {
+                    ConsentFailure::Declined => "denied",
+                    ConsentFailure::TimedOut => "timeout",
+                }
+            }
+            _ => "start_unconfirmed",
+        }
+    }
+
     async fn relay(
         &self,
         ws: &mut WebSocket,
@@ -197,7 +244,7 @@ impl Live {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(self.start + ACTIVE) => return "reauthenticate",
-                _ = tokio::time::sleep_until(self.start + START), if !ready => return "timeout",
+                _ = tokio::time::sleep_until(self.start + START), if !ready => return "start_unconfirmed",
                 changed = proof.changed() => {
                     if changed.is_err() { return "unavailable" }
                 }
@@ -211,6 +258,17 @@ impl Live {
                     }
                 }
                 event = rx.recv() => {
+                    let failure = match event {
+                        Some(DesktopEvent::Declined) => Some(ConsentFailure::Declined),
+                        Some(DesktopEvent::Timeout) => Some(ConsentFailure::TimedOut),
+                        _ => None,
+                    };
+                    if let Some(reason) = failure {
+                        if ready || *proof.borrow() != State::AwaitingEndpoint {
+                            return "unavailable"
+                        }
+                        return self.consent_failed(reason).await
+                    }
                     let frame = match picture(event, proof).await {
                         Ok(bytes) => bytes,
                         Err(reason) => return reason,
@@ -252,10 +310,8 @@ async fn picture(
     proof: &mut watch::Receiver<State>,
 ) -> Result<Vec<u8>, &'static str> {
     let annex_b = match event {
-        Some(DesktopEvent::Declined) => return Err("denied"),
-        Some(DesktopEvent::Timeout) => return Err("timeout"),
-        Some(DesktopEvent::Unavailable) | None => return Err("unavailable"),
         Some(DesktopEvent::Frame { annex_b }) => annex_b,
+        _ => return Err("unavailable"),
     };
     // The endpoint writes the first picture before reporting that it was sent.
     // Do not forward it before the matching durable receipt.

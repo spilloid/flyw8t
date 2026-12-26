@@ -1,5 +1,7 @@
 # Acceptance tests
 
+For [desktop consent evidence](desktop-acceptance.md), verify each browser outcome against its own database receipt. Inject mismatched bindings, ambiguous old-agent events and attempted decisions on unattended or started sessions. A prompt expiry, participant denial, endpoint-confirmed end and lost observation must remain distinct. The MCP check rejects native IDs at both attended support calls.
+
 The reference [MCP read workflow](mcp.md#inspect-a-device-and-recent-work) exercises `device_list`, `device_detail`, `device_jobs` and `job_detail` through the executable. Compare with the database and enrolled fixture before and after disconnect. Verify a second job type, an unacknowledged dispatch, access refusal and zero extra jobs from reads.
 
 For the [MCP release gate](mcp-parity.md), build the adapter with the Linux runner in that guide and set the private disposable database URL. When running the wider ignored suite separately, also set `FLYW8T_TEST_MCP_BINARY` to the absolute path of the built adapter and `FLYW8T_TEST_SYNTHETIC_CAPTURE=1`. Verify the six discovery profiles, denial after scope changes, cross-organization refusal, receipt replay, observed verification, silence and browser revocation.

@@ -4,6 +4,8 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Device Activity distinguishes an explicit native desktop denial and a displayed prompt timeout when a capable agent confirms the event. Older ambiguous events and lost observation remain unknown.
+
 - MCP clients with scoped read access can inspect device status, latest inventory observations, recent jobs and individual outcome evidence with [three read tools](docs/mcp.md#inspect-a-device-and-recent-work).
 
 - Device MCP discovery now follows the credential's current permissions and local diagnostics opt-in. The [release check](docs/mcp-parity.md) compares production actions, typed schemas and executable PostgreSQL and browser evidence.

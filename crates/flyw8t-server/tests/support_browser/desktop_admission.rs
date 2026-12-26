@@ -12,7 +12,7 @@ use flyw8t_protocol::{
     desktop::{
         AppliedPolicy, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
         DesktopInput, DesktopStatus, EndReason, EndpointReport, CAP_CONSOLE_STATE,
-        CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
+        CAP_DESKTOP_LIVE, CAP_DESKTOP_PROMPT_OUTCOME, CAP_DESKTOP_RECEIPTS,
     },
     ServerMsg,
 };
@@ -560,6 +560,7 @@ impl Endpoint {
                     CAP_DESKTOP_LIVE.into(),
                     CAP_DESKTOP_RECEIPTS.into(),
                     CAP_CONSOLE_STATE.into(),
+                    CAP_DESKTOP_PROMPT_OUTCOME.into(),
                 ],
             })
             .await;
@@ -1062,9 +1063,13 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .await,
         Value::Null
     );
-    for (event, reason) in [
-        (DesktopEvent::Declined, "denied"),
-        (DesktopEvent::Timeout, "did not approve"),
+    for (event, reason, outcome) in [
+        (DesktopEvent::Declined, "denied", "consent_declined"),
+        (
+            DesktopEvent::Timeout,
+            "did not approve",
+            "consent_timed_out",
+        ),
     ] {
         press(&mut cdp, &tab, "#desktop-alpha-control").await;
         let grant = next_grant(&mut endpoint).await;
@@ -1080,6 +1085,25 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             })
             .await;
         cleared(&mut cdp, &tab, reason).await;
+        let audit: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT action, outcome, actor_type FROM audit_events
+             WHERE organization_id = $1 AND target_id = $2 AND detail->>'attempt_id' = $3
+               AND action LIKE 'device.native_desktop.%'",
+        )
+        .bind(org)
+        .bind(grant.device_id)
+        .bind(grant.binding.attempt_id.to_string())
+        .fetch_all(&server.state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            [(
+                format!("device.native_desktop.{outcome}"),
+                "denied".into(),
+                "device".into()
+            )]
+        );
     }
     for enabled in [true, false] {
         let mut revoke = None;

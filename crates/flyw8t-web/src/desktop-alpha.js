@@ -62,7 +62,8 @@
     ["endpoint_stopped", "The Windows agent ended this desktop session. Reconnect to request a new session."],
     ["reauthenticate", "Desktop authorization expired. Reauthenticate to request access again."],
     ["denied", "The person at the workstation denied this request."],
-    ["timeout", "The workstation did not approve this request before it expired."],
+    ["timeout", "The workstation did not approve this request before the prompt timed out."],
+    ["start_unconfirmed", "Flyw8t could not confirm whether the desktop started. Check Device Activity before reconnecting."],
     ["unavailable", "The Windows session or approval prompt is unavailable."],
     ["local_stop", "The person at the workstation stopped the session."],
     ["session_changed", "The Windows session changed. Connect again to check the current session."],
@@ -256,9 +257,7 @@
       const message = JSON.parse(data);
       if (message.type === "ended") {
         needsReauthentication = message.reason === "reauthenticate";
-        const text = message.reason === "timeout" && active.approval === false
-          ? "The workstation could not display the connection notice in time."
-          : endMessages.get(message.reason);
+        const text = endMessages.get(message.reason);
         finish(active, "closed", text ?? "The desktop session ended.");
         return;
       }
@@ -268,9 +267,7 @@
         setStatus("waiting", active.approval
           ? "Waiting for approval at the workstation…"
           : "Waiting for the workstation to display the connection notice…");
-        armTimeout(active, 120000, active.approval
-          ? "The workstation did not approve this request before it expired."
-          : "The workstation could not display the connection notice in time.");
+        armTimeout(active, 120000, endMessages.get("start_unconfirmed"));
         return;
       }
       if (message.type !== "ready" || active.ready || message.control !== active.requestedControl) {

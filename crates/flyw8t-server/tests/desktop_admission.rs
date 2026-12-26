@@ -4,12 +4,12 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use common::{ceremony_challenge, enrolled, start_fresh, wait_for, Browser, Response, TestServer};
-use flyw8t_domain::desktop::State;
+use flyw8t_domain::desktop::{ConsentFailure, State};
 use flyw8t_protocol::{
     desktop::{
         AppliedPolicy, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
         DesktopInput, DesktopStatus, EndReason, EndpointReport, CAP_CONSOLE_STATE,
-        CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS,
+        CAP_DESKTOP_LIVE, CAP_DESKTOP_PROMPT_OUTCOME, CAP_DESKTOP_RECEIPTS,
     },
     ServerMsg,
 };
@@ -170,7 +170,11 @@ fn register(server: &TestServer, device: Uuid) -> (Uuid, mpsc::Receiver<ServerMs
     register_with(
         server,
         device,
-        vec![CAP_DESKTOP_RECEIPTS.into(), CAP_DESKTOP_LIVE.into()],
+        vec![
+            CAP_DESKTOP_RECEIPTS.into(),
+            CAP_DESKTOP_LIVE.into(),
+            CAP_DESKTOP_PROMPT_OUTCOME.into(),
+        ],
     )
 }
 
@@ -572,6 +576,14 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(denied.policy.mode, ConsentMode::AskFirst);
     assert_eq!(denied.binding.capability, Capability::ViewScreen);
     assert_eq!(denied.binding.desktop_incarnation, target);
+    let mut forged = denied.binding;
+    forged.peer_sha256 = [0; 32];
+    for (conn, binding) in [(connection, forged), (Uuid::new_v4(), denied.binding)] {
+        assert!(!server
+            .state
+            .registry
+            .desktop_event(device, conn, binding, DesktopEvent::Timeout,));
+    }
     assert!(server.state.registry.desktop_event(
         device,
         connection,
@@ -582,7 +594,8 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "denied");
     expect_closed(&mut socket).await;
-    wait_state(&server, denied, State::OutcomeUnknown).await;
+    let declined = State::ConsentFailed(ConsentFailure::Declined);
+    wait_state(&server, denied, declined).await;
     if let Ok(mut replay) = connect(&server, &stale, &path).await {
         send(&mut replay, opening).await;
         expect_closed(&mut replay).await;
@@ -713,7 +726,7 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         DesktopEvent::Declined
     ));
     assert_eq!(message(&mut fallback).await["reason"], "denied");
-    wait_state(&server, fallback_grant, State::OutcomeUnknown).await;
+    wait_state(&server, fallback_grant, declined).await;
     let stale = admit(
         &server,
         &admin,
@@ -807,7 +820,36 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
     let ended = message(&mut attended).await;
     assert_eq!(ended["type"], "ended");
     assert_eq!(ended["reason"], "timeout");
-    wait_state(&server, attended_grant, State::OutcomeUnknown).await;
+    wait_state(
+        &server,
+        attended_grant,
+        State::ConsentFailed(ConsentFailure::TimedOut),
+    )
+    .await;
+    let activity = admin
+        .get(&server, &format!("/devices/{device}/activity"))
+        .await;
+    assert_eq!(activity.status, StatusCode::OK);
+    assert!(activity
+        .body
+        .contains("Native desktop request declined at the workstation"));
+    assert!(activity
+        .body
+        .contains("Native desktop approval prompt timed out"));
+
+    // A notice is not a request for consent. Ignore false consent evidence.
+    let invalid = unattended_control(&server, &admin, &path, second_target).await;
+    let (mut notice, notice_grant) =
+        open_ticket(&server, &admin, &path, true, &mut agent, invalid).await;
+    assert_eq!(notice_grant.policy.mode, ConsentMode::NotifyWithStop);
+    assert!(server.state.registry.desktop_event(
+        device,
+        connection,
+        notice_grant.binding,
+        DesktopEvent::Declined,
+    ));
+    assert_eq!(message(&mut notice).await["reason"], "unavailable");
+    wait_state(&server, notice_grant, State::OutcomeUnknown).await;
 
     let ticket = unattended_control(&server, &admin, &path, second_target).await;
     let (mut control, unattended_grant) =
@@ -860,6 +902,37 @@ async fn enrolled_desktop_admission_binds_scope_passkey_target_and_one_time_sock
         .await
         .unwrap();
     assert_eq!(invitations, 0);
+
+    // The parity job supplies the built executable. A native attempt ID
+    // cannot become an attended invitation or reveal a participant decision.
+    if let Some(binary) = std::env::var_os("FLYW8T_TEST_MCP_BINARY") {
+        let mut mcp = common::mcp::Mcp::start_screenshot(binary, &server).await;
+        for attempt in [denied, attended_grant, notice_grant, unattended_grant] {
+            let id = attempt.binding.attempt_id;
+            for (name, args) in [
+                ("support_session_status", json!({"session_id":id})),
+                (
+                    "support_screenshot",
+                    json!({"session_id":id,"request_id":Uuid::new_v4()}),
+                ),
+            ] {
+                let response = mcp
+                    .call("tools/call", json!({"name":name,"arguments":args}))
+                    .await;
+                assert_eq!(response["isError"], true);
+                assert!(response["structuredContent"].is_null());
+                let blocks = response["content"].as_array().unwrap();
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0]["type"], "text");
+                assert_eq!(
+                    blocks[0]["text"],
+                    "The session or API route is unavailable to this technician."
+                );
+            }
+        }
+        mcp.stop().await;
+        println!("MCP rejected all native desktop receipt IDs");
+    }
     server.stop().await;
 }
 
@@ -890,6 +963,24 @@ async fn live_desktop_distinguishes_endpoint_failures_and_verification_timeout()
             console: None,
         },
     ));
+
+    // A browser cannot manufacture an endpoint timeout.
+    let (mut browser, forged) = open(&server, &admin, &path, target, true, &mut agent).await;
+    send(&mut browser, json!({"type": "timeout"})).await;
+    assert_eq!(message(&mut browser).await["reason"], "closed");
+    wait_state(&server, forged, State::OutcomeUnknown).await;
+
+    // A late decision cannot replace an established session's end receipt.
+    let (mut active, started) = open(&server, &admin, &path, target, true, &mut agent).await;
+    confirmed_frame(&server, &mut active, started, connection).await;
+    assert!(server.state.registry.desktop_event(
+        device,
+        connection,
+        started.binding,
+        DesktopEvent::Timeout,
+    ));
+    assert_eq!(message(&mut active).await["reason"], "unavailable");
+    receipt_end(&server, started, connection, EndReason::Revoked).await;
 
     for (reason, browser_reason) in [
         (EndReason::TransportLost, "transport_lost"),
@@ -925,6 +1016,35 @@ async fn live_desktop_distinguishes_endpoint_failures_and_verification_timeout()
     receipt_end(&server, grant, connection, EndReason::Revoked).await;
     expect_closed(&mut socket).await;
     assert_eq!(server.state.registry.current_conn(device), Some(connection));
+
+    // Legacy agents also emitted Declined on close and Timeout before a prompt appeared.
+    let (legacy, mut agent) = register_with(
+        &server,
+        device,
+        vec![CAP_DESKTOP_RECEIPTS.into(), CAP_DESKTOP_LIVE.into()],
+    );
+    assert!(server.state.registry.apply_desktop_status(
+        device,
+        legacy,
+        DesktopStatus {
+            policy: AppliedPolicy {
+                revision: 0,
+                mode: ConsentMode::AskFirst,
+            },
+            opted_in: false,
+            targets: vec![target],
+            console: None,
+        },
+    ));
+    for event in [DesktopEvent::Declined, DesktopEvent::Timeout] {
+        let (mut socket, grant) = open(&server, &admin, &path, target, true, &mut agent).await;
+        assert!(server
+            .state
+            .registry
+            .desktop_event(device, legacy, grant.binding, event,));
+        assert_eq!(message(&mut socket).await["reason"], "unavailable");
+        wait_state(&server, grant, State::OutcomeUnknown).await;
+    }
     server.stop().await;
 }
 

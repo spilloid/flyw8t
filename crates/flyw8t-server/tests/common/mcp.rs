@@ -13,6 +13,39 @@ pub struct Mcp {
 }
 
 impl Mcp {
+    pub async fn start_screenshot(binary: OsString, server: &TestServer) -> Self {
+        let admin = server.admin_sudo().await;
+        let reveal = admin
+            .post(
+                server,
+                "/admin/tokens",
+                &[
+                    ("name", "Support assistant"),
+                    ("scope", "support:screenshot"),
+                    ("ttl_days", "1"),
+                ],
+            )
+            .await;
+        assert_eq!(
+            reveal.status.as_u16(),
+            200,
+            "could not issue fixture credential"
+        );
+        let token = super::extract(&reveal.body, r"(fw8_[A-Za-z0-9_-]{43})")
+            .expect("new fixture credential");
+        let mut client = Self::start(binary, server, token, false);
+        client.initialize().await;
+        let list = client.call("tools/list", json!({})).await;
+        for name in ["support_screenshot", "support_session_status"] {
+            assert!(list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name));
+        }
+        client
+    }
+
     pub fn start(binary: OsString, server: &TestServer, token: String, diagnostics: bool) -> Self {
         let mut child = Command::new(binary)
             .env("FLYW8T_SERVER_URL", server.url())

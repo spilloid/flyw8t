@@ -131,6 +131,7 @@ enum Observation {
     Released,
     Ready,
     Declined,
+    TimedOut,
     Stopped,
     DesktopChanged,
 }
@@ -294,7 +295,7 @@ async fn serve(
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(LocalUiEvent::Ended(EndReason::Revoked)),
-        _ = time::sleep_until(deadline) => return Ok(LocalUiEvent::TimedOut),
+        _ = time::sleep_until(deadline) => return Ok(LocalUiEvent::Ended(EndReason::WorkerExited)),
         result = time::timeout(PIPE_TIMEOUT, pipe.connect()) => result??,
     }
     verify_pipe_client(&pipe, &child, &console.identity)?;
@@ -308,7 +309,8 @@ async fn serve(
         tokio::select! {
             biased;
             _=cancel.cancelled()=>break LocalUiEvent::Ended(EndReason::Revoked),
-            _=time::sleep_until(deadline),if !ready=>break LocalUiEvent::TimedOut,
+            // A service deadline cannot prove that a participant saw a prompt.
+            _=time::sleep_until(deadline),if !ready=>break LocalUiEvent::Ended(EndReason::WorkerExited),
             _=timer.tick()=>{
                 if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
                 if link.lease.lock().unwrap().elapsed()>Duration::from_secs(4){break LocalUiEvent::Ended(EndReason::TransportLost)}
@@ -321,7 +323,8 @@ async fn serve(
                 Observation::Frame(bytes) if active && console.is_current()=>{
                     if events.try_send(LocalUiEvent::Frame(bytes)).is_err(){break LocalUiEvent::Ended(EndReason::TransportLost)}
                 }
-                Observation::Declined if !ready && offer.mode==ConsentMode::AskFirst=>break LocalUiEvent::Declined,
+                Observation::Declined if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::Declined,
+                Observation::TimedOut if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::TimedOut,
                 Observation::Stopped if ready=>break LocalUiEvent::Ended(EndReason::LocalStop),
                 Observation::DesktopChanged=>break LocalUiEvent::Ended(EndReason::DesktopChanged),
                 _=>break LocalUiEvent::Ended(EndReason::WorkerExited),
