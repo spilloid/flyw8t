@@ -332,21 +332,34 @@ pub(crate) async fn association(State(state): State<Shared>) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-async fn page(state: &Shared, join: bool) -> Response {
+async fn page(state: &Shared, headers: &HeaderMap, join: bool) -> Response {
     if !state.config.is_alpha {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // Presentation only. Never use a browser hint to authorize or redeem.
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let apple_mobile = ["iPhone", "iPad", "iPod"]
+        .iter()
+        .any(|device| ua.contains(*device))
+        || (ua.contains("Macintosh") && ua.contains("Mobile/"));
+    let available = !apple_mobile && release().await.is_some();
     (
-        [(header::REFERRER_POLICY, "no-referrer")],
-        Html(flyw8t_web::mobile_page(join, release().await.is_some())),
+        [
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::VARY, "User-Agent"),
+        ],
+        Html(flyw8t_web::mobile_page(join, available, apple_mobile)),
     )
         .into_response()
 }
-pub(crate) async fn setup(State(state): State<Shared>) -> Response {
-    page(&state, false).await
+pub(crate) async fn setup(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    page(&state, &headers, false).await
 }
-pub(crate) async fn landing(State(state): State<Shared>) -> Response {
-    page(&state, true).await
+pub(crate) async fn landing(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    page(&state, &headers, true).await
 }
 
 pub(crate) async fn qr(State(state): State<Shared>) -> AppResult<Response> {

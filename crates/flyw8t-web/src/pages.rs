@@ -3343,9 +3343,9 @@ pub fn support_list_page(
         view! {
             <section class="card phone-setup">
                 <h2>"Share a phone screen"</h2>
-                <p>"View only, for up to 2 hours. Either person can stop. Stay on your call for audio."</p>
-                <p><a href="/mobile">"Android setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download setup QR"</a>
-                    <span class="muted">" · Setup works ahead of time. Create the invitation during the call."</span>
+                <p>"Android only for now. The iPhone app is unavailable. View only, for up to 2 hours. Stay on your call for audio."</p>
+                <p><a href="/mobile">"Android setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download Android setup QR"</a>
+                    <span class="muted">" · This QR only helps install the app. Create a separate invitation during the call."</span>
                 </p>
                 <form id="mobile-create" method="post" action="/support" class="inline-form">
                     <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
@@ -3437,8 +3437,8 @@ pub fn support_session_page_with_invite(
                 <section id="mobile-invite" class="card">
                     {qr}
                     <div>
-                        <h2>"Join with the phone camera or a link"</h2>
-                        <p>"Keep this page open. Ask them to scan the QR, or text the link directly to their phone."</p>
+                        <h2>"Scan to join on Android"</h2>
+                        <p>"Keep this page open. Scan with the Android camera or text the link. In Flywat Support, tap Review request. Sharing from an iPhone is unavailable."</p>
                         <label>"Single-use invitation link"
                             <input type="text" readonly=true autocomplete="off" spellcheck="false" id="mobile-link" value=i.link/>
                         </label>
@@ -3592,7 +3592,29 @@ fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -
 
 /// Both pages are inert. Only the app reads an invitation fragment, and no
 /// link on this page includes it. Previewing or installing cannot redeem it.
-pub fn mobile_page(join: bool, apk_available: bool) -> String {
+pub fn mobile_page(join: bool, apk_available: bool, apple_mobile: bool) -> String {
+    if apple_mobile {
+        let purpose = if join { "Phone invitation" } else { "Phone setup" };
+        return participant_shell(
+            purpose,
+            false,
+            view! {
+                <div class="phone-install">
+                    <p class="muted">"Flywat alpha · "{purpose}</p>
+                    <h1>"Screen sharing isn’t available on iPhone or iPad yet"</h1>
+                    <p>"Nothing is being shared. Flywat needs an iOS app to show your screen while you switch apps. This pilot currently supports Android."</p>
+                    {if join {
+                        view! {
+                            <p class="phone-reopen">"Opening this page didn’t use the invitation. To share an Android screen, scan the invitation with that phone or tap the original link there before it expires."</p>
+                        }.into_any()
+                    } else {
+                        view! { <p>"This QR is for setup only. There’s nothing to install on this device."</p> }.into_any()
+                    }}
+                    <p>"If you need help with this device, stay on the call and talk through the steps together."</p>
+                </div>
+            },
+        );
+    }
     let title = if join {
         "Join a phone session"
     } else {
@@ -3608,9 +3630,9 @@ pub fn mobile_page(join: bool, apk_available: bool) -> String {
     };
     let reopen = join.then(|| view! {
         <section class="phone-reopen">
-            <h2>"Already installed?"</h2>
-            <p>"Tap the original link again in your message, or scan the invitation again with your camera."</p>
-            <p>"If you land here again, open Flywat Support, enter the 9-digit join code from your technician and tap Review request."</p>
+            <h2>"Open Flywat Support on Android"</h2>
+            <p>"Enter the 9-digit join code from your technician and tap Review request. Or reopen the original invitation in your message or camera."</p>
+            <p>"Opening this page didn’t use the invitation."</p>
         </section>
     });
     participant_shell(
@@ -3622,7 +3644,21 @@ pub fn mobile_page(join: bool, apk_available: bool) -> String {
                 <h1>{title}</h1>
                 <p>"Installing or opening this page shares nothing. You choose when to start and can stop at any time."</p>
                 {reopen}
-                {download}
+                {if join {
+                    view! {
+                        <details>
+                            <summary>"Need to install Flywat Support on Android?"</summary>
+                            {download}
+                            <p>"After installing, reopen the original invitation or use your join code."</p>
+                        </details>
+                    }.into_any()
+                } else {
+                    view! {
+                        <p>"This QR is for setup only. Ask for a new invitation during your call."</p>
+                        {download}
+                    }.into_any()
+                }}
+                <p class="muted">"The iPhone app is unavailable in this pilot."</p>
                 <h2>"When you’re on the call"</h2>
                 <ol class="steps">
                     <li>"Tap the fresh invitation link or scan its QR code. Tap Review request in Flywat Support."</li>
@@ -3630,7 +3666,7 @@ pub fn mobile_page(join: bool, apk_available: bool) -> String {
                     <li>"Tap Share screen. To show more than one app, choose Entire screen if offered. Confirm in Android."</li>
                     <li>"Compare the 6-digit security code aloud. Stop if the codes differ."</li>
                 </ol>
-                <p><strong>"To end sharing, tap Stop in the app or the sharing notification."</strong></p>
+                <p><strong>"Tap Stop in the app or sharing notification before locking your phone. Locking alone may leave sharing active."</strong></p>
                 <p>"Only your screen is shared, for up to 2 hours. Protected screens may look blank. If the devices can’t connect across networks, stop and stay on your call."</p>
             </div>
         },
@@ -5121,7 +5157,14 @@ mod tests {
     fn mobile_install_and_reopen_pages_are_inert() {
         for join in [true, false] {
             for available in [true, false] {
-                let html = mobile_page(join, available);
+                let apple = mobile_page(join, available, true);
+                assert!(apple.contains("iPhone or iPad"));
+                assert_eq!(apple.contains("didn’t use the invitation"), join);
+                for unexpected in ["android.apk", "<a ", "<form", "<script", "/api/"] {
+                    assert!(!apple.contains(unexpected));
+                }
+                let html = mobile_page(join, available, false);
+                assert_eq!(html.contains("Need to install"), join);
                 assert_eq!(html.contains("/mobile/android.apk"), available);
                 assert_eq!(html.contains("9-digit join code"), join);
                 assert!(!html.contains("<form"));

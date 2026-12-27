@@ -61,6 +61,25 @@ async fn phone(server: &TestServer, token: &str) -> Option<Ws> {
 async fn mobile_single_use_isolation_consent_and_timeout() {
     let (server, admin, org) = pilot().await;
     let inv = issue(&server, &admin, org).await;
+    for path in ["/mobile", "/mobile/join"] {
+        let response = server
+            .request(
+                Request::get(path)
+                    .header(
+                        header::USER_AGENT,
+                        "Mozilla/5.0 (iPhone; CPU iPhone OS 26_6) Mobile/15E148",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        assert!(response.body.contains("iPhone or iPad"));
+        assert!(!response.body.contains("android.apk"));
+        assert!(!response.body.contains("<script"));
+    }
+    assert_eq!(db_state(&server, inv.session).await, "waiting");
     let mut tech = ws(
         &server,
         &format!("/api/support/{}/ws", inv.session),
