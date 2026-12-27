@@ -27,17 +27,15 @@ For a private CA, give agents the CA certificate at enrollment (`--ca-cert ca.pe
 
 ### Attended screen sharing across networks
 
-HTTPS and the tunnel carry the support page and WebSocket signaling. The browsers
-make a separate WebRTC media connection. To use a relay, run a TURN service
-reachable by both browsers and set `FLYW8T_ICE_SERVERS` in `deploy/compose/.env`.
-An example with STUN, TURN over UDP, and TURN over TLS appears in
-[`.env.example`](../deploy/compose/.env.example). Configure the relay to listen on
-the protocols and ports you advertise. Recreate the server after changing the value.
+HTTPS carries the support page and signaling. Screens travel over a separate
+WebRTC connection. For different networks, follow [the TURN installation and
+validation guide](turn.md). The server can issue temporary credentials using
+self-hosted coturn or Cloudflare Realtime. Normal ICE prefers direct media
+and can use the relay when a direct path is unavailable.
 
-Both participants receive the configured ICE URLs and relay client credentials.
-Use credentials intended for relay clients. Keep the TURN shared secret that
-mints client credentials on the issuing service. This setting supplies one
-static list to participants, so expiring client credentials require rotation.
+The legacy static list in [the Compose example](../deploy/compose/.env.example)
+is sent to clients. Keep signing secrets and provider tokens out of it.
+Use STUN-only entries or an empty list with a dynamic provider.
 
 ### The published image
 
@@ -67,7 +65,8 @@ Everything else is the console and may sit behind the proxy. Keep `/metrics` off
 | `FLYW8T_PUBLIC_URL` | yes | — | URL technicians and agents use; `https://` unless loopback. Use a **host name**, not an IP address (`http://localhost:8080` locally): browsers refuse passkeys for an IP address, and sudo mode (field definitions, users, API tokens) needs one. It must also be the address people actually open, since passkeys are bound to it |
 | `FLYW8T_ENVIRONMENT` | no | (none) | Set to `alpha` to show an ALPHA marker at sign-in and in the console header |
 | `FLYW8T_BIND` | no | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | listen address |
-| `FLYW8T_ICE_SERVERS` | no | `[]` | JSON array of STUN/TURN servers sent to the browsers for attended screen sharing. An empty array uses local ICE candidates. |
+| `FLYW8T_ICE_SERVERS` | no | `[]` | JSON array of STUN/TURN servers sent to the browsers for attended screen sharing. With a provider, use STUN-only entries or an empty list. |
+| `FLYW8T_TURN_PROVIDER` | no | `none` | `coturn` or `cloudflare` for temporary relay credentials. See [provider variables](turn.md). |
 | `FLYW8T_TLS_CERT`, `FLYW8T_TLS_KEY` | together | — | PEM chain and key for native TLS |
 | `FLYW8T_BOOTSTRAP_ADMIN_EMAIL`, `…_PASSWORD` | together | — | first administrator, created only while no users exist; password ≥ 12 characters |
 | `FLYW8T_REQUIRE_MFA` | no | `true` | every console user sets up two-step verification (TOTP) before reaching the console; `false` makes it optional per user |

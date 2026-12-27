@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 pub(crate) mod mobile;
 pub(crate) mod screenshot;
+pub mod turn;
 
 const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 const PEER_BUFFER: usize = 64;
@@ -1298,12 +1299,8 @@ pub async fn session_page(
 ) -> Response {
     match visible_session(&state, &p, id).await {
         Ok(row) => {
-            let ice = if row.mobile {
-                mobile::ice(&state)
-            } else {
-                state.config.ice_servers.clone()
-            };
             let view = session_view(row, p.user_id, OffsetDateTime::now_utc());
+            let ice = turn::viewer(&state, &view).await;
             with_csp(
                 Html(flyw8t_web::support_session_page(
                     &crate::web::ctx(&p, None),
@@ -1553,13 +1550,12 @@ async fn consent_page(state: &Shared, headers: &HeaderMap) -> Response {
         state: st.as_str(),
         state_label: st.label(),
     };
-    let mut resp = with_csp(
-        Html(flyw8t_web::support_consent_page(
-            view,
-            &state.config.ice_servers,
-        ))
-        .into_response(),
-    );
+    let ice = if view.control || st.is_terminal() {
+        "[]".to_string()
+    } else {
+        turn::participant(state, id, false).await
+    };
+    let mut resp = with_csp(Html(flyw8t_web::support_consent_page(view, &ice)).into_response());
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp

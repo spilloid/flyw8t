@@ -13,8 +13,7 @@ pub(super) enum Invitation {
 }
 
 pub(super) fn ice(state: &Shared) -> String {
-    std::env::var("FLYW8T_MOBILE_ICE_SERVERS")
-        .ok()
+    state.config.mobile_ice_servers.clone()
         .filter(|s| serde_json::from_str::<Vec<Value>>(s).is_ok())
         .unwrap_or_else(|| state.config.ice_servers.clone())
 }
@@ -93,11 +92,13 @@ pub(super) async fn issue(state: &Shared, p: &Principal, form: &Form) -> AppResu
         entry_url: format!("{}/join", state.config.public_url),
         minutes: state.config.support_invite_ttl.as_secs() / 60,
     };
+    let view = session_view(row, p.user_id, OffsetDateTime::now_utc());
+    let ice = turn::viewer(state, &view).await;
     Ok(with_csp(
         Html(flyw8t_web::support_session_page_with_invite(
             &crate::web::ctx(p, None),
-            session_view(row, p.user_id, OffsetDateTime::now_utc()),
-            &ice(state),
+            view,
+            &ice,
             Some(invitation),
         ))
         .into_response(),
@@ -174,8 +175,9 @@ pub(super) async fn credentials(state: &Shared, id: Uuid, token: String, browser
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if browser {
+        let ice = turn::participant(state, id, true).await;
         let html = flyw8t_web::join_review(
-            id, &ice(state), &format!("{name} ({email})"), &org, &state.config.public_url,
+            id, &ice, &format!("{name} ({email})"), &org, &state.config.public_url,
         );
         let cookie = format!("{JOIN_COOKIE}={token}; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Strict");
         return with_csp((
@@ -183,8 +185,9 @@ pub(super) async fn credentials(state: &Shared, id: Uuid, token: String, browser
             Html(html),
         ).into_response());
     }
+    let ice = turn::native(state, id).await;
     Json(json!({"session":id,"token":token,"technician":format!("{name} ({email})"),
-        "organization":org,"ice_servers":serde_json::from_str::<Vec<Value>>(&ice(state)).unwrap_or_default()})).into_response()
+        "organization":org,"ice_servers":ice})).into_response()
 }
 
 pub(crate) async fn socket(

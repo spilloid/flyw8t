@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub use flyw8t_web::model::FamilyLink;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Optional OIDC identity provider; local break-glass sign-in stays available.
     pub oidc: Option<crate::oidc::OidcConfig>,
@@ -38,6 +38,9 @@ pub struct Config {
     /// WebRTC ICE servers for attended support, as a JSON array of RTCIceServer objects.
     /// Empty by default: LAN only, and no third party is contacted.
     pub ice_servers: String,
+    /// Optional, startup-validated relay provider. Disabled by default.
+    pub turn: crate::support::turn::TurnConfig,
+    pub mobile_ice_servers: Option<String>,
     pub session_ttl: Duration,
     /// Every console user must set up a second factor before reaching the console.
     pub require_mfa: bool,
@@ -62,8 +65,18 @@ pub struct Config {
     pub approved_agent_release: Option<crate::agent_update_release::ApprovedRelease>,
 }
 
+// Configuration can contain provider keys, ICE credentials and database URLs.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("is_alpha", &self.is_alpha)
+            .finish_non_exhaustive()
+    }
+}
+
 /// `host`, `host:port` or `[v6]:port`, with no user name: what may follow `https://` in a family link.
-fn authority_ok(authority: &str) -> bool {
+pub(crate) fn authority_ok(authority: &str) -> bool {
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let Some((v6, after)) = rest.split_once(']') else {
             return false;
@@ -202,6 +215,8 @@ impl Config {
                 std::env::var_os("FLYW8T_DESKTOP_GRANT_KEYPAIR"),
             )?,
             bootstrap_admin,
+            turn: crate::support::turn::TurnConfig::from_settings(var)?,
+            mobile_ice_servers: var("FLYW8T_MOBILE_ICE_SERVERS"),
             ice_servers: var("FLYW8T_ICE_SERVERS").unwrap_or_else(|| "[]".into()),
             helper_path: var("FLYW8T_HELPER_PATH").map(PathBuf::from),
             field_key: match var("FLYW8T_FIELD_KEY") {
@@ -277,6 +292,8 @@ impl Config {
             redelivery_after: Duration::from_secs(60),
             support_invite_ttl: Duration::from_secs(10 * 60),
             ice_servers: "[]".into(),
+            mobile_ice_servers: None,
+            turn: Default::default(),
             session_ttl: Duration::from_secs(12 * 60 * 60),
             require_mfa: true,
             helper_path: None,
@@ -304,6 +321,10 @@ impl Config {
             ice.is_array(),
             "FLYW8T_ICE_SERVERS must be a JSON array of RTCIceServer objects"
         );
+        self.turn.validate(self.is_alpha, &self.ice_servers)?;
+        if let Some(mobile) = self.mobile_ice_servers.as_deref() {
+            self.turn.validate(self.is_alpha, mobile)?;
+        }
         let (scheme, rest) = self
             .public_url
             .split_once("://")

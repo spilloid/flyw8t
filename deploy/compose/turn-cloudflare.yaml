@@ -1,0 +1,6 @@
+# Optional override only. Supply an absolute path to a private environment
+# file provisioned outside the checkout from ../turn-cloudflare.env.example.
+services:
+  server:
+    env_file:
+      - "${FLYW8T_TURN_ENV_FILE:?Set the private environment file path}"

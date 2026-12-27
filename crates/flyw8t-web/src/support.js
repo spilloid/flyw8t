@@ -80,7 +80,17 @@
   const browserJoin = mobile && role === 'participant';
   const noPicker = role === 'participant' && !control && typeof navigator.mediaDevices?.getDisplayMedia !== 'function';
   const sessionId = root.dataset.session || '';
-  const ice = JSON.parse(root.dataset.ice || '[]');
+  // Normal ICE gathers direct and relay candidates in the same negotiation.
+  // Only the server can select the pilot's relay-only configuration.
+  const config = JSON.parse(root.dataset.ice || '[]');
+  const relayOnly = config?.iceTransportPolicy === 'relay';
+  const ice = relayOnly ? config.iceServers : config;
+  const hasTurn = Array.isArray(ice) && ice.some(server =>
+    [server?.urls].flat().some(url => typeof url === 'string' && /^turns?:/i.test(url)));
+  if (mobile) {
+    delete root.dataset.ice;
+    root.dataset.icePolicy = relayOnly ? 'relay' : 'all';
+  }
   const $ = (id) => document.getElementById(id);
   const setText = (id, text) => { const el = $(id); if (el && el.textContent !== text) el.textContent = text; };
   const show = (id, on) => { const el = $(id); if (el) el.hidden = !on; };
@@ -113,12 +123,58 @@
   let routeTransport = null;
   let routeGeneration = 0;
   let routeTimer;
+  let lastRoute = 'Unavailable';
+  let relayGathered = false;
+  let turnError = false;
+  let heartbeatSeen = false;
 
-  // Use elapsed time even if the system clock changes. Wall time catches a
-  // suspended browser on systems whose monotonic clock pauses during sleep.
-  const started = mobile ? performance.now() : 0;
-  const wall = Date.now();
-  const elapsed = () => Math.max(performance.now() - started, Date.now() - wall);
+  // Only fixed categories and elapsed time may appear in diagnostics. ICE
+  // events and exceptions can contain addresses, usernames and secret URLs.
+  function failureDetails(reason) {
+    const mode = relayOnly ? 'Relay only' : 'Automatic';
+    const relay = relayGathered ? 'TURN candidate gathered'
+      : turnError ? 'TURN request failed' : hasTurn ? 'No TURN candidate seen' : 'TURN not configured';
+    const heartbeat = heartbeatSeen
+      ? 'Last server heartbeat ' + Math.floor((elapsed() - lastHeartbeat) / 1000) + 's ago'
+      : 'No server heartbeat received';
+    root.dataset.failure = reason;
+    return [mode, relay, 'Last route ' + lastRoute, heartbeat].join(' · ');
+  }
+
+  function failed(reason, label) {
+    endHere('connection_failed', label, reason);
+  }
+
+  function transportLost(conn) {
+    const iceState = conn.iceConnectionState;
+    if (iceState === 'failed') {
+      failed('ice-failed', 'ICE could not find a working network route. Sharing stopped.');
+    } else if (iceState === 'disconnected') {
+      failed('ice-disconnected', 'The ICE network route was interrupted. Sharing stopped.');
+    } else if (mediaTransport()?.state === 'failed') {
+      failed('dtls-failed', 'The secure connection failed during DTLS. Sharing stopped.');
+    } else {
+      failed('transport-lost', 'The screen connection was lost. Sharing stopped.');
+    }
+  }
+
+  // Use monotonic progress plus suspend gaps on platforms whose performance
+  // clock pauses during sleep. Count a forward jump once. A later wall-clock
+  // correction must never lengthen a heartbeat window or sharing deadline.
+  let previousTick = mobile ? performance.now() : 0;
+  let previousWall = Date.now();
+  let duration = 0;
+  const elapsed = () => {
+    const tick = performance.now();
+    const wall = Date.now();
+    const delta = Math.max(0, tick - previousTick);
+    const gap = wall - previousWall - delta;
+    previousTick = tick;
+    previousWall = wall;
+    // Avoid accumulating ordinary timer rounding on every sample.
+    duration += delta + (gap > 100 ? gap : 0);
+    return duration;
+  };
   let lastHeartbeat = 0;
   const phoneLimitMs = 7200 * 1000;
   let phoneDeadline = Infinity;
@@ -155,7 +211,7 @@
       return false;
     }
     if (now - lastHeartbeat >= 15000) {
-      endHere('connection_failed', 'The server stopped responding. Sharing stopped. Create a new invitation to try again.');
+      failed('heartbeat-timeout', 'No server heartbeat for 15 seconds. Sharing stopped. Create a new invitation to try again.');
       return false;
     }
     if (Number.isFinite(phoneDeadline)) {
@@ -209,9 +265,12 @@
   const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
   const sha256 = async (data) => hex(await crypto.subtle.digest('SHA-256',
     typeof data === 'string' ? new TextEncoder().encode(data) : data));
-  const certReady = RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' })
-    .then((c) => { cert = c; return c; });
+  const certReady = Promise.resolve()
+    .then(() => RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' }))
+    .then((c) => { cert = c; return c; })
+    .catch(() => failed('certificate-local', 'This browser could not create a secure connection certificate.'));
   const localFingerprint = () => {
+    if (mobile && !cert?.getFingerprints) return '';
     const f = cert.getFingerprints().find((x) => x.algorithm === 'sha-256');
     return f ? f.value.replace(/:/g, '').toLowerCase() : '';
   };
@@ -317,10 +376,10 @@
     }
   }
 
-  function finish(state, label) {
-    stopMedia();
+  function finish(state, label, reason) {
     if (ended) return;
     ended = true;
+    stopMedia();
     if (mobile) {
       clearInterval(phoneTimer);
       clearTimeout(expiryTimer);
@@ -341,13 +400,18 @@
     show('sas-box', false);
     show('viewer', false);
     show('helper-box', false);
-    setText('peer', '');
+    if (mobile && (reason || state === 'connection_failed')) {
+      setText('peer', failureDetails(reason || 'server-failure'));
+      show('peer', true);
+    } else {
+      setText('peer', '');
+    }
   }
 
   // End from this page: stop locally first, then tell the server if it can still hear us.
-  function endHere(state, label) {
+  function endHere(state, label, reason) {
     if (ended) return;
-    finish(state, label);
+    finish(state, label, reason);
     send({ type: 'end' });
     if (mobile) ws?.close();
   }
@@ -375,7 +439,10 @@
 
   async function selectedRoute(conn, transport) {
     const pair = transport?.getSelectedCandidatePair?.();
-    if (pair) return routeLabel(pair.local?.type, pair.remote?.type);
+    if (pair) {
+      const label = routeLabel(pair.local?.type, pair.remote?.type);
+      if (label !== 'Unavailable') return label;
+    }
     // A nominated or successful pair can be idle. Follow the transport's selected pair.
     const stats = await conn.getStats();
     for (const entry of stats.values()) {
@@ -390,11 +457,11 @@
   }
 
   async function refreshRoute() {
-    if (!routeDetails) return;
+    if (!mobile && !routeDetails) return;
     const generation = ++routeGeneration;
     clearTimeout(routeTimer);
     const conn = pc;
-    const visible = routeDetails.open && !document.hidden && !ended && conn?.connectionState === 'connected';
+    const visible = (mobile || routeDetails.open) && !document.hidden && !ended && conn?.connectionState === 'connected';
     const ice = visible ? mediaTransport()?.iceTransport : null;
     const observable = ice && 'onselectedcandidatepairchange' in ice ? ice : null;
     if (observable !== routeTransport) {
@@ -405,11 +472,12 @@
     if (!visible) { setText('connection-route', 'Unavailable'); return; }
     let label = 'Unavailable';
     try { label = await selectedRoute(conn, ice); } catch (_) { /* browser statistics unavailable */ }
-    if (generation !== routeGeneration || ended || conn !== pc || !routeDetails.open || document.hidden
+    if (generation !== routeGeneration || ended || conn !== pc || (!mobile && !routeDetails.open) || document.hidden
         || conn.connectionState !== 'connected') return;
+    if (label !== 'Unavailable') lastRoute = label;
     setText('connection-route', label);
     // A few browsers expose selection only through stats. Sample while the details are visible.
-    if (!observable) routeTimer = setTimeout(refreshRoute, 5000);
+    if (!observable && routeDetails?.open) routeTimer = setTimeout(refreshRoute, 5000);
   }
 
   async function securityCheck(conn, mine0) {
@@ -427,7 +495,7 @@
     if (!remote.length) {
       if (control || mobile) {
         root.dataset.sas = 'unavailable';
-        endHere('connection_failed', 'This browser could not verify the connection. Try a browser that can show the security code.');
+        failed('certificate-unavailable', 'This browser could not read the negotiated certificate. Use a browser that can show the security code.');
         return false;
       }
       root.dataset.sas = 'unavailable';
@@ -436,14 +504,14 @@
       return true;
     }
     if (mobile && (!remote[0]?.byteLength || transport.state !== 'connected')) {
-      endHere('connection_failed', 'Stopped because the peer certificate could not be verified.');
+      failed('certificate-invalid', 'Stopped because the peer certificate could not be verified.');
       return false;
     }
     const theirs = await sha256(remote[0]);
     if (stale(conn, mine0)) return false;
     const mine = localFingerprint();
     if (mobile && !/^[a-f0-9]{64}$/.test(mine)) {
-      endHere('connection_failed', 'Stopped because this browser lacks a usable security certificate.');
+      failed('certificate-local', 'Stopped because this browser lacks a usable security certificate.');
       return false;
     }
     if (role === 'participant') {
@@ -451,7 +519,7 @@
       if (stale(conn, mine0)) return false;
       if (actualCommitment !== commitment) {
         root.dataset.sas = 'mismatch';
-        endHere('connection_failed', 'Stopped: this connection is not the one your technician set up. Someone may be in the middle.');
+        failed('commitment-mismatch', 'Stopped: this connection is not the one your technician set up. Someone may be in the middle.');
         return false;
       }
     }
@@ -501,7 +569,8 @@
 
   function newPeerConnection() {
     // One bundled transport for everything: the security code covers exactly that transport.
-    pc = new RTCPeerConnection({ iceServers: ice, certificates: [cert], bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' });
+    pc = new RTCPeerConnection({ iceServers: ice, certificates: [cert], bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require', iceTransportPolicy: relayOnly ? 'relay' : 'all' });
     const conn = pc;
     const mine = epoch;
     let shown = false;
@@ -532,7 +601,7 @@
         }
       } catch (_) {
         if (!stale(conn, mine)) {
-          endHere('connection_failed', 'The screen connection stopped because its security check could not finish.');
+          failed('verification-failed', 'The screen connection stopped because its security check could not finish.');
         }
       }
     }
@@ -566,8 +635,17 @@
       if (!e.candidate || stale(conn, mine)) return;
       // A browser can signal the end of a generation with an empty candidate.
       if (mobile && !e.candidate.candidate) return;
+      if (mobile && (e.candidate.type === 'relay' || /\btyp relay\b/.test(e.candidate.candidate))) relayGathered = true;
       send({ type: 'signal', data: { candidate: e.candidate.toJSON() } });
     };
+    if (mobile) {
+      pc.onicecandidateerror = event => {
+        if (!stale(conn, mine) && /^turns?:/i.test(event.url || '')) turnError = true;
+      };
+      pc.oniceconnectionstatechange = () => {
+        if (!stale(conn, mine) && ['failed', 'disconnected'].includes(conn.iceConnectionState)) transportLost(conn);
+      };
+    }
     pc.onconnectionstatechange = () => {
       if (stale(conn, mine)) return;
       refreshRoute();
@@ -577,7 +655,7 @@
         void checkBeforeReporting();
       } else if (conn.connectionState === 'disconnected' || conn.connectionState === 'failed') {
         if (mobile) {
-          endHere('connection_failed', 'Connection lost. Sharing stopped.');
+          transportLost(conn);
           return;
         }
         screenshots.clear(true);
@@ -601,7 +679,7 @@
           // A paused element can still report decoded frames. Require actual
           // playback before allowing this viewer to report a live session.
           const playbackFailed = () => {
-            if (!stale(conn, mine)) endHere('connection_failed', 'Video stopped playing. Start a new invitation in Chrome.');
+            if (!stale(conn, mine)) failed('playback-stopped', 'Video stopped playing. Start a new invitation in Chrome.');
           };
           video.onpause = playbackFailed;
           video.play().then(() => {
@@ -698,7 +776,7 @@
       await certReady;
       const fp = localFingerprint();
       if (mobile && !/^[a-f0-9]{64}$/.test(fp)) {
-        endHere('connection_failed', 'Stopped because this browser lacks a usable security certificate.');
+        failed('certificate-local', 'Stopped because this browser lacks a usable security certificate.');
         return;
       }
       const commit = await commitTo(fp);
@@ -722,10 +800,15 @@
     }
     const handleMessage = async (event) => {
       if (ended) return;
+      if (relayOnly && !hasTurn) {
+        failed('relay-unavailable', 'Relay-only validation requires a configured TURN server. Sharing stopped.');
+        return;
+      }
       const msg = JSON.parse(event.data);
       if (mobile && !checkPhone()) return;
       if (msg.type === 'heartbeat' && mobile) {
         lastHeartbeat = elapsed();
+        heartbeatSeen = true;
         if (msg.remaining_ms !== null) {
           if (!Number.isSafeInteger(msg.remaining_ms) || msg.remaining_ms < 0) {
             endHere('connection_failed', 'Stopped because the session timer could not be verified.');
@@ -741,11 +824,13 @@
       } else if (typeof msg.type === 'string' && msg.type.startsWith('screenshot_') && !control && !mobile) {
         await screenshots.message(msg);
       } else if (msg.type === 'ended') {
-        finish(msg.state, msg.label);
-        if (msg.state === 'connection_failed') {
-          setText('peer', mobile
-            ? 'Different networks may block the connection. Stay on your call and check both devices before trying a new invitation.'
-            : 'Check that both devices are online before starting a new session.');
+        if (mobile && msg.state === 'closed' && sessionState === 'connecting') {
+          finish(msg.state, 'The session ended before verified playback. The remote cause is unknown.', 'ended-before-live');
+        } else {
+          finish(msg.state, msg.label);
+        }
+        if (msg.state === 'connection_failed' && !mobile) {
+          setText('peer', 'Check that both devices are online before starting a new session.');
           show('peer', true);
         }
       } else if (msg.type === 'helper' && control && role === 'participant') {
@@ -755,17 +840,17 @@
         show('helper-box', true);
       } else if (msg.type === 'error') {
         if (mobile) {
-          endHere('connection_failed', 'Sharing stopped after a signaling error. Create a new invitation to try again.');
+          failed('signal-rejected', 'Sharing stopped after a signaling error. Create a new invitation to try again.');
           return;
         }
         setText('error', msg.message);
       }
     };
     ws.onmessage = mobile ? event => handleMessage(event).catch(() => {
-      endHere('connection_failed', 'Could not verify the connection. Sharing stopped.');
+      failed('negotiation-failed', 'Could not negotiate the screen connection. Sharing stopped.');
     }) : handleMessage;
     // Without the server, nobody could end this session through it: end it here.
-    const lost = () => finish('connection_failed', 'Disconnected from the server, so the session was stopped here. Reload the page to see its state.');
+    const lost = () => finish('connection_failed', 'Disconnected from the server, so the session was stopped here. Reload the page to see its state.', 'signaling-lost');
     ws.onclose = lost;
     ws.onerror = lost;
   }

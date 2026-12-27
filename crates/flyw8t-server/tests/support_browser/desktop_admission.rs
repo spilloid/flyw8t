@@ -259,6 +259,12 @@ pub(super) async fn start_tls_environment(
     config.tls = Some((cert_path, key_path));
     config.desktop_signer = signer;
     config.is_alpha = alpha;
+    if alpha && std::env::var_os("FLYW8T_TEST_PHONE_ROUTE").is_some() {
+        config.turn = flyw8t_server::support::turn::TurnConfig::from_settings(|name| {
+            std::env::var(name).ok()
+        })
+        .expect("invalid test TURN configuration");
+    }
     let server = start(config).await;
     (server, base, cert_pem, spki_pin)
 }

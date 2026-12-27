@@ -23,7 +23,7 @@ const commitOf = async (d) => sha(`flyw8t-sas-commit-v1|${SID}|${await sha(d)}`)
 
 // A page with support.js loaded. `localDer` is this browser's certificate, `remoteDer` the
 // one the other end presents over DTLS.
-async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, initialSocketState = 1, beforeRemote, newCanvas, post, mobile = false, copy }) {
+async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, initialSocketState = 1, beforeRemote, newCanvas, post, mobile = false, copy, ice = [] }) {
   const els = new Map();
   const el = (id) => {
     if (!els.has(id)) {
@@ -37,14 +37,14 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
     }
     return els.get(id);
   };
-  el('support').dataset = { role, session: SID, ice: '[]', state: role === 'participant' ? 'authorizing' : 'waiting', control: control ? '1' : '0' };
+  el('support').dataset = { role, session: SID, ice: JSON.stringify(ice), state: role === 'participant' ? 'authorizing' : 'waiting', control: control ? '1' : '0' };
   if (mobile) {
     Object.assign(el('support').dataset, { mobile: '1', inviteMs: '600000' });
     el('remote').paused = true;
     el('remote').play = async function () { this.paused = false; };
     el('mobile-link').value = 'https://rmm.example/mobile/join#unit-test';
   }
-  let clock = 0, timer, historyPath;
+  let clock = 0, wallOffset = 0, timer, historyPath;
   const sockets = [];
   const peers = [];
   const hintTimers = new Map();
@@ -110,7 +110,7 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
     navigator: { mediaDevices: { getDisplayMedia: () => { pickerCalls += 1; return new Promise((res, rej) => { resolvePicker = res; rejectPicker = rej; }); } } },
     window: { addEventListener: (t, f) => { windowHandlers[t] = f; } },
   };
-  if (mobile) context.Date = { now: () => clock };
+  if (mobile) context.Date = { now: () => clock + wallOffset };
   if (copy) context.navigator.clipboard = { writeText: copy };
   vm.runInNewContext(SOURCE, context);
   await settle();
@@ -119,6 +119,7 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
   return {
     el, ws, peers, windowHandlers, track,
     advance(ms) { clock += ms; timer?.(); },
+    moveWall(ms) { wallOffset += ms; timer?.(); },
     historyPath,
     showDelayedHint() {
       const callbacks = [...hintTimers.values()];
@@ -174,6 +175,77 @@ test('phone viewer rejects early offers and cannot fall back to unverified video
   assert.equal(t.sent('media').length, 0);
   assert.equal(t.sent('end').length, 1);
   assert.equal(t.el('support').dataset.state, 'ended');
+  assert.equal(t.el('support').dataset.failure, 'certificate-unavailable');
+});
+
+const testIce = [
+  { urls: 'stun:stun.example' },
+  { urls: ['turn:turn.example?transport=udp', 'turns:turn.example?transport=tcp'],
+    username: 'temporary-test-user', credential: 'fixture-password' },
+];
+
+test('mobile ICE preserves direct and relay options, with strict server-selected relay validation', async () => {
+  for (const mode of ['direct', 'automatic fallback', 'relay only']) {
+    const forced = mode === 'relay only';
+    const ice = forced ? { iceServers: testIce, iceTransportPolicy: 'relay' } : testIce;
+    const t = await phoneViewer({ ice });
+    await t.recv(state('connecting'));
+    await t.recv(offer());
+    const pc = t.peers[0];
+    assert.equal(pc.cfg.iceTransportPolicy, forced ? 'relay' : 'all');
+    assert.equal(JSON.stringify(pc.cfg.iceServers), JSON.stringify(testIce));
+    assert.equal(t.el('support').dataset.ice, undefined);
+    const relayed = mode !== 'direct';
+    pc.getStats = async () => routeStats(relayed ? 'relay' : 'host', 'srflx');
+    pc.connect();
+    await settle();
+    assert.equal(t.el('connection-route').textContent, relayed ? 'TURN relay' : 'Direct');
+    assert.equal(t.sent('media').length, 0, 'route selection does not prove decoded media');
+    pc.iceConnectionState = 'disconnected';
+    pc.oniceconnectionstatechange();
+    assert.equal(t.el('support').dataset.failure, 'ice-disconnected');
+    assert.match(t.el('peer').textContent, relayed ? /Last route TURN relay/ : /Last route Direct/);
+    assert.doesNotMatch(t.el('peer').textContent, /192\.0|198\.51|temporary-test-user|fixture-password/);
+  }
+  const broken = await phoneViewer({ ice: { iceServers: [testIce[0]], iceTransportPolicy: 'relay' } });
+  await broken.recv(state('waiting'));
+  await broken.recv(state('connecting'));
+  await broken.recv(offer());
+  assert.equal(broken.peers.length, 0);
+  assert.equal(broken.el('support').dataset.failure, 'relay-unavailable');
+  assert.equal(broken.sent('end').length, 1);
+});
+
+test('at 15.36s a failed ICE path with fresh heartbeats differs from a silent signaling socket', async () => {
+  for (const failure of ['ice-failed', 'heartbeat-timeout', 'signaling-lost', 'dtls-failed']) {
+    const t = await phoneViewer({ ice: testIce });
+    await t.recv(state('connecting'));
+    await t.recv(offer());
+    await t.recv(heartbeat(7200000));
+    const pc = t.peers[0];
+    pc.onicecandidateerror({ url: 'turn:turn.example', errorText: 'fixture-password', address: '192.0.2.100' });
+    t.advance(12000);
+    if (failure !== 'heartbeat-timeout') await t.recv(heartbeat(7188000));
+    t.advance(3360);
+    if (failure === 'ice-failed') {
+      pc.iceConnectionState = 'failed';
+      pc.connectionState = 'failed';
+      pc.onconnectionstatechange();
+    } else if (failure === 'dtls-failed') {
+      pc.iceConnectionState = 'connected';
+      pc.getReceivers = () => [{ transport: { state: 'failed' } }];
+      pc.connectionState = 'failed';
+      pc.onconnectionstatechange();
+    }
+    t.ws.onclose();
+    assert.equal(t.el('support').dataset.failure, failure);
+    assert.equal(t.el('support').dataset.state, 'ended');
+    assert.ok(pc.closed);
+    assert.match(t.el('peer').textContent, /TURN request failed/);
+    assert.match(t.el('peer').textContent, failure === 'heartbeat-timeout' ? /heartbeat 15s/ : /heartbeat 3s/);
+    assert.doesNotMatch(t.el('peer').textContent, /192\.0|turn\.example|temporary-test-user|fixture-password/);
+    assert.equal(t.sent('media').length, 0);
+  }
 });
 
 async function livePhone() {
@@ -241,6 +313,36 @@ test('phone viewer supports zoom, excludes screenshots, stops locally and clears
   t.el('end-live').click();
   assertStopped(t);
   assert.equal(t.sent('end').length, 1);
+});
+
+test('a corrected wall clock cannot extend either watchdog, and suspension still expires', async () => {
+  for (const cap of [true, false]) {
+    const t = await livePhone();
+    t.moveWall(9000);
+    await t.recv(heartbeat(cap ? 11000 : 7191000));
+    t.moveWall(-9000);
+    t.advance(cap ? 11000 : 15000);
+    assertStopped(t);
+    if (cap) assert.match(t.el('state').textContent, /2-hour/);
+    else assert.equal(t.el('support').dataset.failure, 'heartbeat-timeout');
+  }
+  const suspended = await livePhone();
+  await suspended.recv(heartbeat(7200000));
+  suspended.moveWall(15000);
+  assertStopped(suspended);
+  assert.equal(suspended.el('support').dataset.failure, 'heartbeat-timeout');
+});
+
+test('an early server end preserves local facts without attributing a remote cause', async () => {
+  const t = await phoneViewer({ ice: testIce });
+  await t.recv(state('connecting'));
+  await t.recv(heartbeat(7200000));
+  await t.recv({ type: 'ended', state: 'closed', label: 'Ended' });
+  t.ws.onclose();
+  assert.equal(t.el('support').dataset.failure, 'ended-before-live');
+  assert.match(t.el('state').textContent, /remote cause is unknown/);
+  assert.match(t.el('peer').textContent, /Last route Unavailable/);
+  assert.equal(t.sent('end').length, 0);
 });
 
 test('phone deadline can only shorten and neither state updates nor late heartbeats revive it', async () => {

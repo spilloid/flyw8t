@@ -154,6 +154,7 @@ impl Cdp {
                         page: location.pathname.split('/')[1],
                         errorVisible: Boolean(document.querySelector('.flash.bad, #error:not(:empty)')),
                         support: document.getElementById('support')?.dataset.state,
+                        failure: document.getElementById('support')?.dataset.failure,
                         passkeyForm: Boolean(document.getElementById('webauthn')),
                         desktop: document.getElementById('desktop-alpha')?.dataset.state,
                     })
@@ -217,7 +218,10 @@ async fn http_json(port: u16, path: &str) -> Value {
 
 /// Real HTTPS, sign-in, invitation controls and an independent signed-out
 /// browser context. Never print or persist the link, QR, clipboard or code.
-/// This is UI regression coverage and does not simulate mobile consent.
+/// Generated browser video is regression coverage only. With disposable TURN
+/// configured on the alpha fixture, FLYW8T_TEST_PHONE_ROUTE=direct checks the
+/// local route, fallback withholds direct candidates during normal ICE, and
+/// forced requires the server to request relay-only validation on both peers.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "launches Chromium and needs PostgreSQL"]
@@ -225,6 +229,8 @@ async fn mobile_invitation_and_signed_out_setup() {
     use desktop_admission::{chromium, press, start_tls_environment};
     const WAIT: Duration = Duration::from_secs(15);
     let (server, base, _, spki) = start_tls_environment(None, true).await;
+    let route = std::env::var("FLYW8T_TEST_PHONE_ROUTE").unwrap_or_else(|_| "direct".into());
+    assert!(matches!(route.as_str(), "direct" | "fallback" | "forced"));
     let admin = server.admin_sudo().await;
     admin.create_org(&server, "Sample").await;
     let (mut cdp, tech, mut child, _profile) = chromium(&spki).await;
@@ -237,6 +243,39 @@ async fn mobile_invitation_and_signed_out_setup() {
             "browserContextId": guest["browserContextId"]
         }))
         .await;
+    // Only change candidate availability in the fallback fixture. Keep the
+    // actual browser policy, DTLS certificates, signaling and ICE stack.
+    for tab in [&tech, &phone] {
+        let probe = r#"
+            window.RTCPeerConnection = class extends RTCPeerConnection {
+                constructor(config) {
+                    super(config);
+                    window.icePolicy = this.getConfiguration().iceTransportPolicy;
+                }
+            };
+            if (WITHHOLD_DIRECT) {
+                window.directWithheld = 0;
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(text) {
+                    const msg = JSON.parse(text);
+                    if (msg.type === 'signal') {
+                        const keep = line => {
+                            if (/\btyp relay\b/.test(line)) return true;
+                            window.directWithheld++;
+                            return false;
+                        };
+                        if (msg.data.candidate && !keep(msg.data.candidate.candidate)) return;
+                        if (msg.data.sdp) {
+                            msg.data.sdp.sdp = msg.data.sdp.sdp.split('\r\n')
+                                .filter(line => !line.startsWith('a=candidate:') || keep(line)).join('\r\n');
+                        }
+                    }
+                    return send.call(this, JSON.stringify(msg));
+                };
+            }
+        "#.replace("WITHHOLD_DIRECT", if route == "fallback" { "true" } else { "false" });
+        cdp.call(Some(tab), "Page.addScriptToEvaluateOnNewDocument", json!({"source":probe})).await;
+    }
     cdp.wait_for(
         &phone,
         "signed-out setup without capture",
@@ -426,6 +465,23 @@ async fn mobile_invitation_and_signed_out_setup() {
     let digits = cdp.eval(&tech, comparison).await;
     assert!(digits.as_str().is_some_and(|s| s.len()==7));
     assert!(digits == cdp.eval(&phone,comparison).await);
+    for tab in [&tech, &phone] {
+        let policy = if route == "forced" { "relay" } else { "all" };
+        assert_eq!(cdp.eval(tab, "window.icePolicy").await, json!(policy));
+        if route == "fallback" {
+            assert_eq!(cdp.eval(tab, "window.directWithheld > 0").await, true);
+        }
+    }
+    press(&mut cdp, &tech, "#connection-details summary").await;
+    let expected = if route == "direct" { "Direct" } else { "TURN relay" };
+    cdp.wait_for(
+        &tech,
+        "a verified selected ICE pair",
+        &format!("document.querySelector('#connection-route').textContent === '{expected}'"),
+        WAIT,
+    )
+    .await;
+    eprintln!("Browser regression with generated frames. Mode {route}, selected route {expected}.");
     press(&mut cdp, &tech, "#end-live").await;
     cdp.wait_for(&phone, "participant capture stopped",
         "document.querySelector('#support').dataset.state === 'ended' &&

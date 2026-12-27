@@ -131,7 +131,7 @@ The commitment is what makes six digits enough. Someone in the middle must choos
 
 **What this does not protect against.** The pages, and so the script that computes the code, come from the flyw8t server. A compromised flyw8t server can serve a script that shows any code it likes, and no in-page check can prevent that. The code protects against a party that can alter signaling but cannot change the page script. Today nobody separate does both, because the same server serves both. The protection becomes meaningful once signaling or TURN is run by someone else while the pages come from your own server. Protection from a compromised server needs client code trusted independently of it (a signed native helper; see Phase C).
 
-**Browser support.** Browsers without `getRemoteCertificates` show "not available in this browser" in place of a code. The session can still report connected after the transport and first-frame checks. Tested in Chrome.
+**Browser support.** Legacy view-only sessions can report connected after the transport and first-frame checks when `getRemoteCertificates` is unavailable. Unified invitations require negotiated certificate verification and stop if it cannot complete.
 
 ## Relay, NAT traversal and deployment
 
@@ -139,17 +139,21 @@ The commitment is what makes six digits enough. Someone in the middle must choos
 |---|---|---|
 | LAN-direct | host ICE candidates | nothing |
 | NAT traversal | STUN server(s) in `FLYW8T_ICE_SERVERS` | a STUN server (any public one, or self-hosted coturn) |
-| Relay fallback | TURN in `FLYW8T_ICE_SERVERS` | self-hosted coturn (sees SRTP ciphertext only) |
+| Relay fallback | `FLYW8T_TURN_PROVIDER` with temporary credentials | self-hosted coturn or Cloudflare Realtime TURN |
 | Public community relay | a flyw8t instance run by someone else, used only for signaling + TURN | **never required**; same binary and config as self-hosted |
 
-`FLYW8T_ICE_SERVERS` defaults to empty (LAN only), so **no third party is contacted unless an operator configures one.** Changing relays never touches agent identities: attended sessions do not involve agents.
+Start with the [TURN setup and validation guide](turn.md) for provider settings,
+network and cost controls, temporary credentials, troubleshooting and rollback.
+The default configuration has no STUN or TURN service. With a provider enabled,
+keep the static ICE lists empty or STUN-only. Attended sessions use separate
+credentials from agent identities.
 
 In the technician's live viewer, open **Connection details** to see the route
 chosen by the browser. **Direct** and **TURN relay** describe the selected ICE
 candidate pair. **Unavailable** means the browser has not supplied enough
 information to identify it. The panel shows no peer addresses or relay credentials.
 The [Compose deployment guide](deployment.md#attended-screen-sharing-across-networks)
-covers relay configuration. This route applies to the WebRTC screen share.
+covers static ICE configuration for deployments without a provider. This route applies to the WebRTC screen share.
 Windows sign-in and Windows shadow in the native preview still use Windows networking.
 
 ## Threats specific to attended support
@@ -212,7 +216,7 @@ The operator decided (2026-10-30) that attended remote control is a distinct pro
 5. The technician's page shows the shared content and a 6-digit security code; the participant's page shows the same code (Chrome or Edge; other browsers say the code is not available).
 6. Either side clicks **End**. Both pages say it ended, and the link or code no longer works.
 
-For two machines on different networks, set `FLYW8T_ICE_SERVERS` (for example `[{"urls":"stun:stun.example.org:3478"}]`, plus a TURN server for restrictive networks) and serve over HTTPS: browsers allow screen capture only in secure contexts (`https://` or `localhost`).
+For two machines on different networks, serve over HTTPS and [configure TURN](turn.md) for restrictive networks. An optional STUN entry in `FLYW8T_ICE_SERVERS` can help find a direct route. Browser screen capture requires a secure context (`https://` or `localhost`).
 
 The automated `support_browser` integration test checks the selected route
 with Chrome, a disposable database, and the real flyw8t consent flow.
@@ -287,6 +291,8 @@ pins. A missing or mismatched file suppresses the download and domain
 association. Restart the alpha server when changing the release. Mobile ICE
 uses `FLYW8T_MOBILE_ICE_SERVERS` when set, otherwise the existing ICE array.
 STUN alone does not guarantee connectivity through restrictive NAT.
+Follow [TURN validation on alpha](turn.md#validate-on-alpha) to test direct
+connections and automatic relay fallback across networks.
 
 The PostgreSQL tests use a disposable database. Supply the compiled adapter
 via `FLYW8T_TEST_MCP_BINARY` to exercise discovery, session status and denied
