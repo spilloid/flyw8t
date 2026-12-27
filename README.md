@@ -4,9 +4,9 @@ flyw8t (pronounced *flyweight*) is a self-hosted remote monitoring and managemen
 
 **Windows enrollment.** Start in **Devices → Enroll a Windows device** or download an installer from a site. Open it on the PC you manage to enroll the signed **agent** and start its service. The signed **Technician** app opens from your device page on your Windows workstation. An end user can also share a screen with you in their browser. [Install and verify the Windows beta](docs/beta-trial.md) · [Product tour and screenshots](https://spilloid.github.io/flyw8t/)
 
-**0.5.0 prerelease.** [Set up attended phone sharing](docs/phone-sharing.md) for supported iPhone Safari versions and the signed Android participant. Use [temporary TURN credentials](docs/turn.md) for networks that block a direct connection. Read the [database upgrade guide](docs/migration-lineages.md) before deploying.
+**[Download v0.5.0](https://github.com/spilloid/flyw8t/releases/tag/v0.5.0)** [Set up attended phone sharing](docs/phone-sharing.md) for supported iPhone Safari versions and the signed Android participant. Use [temporary TURN credentials](docs/turn.md) for networks that block a direct connection. Read the [database upgrade guide](docs/migration-lineages.md) before deploying.
 
-**Hosted handoff.** A private workspace can hand a support request to a signed-in technician. The participant still has to grant consent. This remains a prerelease.
+**Hosted handoff.** A private workspace can hand a support request to a signed-in technician. The participant still has to grant consent. Review [deployment safeguards](docs/threat-model.md#open-items-before-production) before enabling customer access.
 
 **Native desktop audit.** The server can store endpoint-confirmed session receipts and display the technician and session reference in Device Activity. An enrolled test agent delivered both reports during synthetic Rust-to-Chromium video playback. Physical Windows streaming remains open. [Receipt details](docs/attended-support.md#native-desktop-receipts-in-device-activity) · [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
 

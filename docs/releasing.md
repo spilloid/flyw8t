@@ -3,7 +3,7 @@
 1. In the release PR, set the workspace version in `Cargo.toml`, refresh `Cargo.lock`, update the version in `README.md`, and date the `## X.Y.Z — YYYY-MM-DD (...)` section in `CHANGELOG.md`. Merge the PR to `main`.
 2. Check that CI passed on the merge commit. Run `gh workflow run signing-check.yml --ref main`, confirm the run used that same SHA, and wait for it to pass. Use its `signed-binaries` artifact for the Windows browser launch check below. The artifact expires after one day.
 3. After the checks pass, tag that commit with `git tag -a vX.Y.Z -m "flyw8t X.Y.Z" <sha>` and push with `git push origin vX.Y.Z`.
-4. Starting with 0.3.0, the release workflow waits for Windows signing, checks the nine expected binaries, and extracts the dated changelog section for the tag before it pushes the server image. It verifies the binaries against those same checksums before publishing the GitHub **pre-release**. Download all release assets into an empty directory. Run `python3 scripts/release-assets.py vX.Y.Z <download-directory>` from the release checkout to verify the exact asset inventory and checksum manifest.
+4. Starting with 0.3.0, the release workflow waits for Windows signing, checks the nine expected binaries, and extracts the dated changelog section for the tag before it pushes the server image. It verifies the binaries against those same checksums before publishing the full GitHub release and verifying that [Latest](https://github.com/spilloid/flyw8t/releases/latest) points to that tag. Download all release assets into an empty directory. Run `python3 scripts/release-assets.py vX.Y.Z <download-directory>` from the release checkout to verify the exact asset inventory and checksum manifest.
 
    | Platform | Binaries |
    | --- | --- |
@@ -13,7 +13,7 @@
    From 0.5.0 onward, the manifest also covers the signed ARM64 Android package. Desktop and server filenames include the tag and Rust target triple. Windows filenames end in `.exe`.
 5. Check the digest of `ghcr.io/spilloid/flyw8t-server:X.Y.Z` in the release notes and pin deployments to that digest. The image is unsigned. A new package on GitHub starts **private**. Give deployments a pull credential or make the package public once in its package settings.
 
-Every release is a pre-release while `docs/threat-model.md` lists blocking open items. Do not describe a release as production-ready.
+Use version tags for full releases. Keep development builds on Flywat. Check [open security items](threat-model.md#open-items-before-production) and record any remaining deployment and device limitations in the release notes. Publishing a release does not advance the production deployment pin.
 
 For the attended Windows viewing rehearsal, run the signing check on the reviewed main commit with `-f attended_helper_rehearsal=true`. Download the `signed-helper-preview-<commit SHA>` artifact from that run. In the extracted directory run `sha256sum -c SHA256SUMS` and verify `flyw8t-helper.exe` with `scripts/verify-signature.ps1` and the expected publisher. Configure the disposable server's `FLYW8T_HELPER_PATH` with that executable and start an invitation through Support. Compare the participant's downloaded executable digest to the same manifest before exercising the named-window viewing workflow. This build enables `native-window-media` for viewing. Keyboard and mouse acceptance needs a separate input-capable build.
 
