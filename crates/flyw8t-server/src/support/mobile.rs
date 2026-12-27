@@ -270,10 +270,21 @@ pub(super) async fn heartbeat(state: &Shared, id: Uuid, side: Side) -> bool {
     .bind((LIMIT * 1000) as i64)
     .fetch_optional(&state.db)
     .await;
-    let Ok(Some(remaining_ms)) = remaining else {
-        return false;
+    let remaining_ms = match remaining {
+        Ok(Some(ms)) => ms,
+        Ok(None) => {
+            // A concurrent end can commit before it publishes to the sockets.
+            if let Some(st) = current(state, id).await.filter(|st| st.is_terminal()) {
+                state.support.publish(id, st);
+            }
+            return false;
+        }
+        Err(_) => return false,
     };
     if remaining_ms.is_some_and(|t| t <= 0) {
+        // The database clock can reach the boundary before the timer task.
+        // Seal now and publish the normal terminal notice to both peers.
+        expire_share(state, id).await;
         return false;
     }
     state
@@ -281,20 +292,24 @@ pub(super) async fn heartbeat(state: &Shared, id: Uuid, side: Side) -> bool {
         .send(id, side, Out::Heartbeat { remaining_ms })
 }
 
+async fn expire_share(state: &Shared, id: Uuid) {
+    state.support.seal(id);
+    end_or_force(
+        state,
+        id,
+        Side::Participant,
+        &Who::System,
+        "phone sharing time limit reached",
+    )
+    .await;
+}
+
 pub(super) fn start_deadline(state: &Shared, id: Uuid, approved: Instant) {
     let state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep_until((approved + Duration::from_secs(LIMIT)).into()).await;
         if state.support.present(id, Side::Participant) {
-            state.support.seal(id);
-            end_or_force(
-                &state,
-                id,
-                Side::Participant,
-                &Who::System,
-                "phone sharing time limit reached",
-            )
-            .await;
+            expire_share(&state, id).await;
         }
     });
 }

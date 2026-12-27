@@ -1790,6 +1790,11 @@ async fn run_socket(
             _ = heartbeat.tick(), if mobile => {
                 if last_reply.elapsed() >= Duration::from_secs(15)
                     || !mobile::heartbeat(&state, id, side).await {
+                    // Expiry may have cancelled this socket inside heartbeat.
+                    // Let the biased close arm deliver its final notice.
+                    if close.is_cancelled() {
+                        continue;
+                    }
                     break;
                 }
             }

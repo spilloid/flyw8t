@@ -240,7 +240,7 @@ async fn mobile_expired_denied_and_disconnected_sessions_cannot_resume() {
             .status,
         StatusCode::NOT_FOUND
     );
-    for mode in ["decline", "disconnect", "end"] {
+    for mode in ["decline", "disconnect", "end", "heartbeat_limit"] {
         let inv = issue(&server, &admin, org).await;
         let mut tech = ws(
             &server,
@@ -265,6 +265,16 @@ async fn mobile_expired_denied_and_disconnected_sessions_cannot_resume() {
             if mode == "disconnect" {
                 drop(part);
                 assert_eq!(recv_kind(&mut tech, "ended").await["state"], "closed");
+            } else if mode == "heartbeat_limit" {
+                // Exercise the socket's own clock check without calling sweep.
+                sqlx::query("UPDATE support_sessions SET consented_at=now()-interval '7201 seconds' WHERE id=$1")
+                    .bind(inv.session).execute(&server.state.db).await.unwrap();
+                for peer in [&mut tech, &mut part] {
+                    assert_eq!(recv_kind(peer, "ended").await["state"], "closed");
+                }
+                let reason: String = sqlx::query_scalar("SELECT end_reason FROM support_sessions WHERE id=$1")
+                    .bind(inv.session).fetch_one(&server.state.db).await.unwrap();
+                assert_eq!(reason, "phone sharing time limit reached");
             } else {
                 send(&mut tech, json!({"type":"end"})).await;
                 assert_eq!(recv_kind(&mut part, "ended").await["state"], "closed");

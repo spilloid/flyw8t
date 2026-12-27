@@ -25,12 +25,25 @@
       return;
     }
     // Detect the capture and verification APIs, never the phone model.
-    if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function'
-        || typeof window.crypto?.subtle?.digest !== 'function'
-        || typeof window.RTCPeerConnection?.generateCertificate !== 'function'
-        || typeof window.RTCCertificate?.prototype?.getFingerprints !== 'function'
-        || typeof window.RTCDtlsTransport?.prototype?.getRemoteCertificates !== 'function') {
-      hint.textContent = 'This browser can’t share your screen securely.';
+    const peer = window.RTCPeerConnection;
+    const sender = window.RTCRtpSender?.prototype;
+    const required = [
+      ['getDisplayMedia', navigator.mediaDevices?.getDisplayMedia],
+      ['crypto.subtle.digest', window.crypto?.subtle?.digest],
+      ['generateCertificate', peer?.generateCertificate],
+      ['getFingerprints', window.RTCCertificate?.prototype?.getFingerprints],
+      ['getRemoteCertificates', window.RTCDtlsTransport?.prototype?.getRemoteCertificates],
+      ['getSenders', peer?.prototype?.getSenders],
+      ['addTransceiver', peer?.prototype?.addTransceiver],
+      ['replaceTrack', sender?.replaceTrack],
+    ];
+    const missing = required.filter(([, fn]) => typeof fn !== 'function').map(([name]) => name);
+    if (!sender || !('transport' in sender)) missing.push('RTCRtpSender.transport');
+    if (missing.length) {
+      hint.textContent = missing.includes('getDisplayMedia')
+        ? 'This browser can’t share your screen.'
+        : 'This browser can’t verify a secure screen share.';
+      document.getElementById('missing-features').textContent = 'Unavailable here: ' + missing.join(', ');
       document.getElementById('join-fallback').hidden = false;
       const open = document.getElementById('open-app');
       if (open && location.pathname === '/mobile/join') {
@@ -429,6 +442,10 @@
     const theirs = await sha256(remote[0]);
     if (stale(conn, mine0)) return false;
     const mine = localFingerprint();
+    if (mobile && !/^[a-f0-9]{64}$/.test(mine)) {
+      endHere('connection_failed', 'Stopped because this browser lacks a usable security certificate.');
+      return false;
+    }
     if (role === 'participant') {
       const actualCommitment = await commitTo(theirs);
       if (stale(conn, mine0)) return false;
@@ -772,10 +789,13 @@
       try {
         // The browser's own picker: the person chooses exactly what to share, or nothing.
         chosen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false, surfaceSwitching: 'exclude' });
-      } catch (_) {
+      } catch (error) {
         if (mine === epoch && !ended) {
           allow.disabled = false;
-          setText('error', 'Nothing was shared. You can try again, or decline.');
+          const unavailable = browserJoin && ['NotSupportedError', 'NotReadableError'].includes(error?.name);
+          setText('error', unavailable
+            ? 'Your browser or device could not start screen sharing. Nothing was shared.'
+            : 'Nothing was shared. You can try again, or decline.');
         }
         return;
       }

@@ -3674,6 +3674,10 @@ pub fn join_page(apple: bool, android: bool, available: bool) -> String {
                 <div id="join-fallback" hidden=true>
                     {fallback}
                     <p class="muted">"Opening this page didn’t use the invitation or share anything."</p>
+                    <details>
+                        <summary>"Browser details"</summary>
+                        <p id="missing-features"></p>
+                    </details>
                 </div>
                 <noscript>"Open your invitation in a browser with JavaScript enabled."</noscript>
             </div>

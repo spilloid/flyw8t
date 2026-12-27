@@ -329,6 +329,7 @@ async fn mobile_invitation_and_signed_out_setup() {
     cdp.wait_for(&limited, "app offered only without browser capture",
         "document.querySelector('#join-fallback')?.hidden === false &&
          document.querySelector('#open-app')?.hidden === false &&
+         document.querySelector('#missing-features')?.textContent.includes('getDisplayMedia') &&
          document.querySelector('#join-request')?.hidden === true &&
          [...document.links].every(a => !a.hash && !a.search)", WAIT).await;
     press(&mut cdp, &limited, "#open-app").await;
