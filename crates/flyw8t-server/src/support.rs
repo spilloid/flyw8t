@@ -1370,11 +1370,20 @@ async fn spend(
     headers: &HeaderMap,
     mode: Join,
 ) -> Response {
+    // Keep retries on the same invitation flow. The legacy /s form only
+    // accepts computer-specific invitations.
+    let failed = |status: StatusCode, message: &str| {
+        if mode == Join::Browser {
+            with_csp((status, Html(flyw8t_web::join_error(message))).into_response())
+        } else {
+            participant_error(status, message)
+        }
+    };
     if !state
         .limiter
         .allow(&format!("support-code:{ip}"), 10, Duration::from_secs(600))
     {
-        return participant_error(
+        return failed(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many attempts. Wait ten minutes, then try again.",
         );
@@ -1382,7 +1391,7 @@ async fn spend(
     // One support session per browser: binding another would silently replace it.
     match participant_session(state, headers).await {
         Ok(Some((_, st))) if !st.is_terminal() => {
-            return participant_error(
+            return failed(
                 StatusCode::CONFLICT,
                 "This browser is already in a support session. End or decline it on its page (/s/session) first.",
             );
@@ -1401,7 +1410,7 @@ async fn spend(
         ) {
             Some(r) => Some(r),
             None => {
-                return participant_error(
+                return failed(
                     StatusCode::TOO_MANY_REQUESTS,
                     "Code entry is paused because of many wrong codes. Ask your technician to send you the link instead.",
                 )
@@ -1438,7 +1447,7 @@ async fn spend(
                 .detail(json!({ "via": format!("{via:?}").to_lowercase() }))
                 .record(&state.db)
                 .await;
-            participant_error(StatusCode::NOT_FOUND, "That code or link is not valid. It may have expired or already been used. Ask for a new one.")
+            failed(StatusCode::NOT_FOUND, "That code or link is not valid. It may have expired or already been used. Ask for a new one.")
         }
         Err(e) => error_response(None, AppError::Internal(e)),
     }

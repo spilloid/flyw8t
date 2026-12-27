@@ -298,7 +298,7 @@ async fn mobile_invitation_and_signed_out_setup() {
             location.pathname === '/support/' + form.dataset.session &&
             qr?.getBoundingClientRect().width >= 220 && qr.querySelector('path') &&
             qr.querySelector('rect').getAttribute('fill') === '#fff' &&
-            link?.value.startsWith(location.origin + '/mobile/join#') &&
+            link?.value.startsWith(location.origin + '/join#') &&
             new URL(link.value).hash.length === 44 &&
             /^\d{3} \d{3} \d{3}$/.test(document.querySelector('#mobile-code').innerText) &&
             document.querySelector('#state').innerText.includes('Waiting for them to join'));
@@ -319,14 +319,35 @@ async fn mobile_invitation_and_signed_out_setup() {
         WAIT,
     )
     .await;
+    // Same invitation, two environments. No device may consume it on load.
+    let limited = cdp.open_target(json!({"url":"about:blank",
+        "browserContextId": guest["browserContextId"]})).await;
+    cdp.call(Some(&limited), "Network.setUserAgentOverride", json!({"userAgent":"Mozilla/5.0 (Linux; Android 14) Mobile"})).await;
+    cdp.call(Some(&limited), "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source":"Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {value:undefined})"})).await;
+    cdp.call(Some(&limited), "Page.navigate", json!({"url":link})).await;
+    cdp.wait_for(&limited, "app offered only without browser capture",
+        "document.querySelector('#join-fallback')?.hidden === false &&
+         document.querySelector('#open-app')?.hidden === false &&
+         document.querySelector('#join-request')?.hidden === true &&
+         [...document.links].every(a => !a.hash && !a.search)", WAIT).await;
+    press(&mut cdp, &limited, "#open-app").await;
+    cdp.wait_for(&limited, "manual fallback if the app is missing",
+        "location.pathname === '/mobile/join' && location.hash.length === 44 &&
+         document.querySelector('#open-app')?.hidden === true &&
+         document.querySelector('#join-fallback')?.hidden === false", WAIT).await;
+    assert!(cdp.eval(&limited, "location.href.replace('/mobile/join#','/join#')").await == link);
+    cdp.call(Some(&phone), "Network.setUserAgentOverride",
+        json!({"userAgent":"Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) Mobile/15E148"})).await;
     cdp.call(Some(&phone), "Page.navigate", json!({"url":link}))
         .await;
     cdp.wait_for(
         &phone,
-        "signed-out app fallback without onward secrets",
-        "location.pathname === '/mobile/join' &&
+        "web review on a mobile user agent without onward secrets",
+        "location.pathname === '/join' &&
          document.querySelector('#join-request')?.hidden === false &&
          document.querySelector('#manual-code')?.hidden === true &&
+         document.querySelector('#join-fallback')?.hidden === true &&
          !document.querySelector('video') &&
          [...document.links].every(a => !a.hash && !a.search && a.origin === location.origin)",
         WAIT,

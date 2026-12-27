@@ -240,16 +240,19 @@ For **RDP**, the deployment operator sets `FLYW8T_GUACAMOLE_URL` to the HTTPS ba
 Sign in and open **Support → Help someone**. Select the organization if prompted
 and choose **Create invitation** while on a voice call. Stay on that
 viewer page. The participant can scan the QR, tap the private link, or type the
-nine-digit join code in Flywat Support. **New invitation** retires an unused
+nine-digit join code at /join or in Flywat Support. **New invitation** retires an unused
 invitation. If someone has already joined, end that session first.
 
 Use the public **Android setup** page at `/mobile` ahead of time. The QR at
 `/mobile/setup.png` contains only that page's URL. If Android blocks the APK,
-leave protections enabled and stop setup. There is no web capture fallback.
-The verified Android link targets only `/mobile/join`. The single-use token is
-in its fragment. Page loads and install downloads never redeem it. If a link
-opens the browser, return to the original message after installation or open
-the app directly and use the join code.
+leave protections enabled and stop setup.
+
+The invitation opens /join on every device. The page checks for a browser
+screen picker and certificate verification before offering web review.
+If unavailable, only an explicit Android app handoff opens the verified
+/mobile/join path. The single-use token stays in the fragment until review.
+Page loads and install downloads never redeem it. Return to the invitation
+after installation or open Flywat Support directly and enter the code.
 
 Check the server and technician, close sensitive screens and review the
 notification warning. After **Share screen**, choose **Entire screen** in
@@ -258,7 +261,7 @@ blank. Read the six-digit security codes aloud before showing anything private.
 Stop immediately on a mismatch. The voice call remains separate. The viewer
 offers zoom and **Connection details** without displaying network addresses.
 
-A computer opens the same link or enters the code at `/mobile/join`. Only
+In a supported browser, only
 **Review request** spends the invitation. Its single-use HttpOnly credential
 is restricted to a same-origin browser socket. The app uses its existing
 bearer credential. A browser credential cannot become a native one.

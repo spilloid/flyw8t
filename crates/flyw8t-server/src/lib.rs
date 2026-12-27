@@ -431,6 +431,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/support/participant/ws", get(support::participant_ws))
         .route("/api/support/helper/ws", get(support::helper_ws))
         .route("/mobile", get(support::mobile::setup))
+        .route("/join", get(support::mobile::landing).post(support::mobile::browser_join))
         .route("/mobile/join", get(support::mobile::landing).post(support::mobile::browser_join))
         .route("/mobile/setup.png", get(support::mobile::qr))
         .route("/mobile/android.apk", get(support::mobile::apk))

@@ -1,4 +1,4 @@
-// flyw8t attended support (browser screen view). Loaded only on /support/{id} and /s/session.
+// flyw8t attended support (browser screen view). Invitation, review and viewer pages.
 // The server relays signaling only after the participant allows; media is WebRTC between the
 // two browsers.
 //
@@ -20,17 +20,32 @@
     const hint = document.getElementById('join-hint');
     const invite = location.hash.slice(1);
     window.addEventListener('hashchange', () => { if (!location.hash || !invite) location.reload(); });
+    if (invite && !/^[A-Za-z0-9_-]{43}$/.test(invite)) {
+      hint.textContent = 'This link is incomplete. Ask for the original link or a new invitation.';
+      return;
+    }
+    // Detect the capture and verification APIs, never the phone model.
     if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function'
+        || typeof window.crypto?.subtle?.digest !== 'function'
         || typeof window.RTCPeerConnection?.generateCertificate !== 'function'
+        || typeof window.RTCCertificate?.prototype?.getFingerprints !== 'function'
         || typeof window.RTCDtlsTransport?.prototype?.getRemoteCertificates !== 'function') {
-      hint.textContent = 'This browser cannot share a verified screen. Open the same invitation in Chrome on your computer. Nothing was shared.';
+      hint.textContent = 'This browser can’t share your screen securely.';
+      document.getElementById('join-fallback').hidden = false;
+      const open = document.getElementById('open-app');
+      if (open && location.pathname === '/mobile/join') {
+        document.querySelector('#join-fallback details').open = true;
+      }
+      if (open && invite && location.pathname === '/join') {
+        open.hidden = false;
+        open.addEventListener('click', () => {
+          const current = location.hash.slice(1);
+          if (/^[A-Za-z0-9_-]{43}$/.test(current)) location.assign('/mobile/join#' + current);
+        });
+      }
       return;
     }
     if (invite) {
-      if (!/^[A-Za-z0-9_-]{43}$/.test(invite)) {
-        hint.textContent = 'This link is incomplete. Ask for the original link or a new invitation.';
-        return;
-      }
       const code = form.elements.namedItem('code');
       code.disabled = true;
       document.getElementById('manual-code').hidden = true;

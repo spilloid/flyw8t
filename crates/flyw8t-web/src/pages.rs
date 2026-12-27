@@ -3361,7 +3361,7 @@ pub fn support_list_page(
                 <p class="muted">"View only for up to 2 hours · Stay on your call for audio"</p>
                 <details class="setup-options">
                     <summary>"Set up a phone ahead of time"</summary>
-                    <p>"The invitation includes setup. To install early, send this link or show the setup QR. Neither starts a session."</p>
+                    <p>"The link checks for browser sharing first. To install early, send this link or show the setup QR. Neither starts a session."</p>
                     <a href="/mobile">"Phone setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download setup QR"</a>
                 </details>
             </section>
@@ -3463,7 +3463,7 @@ pub fn support_session_page_with_invite(
                         </div>
                         <p>"Or read them this 9-digit join code"</p>
                         <p id="mobile-code" class="code-big">{i.code}</p>
-                        <p class="muted">"Enter it in Flywat Support or at "<span class="mono">{format!("{}/join", i.entry_url)}</span></p>
+                        <p class="muted">"Enter it at "<span class="mono">{i.entry_url}</span></p>
                         <p class="muted">"Expires in "<span id="invite-remaining">{i.minutes}" minutes"</span>" or when used."</p>
                     </div>
                 </section>
@@ -3606,89 +3606,89 @@ fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -
     })
 }
 
-/// Both pages are inert. Only the app reads an invitation fragment, and no
-/// link on this page includes it. Previewing or installing cannot redeem it.
-pub fn mobile_page(join: bool, apk_available: bool, apple_mobile: bool) -> String {
-    if apple_mobile {
-        let purpose = if join { "Phone invitation" } else { "Phone setup" };
-        return participant_shell(
-            purpose,
-            false,
-            view! {
-                <div class="phone-install">
-                    <p class="muted">"Flywat alpha · "{purpose}</p>
-                    <h1>"Screen sharing on iPhone or iPad"</h1>
-                    {if join {
-                        view! {
-                            <p>"If Flywat Support is installed, open it and enter the 9-digit join code from the person helping you."</p>
-                            <p>"Tap Review invitation. Check the name before choosing Share screen and Start Broadcast."</p>
-                            <p class="muted">"Opening this page didn’t use the invitation."</p>
-                        }.into_any()
-                    } else {
-                        view! { <p>"This QR is for setup only. Nothing is being shared."</p> }.into_any()
-                    }}
-                    <p>"The iPhone app needs a private installation. If you don’t have it, stay on the call and tell the person helping you."</p>
-                </div>
-            },
-        );
-    }
-    let title = if join { "Join your support call" } else { "Set up Flywat Support" };
-    let download = if apk_available {
+fn android_download(apk_available: bool) -> impl IntoView {
+    if apk_available {
         view! {
             <p><a class="button" href="/mobile/android.apk" download="Flywat-Support.apk">"Download for Android"</a></p>
             <p>"Open the download and tap Install. If your phone blocks it, leave your protections on and tell the person helping you."</p>
         }.into_any()
     } else {
         view! { <p>"The download is unavailable. You can still use Flywat Support if it’s installed."</p> }.into_any()
-    };
+    }
+}
+
+/// Advance setup is independent of joining and cannot redeem invitations.
+pub fn mobile_page(apk_available: bool, apple_mobile: bool) -> String {
+    let title = if apple_mobile { "Set up an iPhone or iPad" } else { "Set up Flywat Support" };
     participant_shell(
-        title,
-        false,
+        title, false,
         view! {
             <div class="phone-install">
                 <p class="muted">"Flywat Support"</p>
                 <h1>{title}</h1>
-                {if join {
-                    view! {
-                        <p>"Nothing is shared yet. Your invitation stays open until it expires."</p>
-                        <h2>"First time?"</h2>
-                        {download}
-                        <p><strong>"After installing, tap the same link in your message or scan the same QR again."</strong></p>
-                        <div class="phone-reopen">
-                            <h2>"Already installed?"</h2>
-                            <p>"If the link brings you back here, open Flywat Support and enter the 9-digit join code from the person helping you."</p>
-                        </div>
-                        <p>"Tap Review request. Check the name before you tap Share screen. Choose Entire screen if you need to switch apps."</p>
-                    }.into_any()
+                <p>"This is setup only. Nothing is being shared."</p>
+                {if apple_mobile {
+                    view! { <p>"The iPhone app needs a private installation. When you get an invitation, open it in Safari to check if you can share without the app."</p> }.into_any()
                 } else {
-                    view! {
-                        <p>"This QR is for setup only. Installing the app shares nothing."</p>
-                        {download}
-                        <p>"On the call, tap the invitation you receive and choose Review request."</p>
-                    }.into_any()
+                    android_download(apk_available).into_any()
                 }}
-                <p class="muted">"View only for up to 2 hours. Compare the six security digits aloud. Tap Stop if they differ or when you finish. Locking alone may leave sharing active."</p>
+                <p>"On the call, open the invitation and check who’s asking before you share."</p>
             </div>
         },
     )
 }
 
-pub fn join_computer() -> String {
+pub fn join_page(apple: bool, android: bool, available: bool) -> String {
+    let fallback = if apple {
+        view! {
+            <p>"On this iPhone or iPad, open the invitation in Safari if you haven’t already."</p>
+            <p>"If you still see this message, open Flywat Support and enter the 9-digit code from your helper."</p>
+            <p>"Don’t have the app? Tell your helper. This iPhone app needs a private installation."</p>
+        }.into_any()
+    } else if android {
+        view! {
+            <p><button type="button" id="open-app" hidden=true>"Open Flywat Support"</button></p>
+            <p>"You can also open Flywat Support and enter the 9-digit code from your helper."</p>
+            <details class="setup-options">
+                <summary>"Need the app? Install it here"</summary>
+                {android_download(available)}
+                <p>"After installing, tap the original invitation again and choose Open Flywat Support."</p>
+            </details>
+        }.into_any()
+    } else {
+        view! { <p>"Open the same invitation in a browser that supports screen sharing, such as Chrome on a computer."</p> }.into_any()
+    };
     participant_shell(
         "Join support", true,
         view! {
             <div class="phone-install" id="join-screen">
                 <p class="muted">"Flywat Support"</p>
                 <h1>"Get help with this screen"</h1>
-                <p id="join-hint">"Check who’s asking before you decide. Nothing is shared yet."</p>
-                <form method="post" action="/mobile/join" id="join-request" class="stack" autocomplete="off" hidden=true>
+                <p id="join-hint" role="status">"Check who’s asking before you decide. Nothing is shared yet."</p>
+                <form method="post" action="/join" id="join-request" class="stack" autocomplete="off" hidden=true>
                     <label id="manual-code">"9-digit join code"
-                        <input name="code" type="text" inputmode="numeric" autocomplete="off" required=true maxlength="11" placeholder="123 456 789"/>
+                        <input name="code" type="text" inputmode="numeric" autocomplete="off" required=true maxlength="11" pattern="[0-9]{3} ?[0-9]{3} ?[0-9]{3}" placeholder="123 456 789"/>
                     </label>
                     <button type="submit">"Review request"</button>
                 </form>
+                <div id="join-fallback" hidden=true>
+                    {fallback}
+                    <p class="muted">"Opening this page didn’t use the invitation or share anything."</p>
+                </div>
                 <noscript>"Open your invitation in a browser with JavaScript enabled."</noscript>
             </div>
+        },
+    )
+}
+
+pub fn join_error(message: &str) -> String {
+    participant_shell(
+        "Join support", false,
+        view! {
+            <h1>"Couldn’t join"</h1>
+            <p role="alert">{message.to_owned()}</p>
+            <p>"Nothing was shared."</p>
+            <a href="/join">"Enter a join code"</a>
         },
     )
 }
@@ -3705,7 +3705,7 @@ pub fn join_review(id: uuid::Uuid, ice: &str, technician: &str, organization: &s
                 <p id="peer" hidden=true></p>
                 <p id="error" class="flash bad" role="alert"></p>
                 <div id="screen-permissions">
-                    <p>"You choose a tab, window or screen. View only, for up to 2 hours. No sound or control."</p>
+                    <p>"You choose what to share. View only, for up to 2 hours. No sound or control."</p>
                     <p>"Close private information first. Notifications may be visible and protected screens may look blank."</p>
                 </div>
                 <div id="decide" class="stack">
@@ -5225,24 +5225,19 @@ mod tests {
 
     #[test]
     fn mobile_install_and_reopen_pages_are_inert() {
-        for join in [true, false] {
-            for available in [true, false] {
-                let apple = mobile_page(join, available, true);
-                assert!(apple.contains("iPhone or iPad"));
-                assert_eq!(apple.contains("didn’t use the invitation"), join);
-                for unexpected in ["android.apk", "<a ", "<form", "<script", "/api/"] {
-                    assert!(!apple.contains(unexpected));
+        for available in [true, false] {
+            for apple in [true, false] {
+                let setup = mobile_page(available, apple);
+                let join = join_page(apple, !apple, available);
+                assert!(!setup.contains("<script") && !setup.contains("<form"));
+                for page in [&setup, &join] {
+                    assert_eq!(page.contains("iPhone or iPad"), apple);
+                    assert_eq!(page.contains("android.apk"), !apple && available);
+                    assert!(!page.contains("/mobile/join"));
                 }
-                let html = mobile_page(join, available, false);
-                assert_eq!(html.contains("First time?"), join);
-                assert_eq!(html.contains("/mobile/android.apk"), available);
-                assert_eq!(html.contains("9-digit join code"), join);
-                assert!(!html.contains("<form"));
-                assert!(!html.contains("<script"));
-                assert!(!html.contains("/api/"));
-                assert!(!html.contains("/mobile/join"));
-                assert!(html.contains("2 hours"));
-                assert!(html.contains("Stop"));
+                assert!(join.contains(r#"action="/join""#));
+                assert!(join.contains(r#"id="join-fallback" hidden"#));
+                assert_eq!(join.contains("open-app"), !apple);
             }
         }
     }
@@ -5274,8 +5269,8 @@ mod tests {
         let invitation = SupportInvite {
             session_id: id,
             code: "123 456 789".into(),
-            link: "https://support.example/mobile/join#fixture".into(),
-            entry_url: "https://support.example/mobile".into(),
+            link: "https://support.example/join#fixture".into(),
+            entry_url: "https://support.example/join".into(),
             minutes: 10,
         };
         let mut session = SupportSessionView {

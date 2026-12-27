@@ -89,8 +89,8 @@ pub(super) async fn issue(state: &Shared, p: &Principal, form: &Form) -> AppResu
     let invitation = SupportInvite {
         session_id: id,
         code: format!("{} {} {}", &code[..3], &code[3..6], &code[6..]),
-        link: format!("{}/mobile/join#{invite}", state.config.public_url),
-        entry_url: format!("{}/mobile", state.config.public_url),
+        link: format!("{}/join#{invite}", state.config.public_url),
+        entry_url: format!("{}/join", state.config.public_url),
         minutes: state.config.support_invite_ttl.as_secs() / 60,
     };
     Ok(with_csp(
@@ -136,7 +136,7 @@ pub(crate) async fn redeem(
 
 const JOIN_COOKIE: &str = "__Host-flywat_join";
 
-// A computer may explicitly review the same invitation. The fragment stays
+// Any capable browser may explicitly review the same invitation. The fragment stays
 // client-side until that click. Native participants never use this form.
 pub(crate) async fn browser_join(
     State(state): State<Shared>,
@@ -144,7 +144,7 @@ pub(crate) async fn browser_join(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !state.config.is_alpha || !same_origin(&state, &headers) || is_phone(&headers) {
+    if !state.config.is_alpha || !same_origin(&state, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let form = Form::parse(&body);
@@ -410,16 +410,18 @@ async fn page(state: &Shared, headers: &HeaderMap, join: bool) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
     let apple_mobile = apple_mobile(headers);
-    let computer = join && !is_phone(headers);
-    let available = !computer && !apple_mobile && release().await.is_some();
-    let html = if computer {
-        flyw8t_web::join_computer()
+    // The device hint only selects fallback instructions. Every browser
+    // gets the same opportunity to share, even with the app installed.
+    let android = !apple_mobile && is_phone(headers);
+    let available = !apple_mobile && (!join || android) && release().await.is_some();
+    let html = if join {
+        flyw8t_web::join_page(apple_mobile, android, available)
     } else {
-        flyw8t_web::mobile_page(join, available, apple_mobile)
+        flyw8t_web::mobile_page(available, apple_mobile)
     };
     // Same-origin forms need an Origin header. The fragment is never
     // part of an HTTP Referer, and no external destination receives one.
-    let policy = if computer { "same-origin" } else { "no-referrer" };
+    let policy = if join { "same-origin" } else { "no-referrer" };
     with_csp((
         [
             (header::REFERRER_POLICY, policy),

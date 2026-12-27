@@ -27,7 +27,7 @@ async fn issue(server: &TestServer, admin: &Browser, org: Uuid) -> Invite {
         code: extract(&response.body, r#"(\d{3} \d{3} \d{3})<"#)
             .unwrap()
             .replace(' ', ""),
-        link_token: extract(&response.body, r"/mobile/join#([A-Za-z0-9_-]{43})").unwrap(),
+        link_token: extract(&response.body, r"/join#([A-Za-z0-9_-]{43})").unwrap(),
     }
 }
 
@@ -61,7 +61,7 @@ async fn phone(server: &TestServer, token: &str) -> Option<Ws> {
 async fn mobile_single_use_isolation_consent_and_timeout() {
     let (server, admin, org) = pilot().await;
     let inv = issue(&server, &admin, org).await;
-    for path in ["/mobile", "/mobile/join"] {
+    for path in ["/mobile", "/join", "/mobile/join"] {
         let response = server
             .request(
                 Request::get(path)
@@ -77,7 +77,7 @@ async fn mobile_single_use_isolation_consent_and_timeout() {
         assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
         assert!(response.body.contains("iPhone or iPad"));
         assert!(!response.body.contains("android.apk"));
-        assert!(!response.body.contains("<script"));
+        assert_eq!(response.body.contains("<script"), path != "/mobile");
     }
     assert_eq!(db_state(&server, inv.session).await, "waiting");
     let mut tech = ws(
@@ -287,18 +287,25 @@ async fn one_invitation_explicit_review_is_bound_to_one_device() {
     let inv = issue(&server, &admin, org).await;
     let origin = origin(&server).unwrap();
     let body = form(&[("code", &inv.code)]);
-    for (ua, site) in [("Android", origin.as_str()), ("iPhone", origin.as_str()), ("Desktop", "https://elsewhere.invalid")] {
-        let response = server.request(Request::post("/mobile/join")
-        .header(header::HOST, server.addr.to_string())
-            .header(header::ORIGIN, site)
+    for ua in ["Android", "iPhone", "Desktop"] {
+        let response = server.request(Request::post("/join")
+            .header(header::HOST, server.addr.to_string())
+            .header(header::ORIGIN, "https://elsewhere.invalid")
             .header(header::USER_AGENT, ua)
             .body(Body::from(body.clone())).unwrap()).await;
         assert_eq!(response.status, StatusCode::FORBIDDEN);
     }
     assert_eq!(db_state(&server, inv.session).await, "waiting");
-    let response = server.request(Request::post("/mobile/join")
+    let invalid = server.request(Request::post("/join")
         .header(header::HOST, server.addr.to_string())
         .header(header::ORIGIN, origin.as_str())
+        .body(Body::from(format!("invite={}", "A".repeat(43)))).unwrap()).await;
+    assert_eq!(invalid.status, StatusCode::NOT_FOUND);
+    assert!(invalid.body.contains(r#"href="/join""#) && !invalid.body.contains("action="));
+    let response = server.request(Request::post("/join")
+        .header(header::HOST, server.addr.to_string())
+        .header(header::ORIGIN, origin.as_str())
+        .header(header::USER_AGENT, "Android")
         .body(Body::from(body)).unwrap()).await;
     assert_eq!(response.status, StatusCode::OK);
     assert!(response.body.contains("Share screen"));
