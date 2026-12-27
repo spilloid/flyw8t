@@ -2,7 +2,7 @@ name: release
 
 # A pushed tag `vX.Y.Z` builds the server, agent, MCP adapter and script signer for Windows and Linux,
 # including the native technician app on Windows, and publishes them
-# with SHA-256 sums, as a GitHub pre-release whose notes are that version's CHANGELOG section.
+# with SHA-256 sums, as a full GitHub release whose notes are that version's CHANGELOG section.
 # It also pushes the server image to ghcr.io/<owner>/flyw8t-server:X.Y.Z (unsigned; the release
 # notes carry its digest).
 # Windows binaries are Authenticode-signed with Azure Artifact Signing and verified before
@@ -198,11 +198,20 @@ jobs:
           printf '\n### Server image\n\x60%s\x60 (unsigned; pin the digest)\n' "$IMAGE_REF" >> release-metadata/notes.md
         env:
           IMAGE_REF: ${{ needs.image.outputs.ref }}
-      - name: Publish pre-release
+      - name: Publish full release and verify Latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh release upload "$GITHUB_REF_NAME" dist/*.exe dist/*-unknown-linux-gnu dist/SHA256SUMS
           python3 mobile/android/release-apk.py check "$GITHUB_REF_NAME" dist
-          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --verify-tag --title "flyw8t $GITHUB_REF_NAME (pre-release)" --notes-file release-metadata/notes.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease=false --latest --verify-tag --title "flyw8t $GITHUB_REF_NAME" --notes-file release-metadata/notes.md
+          for attempt in 1 2 3 4 5; do
+            if gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+              jq -e --arg tag "$GITHUB_REF_NAME" '.tag_name == $tag and .draft == false and .prerelease == false' > /dev/null; then
+              exit 0
+            fi
+            sleep "$((attempt * 2))"
+          done
+          echo "::error::Verify the published tag and Latest status before retrying. Do not re-upload the assets."
+          exit 1

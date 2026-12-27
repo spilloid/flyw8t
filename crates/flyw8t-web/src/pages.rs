@@ -190,7 +190,7 @@ fn console_frame(
             view! { <div class="console-nav-group"><span class="console-nav-label">{group}</span>{links}</div> }
         })
         .collect_view();
-    let version = format!("flyw8t {} · pre-release", ctx.version);
+    let version = format!("flyw8t {}", ctx.version);
     let flash = ctx.flash.clone().map(|f| {
         let class = if f.ok {
             "console-flash flash ok"
@@ -5473,7 +5473,10 @@ mod tests {
             )
         };
         let context = ctx();
-        assert!(!render_console(&context).contains("alpha-marker"));
+        let console = render_console(&context);
+        assert!(console.contains("flyw8t 9.9.9"));
+        assert!(!console.contains("pre-release"));
+        assert!(!console.contains("alpha-marker"));
         assert!(!login_page(None, false, "", false, false).contains("alpha-marker"));
         let alpha = PageCtx {
             is_alpha: true,
