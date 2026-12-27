@@ -3,9 +3,10 @@ use flyw8t_server::support::turn::TurnConfig;
 
 const SECRET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-async fn relay_server(alpha: bool) -> TestServer {
+async fn relay_server(alpha: bool, mobile: bool) -> TestServer {
     let mut cfg = test_config(&fresh_database().await);
     cfg.is_alpha = alpha;
+    cfg.mobile_support = mobile;
     cfg.turn = TurnConfig::from_settings(|k| match k {
         "FLYW8T_TURN_PROVIDER" => Some("coturn".into()),
         "FLYW8T_TURN_SECRET" => Some(SECRET.into()),
@@ -39,9 +40,13 @@ async fn page(server: &TestServer, path: &str, cookie: &str) -> common::Response
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn product_turn_is_for_the_owner_and_bound_browser_only() {
-    let server = relay_server(false).await;
+    let server = relay_server(false, false).await;
     let admin = server.admin_sudo().await;
     let org = admin.create_org(&server, "Relay").await;
+    assert_eq!(
+        page(&server, "/join", "").await.status,
+        StatusCode::NOT_FOUND
+    );
     let tech = add_user(
         &server,
         &admin,
@@ -83,7 +88,17 @@ async fn product_turn_is_for_the_owner_and_bound_browser_only() {
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn unified_turn_requires_explicit_join_and_preserves_native_shape() {
-    let server = relay_server(true).await;
+    verify_invitation(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn production_uses_automatic_ice_for_opted_in_mobile_sessions() {
+    verify_invitation(false).await;
+}
+
+async fn verify_invitation(alpha: bool) {
+    let server = relay_server(alpha, !alpha).await;
     let admin = server.admin_sudo().await;
     let org = admin.create_org(&server, "Relay").await.to_string();
     for native in [true, false] {
@@ -96,7 +111,7 @@ async fn unified_turn_requires_explicit_join_and_preserves_native_shape() {
             .await;
         assert!(has_relay(&invite));
         assert!(!invite.body.contains("outside.example"));
-        assert!(invite.body.contains("iceTransportPolicy"));
+        assert_eq!(invite.body.contains("iceTransportPolicy"), alpha);
         let token = extract(&invite.body, r"/join#([A-Za-z0-9_-]{43})").unwrap();
         assert!(!has_relay(&page(&server, "/join", "").await));
         let response = if native {
@@ -120,8 +135,8 @@ async fn unified_turn_requires_explicit_join_and_preserves_native_shape() {
                 .await
         };
         assert_eq!(response.status, StatusCode::OK);
-        assert!(!has_relay(&response));
-        assert!(response.body.contains("turn:outside.example:3478"));
+        assert_eq!(has_relay(&response), !alpha);
+        assert_eq!(response.body.contains("turn:outside.example:3478"), alpha);
         assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
         if native {
             let ice = &response.json()["ice_servers"];
@@ -129,7 +144,7 @@ async fn unified_turn_requires_explicit_join_and_preserves_native_shape() {
             assert!(ice[0]["credential"].is_string());
             assert!(!response.body.contains("iceTransportPolicy"));
         } else {
-            assert!(response.body.contains("iceTransportPolicy"));
+            assert_eq!(response.body.contains("iceTransportPolicy"), alpha);
         }
     }
     server.stop().await;

@@ -239,12 +239,16 @@ For **RDP**, the deployment operator sets `FLYW8T_GUACAMOLE_URL` to the HTTPS ba
 
 **Terminal** and **Run Script** remain in Flyw8t. The device page’s **Direct Windows tools** section carries the existing Technician launch options.
 
-## Attended phone viewing on alpha
+<a id="attended-phone-viewing-on-alpha"></a>
+
+## Attended phone viewing
+
+See the [phone setup and acceptance guide](phone-sharing.md) for Safari, Android and self-hosted deployments.
 
 Sign in and open **Support → Help someone**. Select the organization if prompted
 and choose **Create invitation** while on a voice call. Stay on that
 viewer page. The participant can scan the QR, tap the private link, or type the
-nine-digit join code at /join or in Flywat Support. **New invitation** retires an unused
+nine-digit join code at /join or in the Android app. **New invitation** retires an unused
 invitation. If someone has already joined, end that session first.
 
 Use the public **Android setup** page at `/mobile` ahead of time. The QR at
@@ -256,7 +260,7 @@ screen picker and certificate verification before offering web review.
 If unavailable, only an explicit Android app handoff opens the verified
 /mobile/join path. The single-use token stays in the fragment until review.
 Page loads and install downloads never redeem it. Return to the invitation
-after installation or open Flywat Support directly and enter the code.
+after installation or open the Android app directly and enter the code.
 
 Check the server and technician, close sensitive screens and review the
 notification warning. After **Share screen**, choose **Entire screen** in
@@ -269,7 +273,7 @@ In a supported browser, only
 **Review request** spends the invitation. Its single-use HttpOnly credential
 is restricted to a same-origin browser socket. The app uses its existing
 bearer credential. A browser credential cannot become a native one.
-The iPhone development app accepts the code without Universal Links.
+Compatible iPhones can join directly in Safari without an installation.
 
 The immutable mobile invitation event marks a view-only session in the existing
 state machine. It cannot grant MCP screenshots or control. Legacy requests remain separate from unified invitations. Both use the existing rate budgets. The app redeems
@@ -282,13 +286,13 @@ local deadline and must close on a silent or lost connection.
 
 ### Deployment and checks
 
-Use `FLYW8T_ENVIRONMENT=alpha` and a configured HTTPS public origin. Mount
+Configure an HTTPS public origin. Set `FLYW8T_MOBILE_SUPPORT=true` on production. Alpha deployments enable phone invitations by default. Mount
 the verified APK read-only at `/opt/flywat/mobile/android.apk`. Supply its
 lowercase SHA-256 in `FLYW8T_ANDROID_SHA256` and the colon-delimited SHA-256
 certificate fingerprint in `FLYW8T_ANDROID_SIGNER`. On every release verify
 the APK signature, package and scoped intent filter before publishing those
 pins. A missing or mismatched file suppresses the download and domain
-association. Restart the alpha server when changing the release. Mobile ICE
+association. Restart the server when changing the release. Mobile ICE
 uses `FLYW8T_MOBILE_ICE_SERVERS` when set, otherwise the existing ICE array.
 STUN alone does not guarantee connectivity through restrictive NAT.
 Follow [TURN validation on alpha](turn.md#validate-on-alpha) to test direct

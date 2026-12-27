@@ -26,7 +26,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_YUV_MATRIX, MF_VERSION,
 };
-#[cfg(test)]
+#[cfg(all(test, feature = "native-encoder-test"))]
 use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
 };
@@ -158,7 +158,7 @@ impl Encoder {
         self.collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native-encoder-test"))]
     pub(super) fn finish(mut self) -> Result<Vec<AccessUnit>> {
         // SAFETY: this is the final operation on the configured synchronous transform.
         unsafe {
