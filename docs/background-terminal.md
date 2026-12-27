@@ -59,7 +59,7 @@ For signed-in-user acceptance, have the Windows participant decline the first re
 
 ## Direct SSH
 
-Under **Technician and connection options**, **Open direct SSH** opens the existing Windows OpenSSH client over a LAN or VPN route. Specify the computer and **SSH account**. The account field accepts a user name or `DOMAIN\user`. Leave it blank for OpenSSH's default or enter `user@computer` in the computer field. OpenSSH authenticates each session independently.
+Under **More device actions** (…), **Open direct SSH** opens the existing Windows OpenSSH client over a LAN or VPN route. Specify the computer and **SSH account**. The account field accepts a user name or `DOMAIN\user`. Leave it blank for OpenSSH's default or enter `user@computer` in the computer field. OpenSSH authenticates each session independently.
 
 `flyw8t-agent terminal-check` checks for a local SSH 2.0 greeting on port 22. The enrolled browser terminal uses the Flyw8t agent connection.
 

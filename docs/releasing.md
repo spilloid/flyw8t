@@ -10,7 +10,7 @@
    | Windows x64 (MSVC) | `flyw8t-server`, `flyw8t-agent`, `flyw8t-mcp`, `flyw8t-sign`, `flyw8t-technician` |
    | Linux x64 (GNU) | `flyw8t-server`, `flyw8t-agent`, `flyw8t-mcp`, `flyw8t-sign` |
 
-   Filenames include the tag and Rust target triple. Windows filenames end in `.exe`.
+   From 0.5.0 onward, the manifest also covers the signed ARM64 Android package. Desktop and server filenames include the tag and Rust target triple. Windows filenames end in `.exe`.
 5. Check the digest of `ghcr.io/spilloid/flyw8t-server:X.Y.Z` in the release notes and pin deployments to that digest. The image is unsigned. A new package on GitHub starts **private**. Give deployments a pull credential or make the package public once in its package settings.
 
 Every release is a pre-release while `docs/threat-model.md` lists blocking open items. Do not describe a release as production-ready.
@@ -100,7 +100,7 @@ matching site and for another site before removing the trial service. The
 rehearsal uses disposable Windows runners.
 
 1. Sign in with a clean Windows user account. Place the signed technician executable in the directory where it will stay. Launch it and select **Browser links → Enable for this Windows user**. Close the app.
-2. Sign in to the candidate web console and open a Windows device. Under **Connect**, try **Open physical desktop** and **Sign in with RDP**. Expand **Technician and connection options** to try **Help a Windows session through Technician** and **Open direct SSH**. Accept the browser's external-app prompt if shown. For each link, confirm that the app shows the intended computer and mode and waits for the technician to continue. Close the app between checks.
+2. Sign in to the candidate web console and open a Windows device. Open **More device actions** (…). Try **Open physical desktop in Technician**, **Sign in with RDP**, **Help a Windows session through Technician** and **Open direct SSH**. Accept the browser's external-app prompt if shown. For each link, confirm that the app shows the intended computer and mode and waits for the technician to continue. Close the app between checks.
 3. Remove the registration from **Browser links**, close the app, and repeat the browser launch. Confirm that Windows no longer opens that copy of the technician app. Record the candidate SHA, Windows and browser versions, and result.
 
 The executable also accepts `--register-protocol` and `--unregister-protocol` for per-user setup from a deployment script.
