@@ -432,9 +432,18 @@ async fn a_windows_installer_only_enrolls_into_its_selected_site() {
         let installer = if download == "intune" {
             let files = intune_bundle::unpack(&bytes, &detection.body);
             assert!(files.detector.starts_with("\u{feff}".as_bytes()));
-            assert!(String::from_utf8(files.uninstall)
-                .unwrap()
-                .contains("service uninstall"));
+            // The packaged setup reads its own console identity. A global
+            // service uninstall could remove an unrelated installation.
+            let uninstall = String::from_utf8(files.uninstall).unwrap();
+            assert_eq!(
+                uninstall.lines().collect::<Vec<_>>(),
+                [
+                    "@echo off",
+                    "setlocal",
+                    r#""%~dp0Flyw8t-Setup-x64.exe" --uninstall"#,
+                    "exit /b %errorlevel%"
+                ]
+            );
             files.installer
         } else {
             bytes.to_vec()
