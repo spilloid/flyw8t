@@ -1,0 +1,4 @@
+// The optional Local.xcconfig belongs only on the device owner's machine.
+FLYWAT_HOST = support.example.invalid
+FLYWAT_BUNDLE = org.example.flywatpersonal
+#include? "Local.xcconfig"

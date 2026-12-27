@@ -46,9 +46,14 @@ enum Server {
 
     static func redeem(invite: String?, code: String) async throws -> Invitation {
         let fields: [String: String]
+        #if FLYWAT_CODE_ONLY
+        guard invite == nil, let digits = Policy.code(code) else { throw Failure.refused }
+        fields = ["code": digits]
+        #else
         if let invite { fields = ["invite": invite] }
         else if let digits = Policy.code(code) { fields = ["code": digits] }
         else { throw Failure.refused }
+        #endif
         var request = URLRequest(url: URL(string: "https://\(host)/api/support/mobile/redeem")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

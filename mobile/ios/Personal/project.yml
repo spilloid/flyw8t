@@ -1,0 +1,57 @@
+name: FlywatPersonal
+options:
+  xcodeVersion: '16.4'
+  deploymentTarget:
+    iOS: '18.5'
+configFiles:
+  Debug: Defaults.xcconfig
+  Release: Defaults.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    SUPPORTED_PLATFORMS: iphoneos
+    TARGETED_DEVICE_FAMILY: '1'
+    SUPPORTS_MACCATALYST: NO
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) FLYWAT_CODE_ONLY
+    MARKETING_VERSION: '0.1.0'
+    CURRENT_PROJECT_VERSION: '2'
+targets:
+  Flywat:
+    platform: iOS
+    type: application
+    sources:
+      - Host/Flywat.swift
+      - Shared/Policy.swift
+      - Shared/Invitation.swift
+      - Shared/Handoff.swift
+    dependencies:
+      - target: Broadcast
+        embed: true
+      - framework: Frameworks/WebRTC.framework
+        embed: true
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FLYWAT_BUNDLE)
+        INFOPLIST_FILE: Info.plist
+  Broadcast:
+    platform: iOS
+    type: app-extension
+    sources: [Shared, Broadcast/SampleHandler.swift]
+    dependencies:
+      - framework: Frameworks/WebRTC.framework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(FLYWAT_BUNDLE).broadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../../Frameworks'
+schemes:
+  FlywatPersonal:
+    build:
+      targets:
+        Flywat: all

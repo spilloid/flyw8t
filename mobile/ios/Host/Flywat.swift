@@ -54,15 +54,18 @@ private struct Support: View {
                     }
                     Button("Stop", role: .destructive) { model.stop() }.buttonStyle(.borderedProminent)
                 } else {
+                    #if FLYWAT_CODE_ONLY
+                    Text("Type the nine-digit join code from your technician.")
+                    joinCodeField
+                    #else
                     if model.invite == nil {
                         Text("Open the invitation on this phone or type the nine-digit join code.")
-                        TextField("Nine-digit join code", text: $model.code)
-                            .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
-                            .font(.title2.monospacedDigit()).privacySensitive()
+                        joinCodeField
                     } else {
                         Text("You opened an invitation. Review it to see who is asking. Nothing is shared yet.")
                         Button("Use a join code") { model.invite = nil }
                     }
+                    #endif
                     Button("Review invitation") { model.review() }
                         .buttonStyle(.borderedProminent)
                         .disabled(model.invite == nil && Policy.code(model.code) == nil)
@@ -75,10 +78,18 @@ private struct Support: View {
         }
         .overlay { if phase != .active { Color(.systemBackground).ignoresSafeArea() } }
         .onReceive(tick) { _ in model.refresh() }
+        #if !FLYWAT_CODE_ONLY
         .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
             if let url = activity.webpageURL { model.open(url) }
         }
         .onOpenURL { model.open($0) }
+        #endif
+    }
+
+    private var joinCodeField: some View {
+        TextField("Nine-digit join code", text: $model.code)
+            .keyboardType(.numberPad).textFieldStyle(.roundedBorder)
+            .font(.title2.monospacedDigit()).privacySensitive()
     }
 }
 
@@ -100,12 +111,15 @@ private struct Support: View {
         Handoff.clear()
     }
 
+    #if !FLYWAT_CODE_ONLY
     func open(_ url: URL) {
         guard !waiting, !busy, invitation == nil else { return }
         invite = Policy.invite(url, host: Server.host)
         code = ""
         message = invite == nil ? "Invalid link. Ask for a fresh invitation." : ""
     }
+
+    #endif
 
     func review() {
         guard !waiting, !busy, invitation == nil else { return }
