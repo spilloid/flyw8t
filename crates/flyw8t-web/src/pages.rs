@@ -3589,16 +3589,28 @@ pub fn support_session_page_with_invite(
         ctx,
         Nav::Support,
         None,
-        script.then_some("/static/support.js"),
+        script.then_some(support_script_url()),
         body,
     )
+}
+
+// An edge or browser cache may keep the previous ICE policy implementation
+// across a deployment. Both peers need the script embedded with this HTML.
+fn support_script_url() -> &'static str {
+    static URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use base64::Engine;
+        let digest = ring::digest::digest(&ring::digest::SHA256, crate::SUPPORT_JS.as_bytes());
+        let version = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        format!("/static/support.js?v={version}")
+    });
+    URL.as_str()
 }
 
 /// The participant's pages: no account, no navigation.
 fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -> String {
     render(view! {
         <html lang="en">
-            {head(format!("{title} · flyw8t"), None, script.then_some("/static/support.js"))}
+            {head(format!("{title} · flyw8t"), None, script.then_some(support_script_url()))}
             <body class="login">
                 <main class="card narrow">{body}</main>
             </body>
@@ -5298,6 +5310,11 @@ mod tests {
         let render =
             |s| support_session_page_with_invite(&context, s, "[]", Some(invitation.clone()));
         let html = render(session.clone());
+        let src = format!(r#"src="{}""#, support_script_url());
+        assert!(src.starts_with(r#"src="/static/support.js?v="#));
+        assert!(html.contains(&src));
+        assert!(join_page(true, false, false).contains(&src));
+        assert!(join_review(id, "[]", "Helper", "Sample", "example.org").contains(&src));
         assert!(html.contains(r#"data-mobile="1""#));
         assert!(html.contains(r#"data-invite-ms="600000""#));
         assert!(html.contains(r#"class="qr""#));
