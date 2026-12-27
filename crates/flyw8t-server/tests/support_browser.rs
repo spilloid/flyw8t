@@ -50,6 +50,16 @@ struct Cdp {
 
 impl Cdp {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
+        let reply = self.exchange(session, method, params).await;
+        assert!(
+            reply.get("error").is_none(),
+            "CDP call failed for {method} (code {:?})",
+            reply["error"]["code"].as_i64()
+        );
+        reply["result"].clone()
+    }
+
+    async fn exchange(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
         let mut msg = json!({"id": id, "method": method, "params": params});
@@ -65,8 +75,7 @@ impl Cdp {
                 .unwrap();
             let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             if v["id"] == id {
-                assert!(v.get("error").is_none(), "CDP call failed for {method}");
-                return v["result"].clone();
+                return v;
             }
         }
     }
@@ -145,7 +154,30 @@ impl Cdp {
     async fn wait_for(&mut self, session: &str, what: &str, expr: &str, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.eval(session, expr).await == Value::Bool(true) {
+            // A form post can destroy the old execution context during a
+            // read. Only poll the predicate again, never replay an action.
+            let reply = self
+                .exchange(
+                    Some(session),
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+                )
+                .await;
+            if let Some(error) = reply.get("error") {
+                assert!(
+                    error["code"] == -32000
+                        && matches!(
+                            error["message"].as_str(),
+                            Some(
+                                "Inspected target navigated or closed"
+                                    | "Execution context was destroyed."
+                                    | "Cannot find context with specified id"
+                            )
+                        ),
+                    "CDP failed while waiting for {what} (code {:?})",
+                    error["code"].as_i64()
+                );
+            } else if reply["result"]["result"]["value"] == true {
                 return;
             }
             if tokio::time::Instant::now() > deadline {
