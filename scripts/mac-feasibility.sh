@@ -7,7 +7,11 @@ out="$PWD/target/mac-feasibility"
 app="$out/Flyw8tMacProbe.app"
 mkdir -p "$app/Contents/MacOS"
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
-xcrun swiftc -swift-version 5 -sdk "$sdk" -target "$(uname -m)-apple-macos13.0" \
+arch=$(uname -m)
+if [[ "${1:-}" == --build-only && -n "${MAC_PROBE_ARCH:-}" ]]; then
+  case "$MAC_PROBE_ARCH" in arm64|x86_64) arch=$MAC_PROBE_ARCH ;; *) exit 64 ;; esac
+fi
+xcrun swiftc -swift-version 5 -sdk "$sdk" -target "${arch}-apple-macos13.0" \
   -framework AppKit -framework ApplicationServices -framework ScreenCaptureKit \
   -framework CoreMedia -framework CoreVideo scripts/mac-feasibility.swift \
   -o "$app/Contents/MacOS/Flyw8tMacProbe"

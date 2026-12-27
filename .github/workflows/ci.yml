@@ -155,10 +155,16 @@ jobs:
 
   mac-probe:
     name: Mac feasibility probe compiles (no runtime gate)
-    runs-on: macos-latest
+    # The hosted arm64 pool can exhaust its queue before the job is acquired.
+    # The Intel SDK builds and signs both architectures without running the probe.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - run: bash scripts/mac-feasibility.sh --build-only
+      - name: Verify the same probe also builds for Apple silicon
+        run: |
+          MAC_PROBE_ARCH=arm64 bash scripts/mac-feasibility.sh --build-only
+          xcrun lipo target/mac-feasibility/Flyw8tMacProbe.app/Contents/MacOS/Flyw8tMacProbe -verify_arch arm64
 
   standards:
     name: Company standards (STD-002, STD-003, STD-007)
