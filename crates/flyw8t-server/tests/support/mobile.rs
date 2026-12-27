@@ -265,6 +265,13 @@ async fn mobile_expired_denied_and_disconnected_sessions_cannot_resume() {
             if mode == "disconnect" {
                 drop(part);
                 assert_eq!(recv_kind(&mut tech, "ended").await["state"], "closed");
+                let reason: String =
+                    sqlx::query_scalar("SELECT end_reason FROM support_sessions WHERE id=$1")
+                        .bind(inv.session)
+                        .fetch_one(&server.state.db)
+                        .await
+                        .unwrap();
+                assert_eq!(reason, "participant left");
             } else if mode == "heartbeat_limit" {
                 // Exercise the socket's own clock check without calling sweep.
                 sqlx::query("UPDATE support_sessions SET consented_at=now()-interval '7201 seconds' WHERE id=$1")
@@ -287,6 +294,63 @@ async fn mobile_expired_denied_and_disconnected_sessions_cannot_resume() {
             StatusCode::NOT_FOUND
         );
     }
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn mobile_silent_participant_times_out_with_socket_still_open() {
+    let (server, admin, org) = pilot().await;
+    let inv = issue(&server, &admin, org).await;
+    let mut tech = ws(
+        &server,
+        &format!("/api/support/{}/ws", inv.session),
+        &admin.cookie,
+        origin(&server),
+    )
+    .await
+    .unwrap();
+    until_state(&mut tech, "waiting").await;
+    let body = redeem(&server, json!({"code":inv.code})).await.json();
+    let started = std::time::Instant::now();
+    let mut part = phone(&server, body["token"].as_str().unwrap())
+        .await
+        .unwrap();
+    until_state(&mut part, "authorizing").await;
+    send(&mut part, json!({"type":"approve"})).await;
+    until_state(&mut tech, "connecting").await;
+    // Leave the participant socket open without answering its
+    // heartbeats. The technician remains responsive throughout.
+    tokio::time::timeout(Duration::from_secs(25), async {
+        loop {
+            let message = recv(&mut tech).await;
+            match message["type"].as_str() {
+                Some("heartbeat") => send(&mut tech, json!({"type":"heartbeat"})).await,
+                Some("ended") => {
+                    assert_eq!(message["state"], "closed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("silent participant must be disconnected");
+    assert!(started.elapsed() >= Duration::from_secs(15));
+    let (reason, cleared): (String, bool) = sqlx::query_as(
+        "SELECT end_reason, participant_hash IS NULL AND invite_hash IS NULL AND code_hash IS NULL
+         FROM support_sessions WHERE id=$1",
+    )
+    .bind(inv.session)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(reason, "participant heartbeat timeout");
+    assert!(cleared);
+    assert_eq!(
+        redeem(&server, json!({"invite":inv.link_token})).await.status,
+        StatusCode::NOT_FOUND
+    );
     server.stop().await;
 }
 

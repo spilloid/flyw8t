@@ -1746,6 +1746,7 @@ async fn run_socket(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(4));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_reply = Instant::now();
+    let mut missed_heartbeat = false;
     let mut bucket = Bucket::new();
     let mut every = tokio::time::interval_at(
         tokio::time::Instant::now() + SESSION_RECHECK,
@@ -1784,13 +1785,14 @@ async fn run_socket(
                 }
             }
             _ = heartbeat.tick(), if mobile => {
-                if last_reply.elapsed() >= Duration::from_secs(15)
-                    || !mobile::heartbeat(&state, id, side).await {
+                let silent = last_reply.elapsed() >= Duration::from_secs(15);
+                if silent || !mobile::heartbeat(&state, id, side).await {
                     // Expiry may have cancelled this socket inside heartbeat.
                     // Let the biased close arm deliver its final notice.
                     if close.is_cancelled() {
                         continue;
                     }
+                    missed_heartbeat = silent;
                     break;
                 }
             }
@@ -1849,7 +1851,11 @@ async fn run_socket(
     // step, the helper going away ends it (its token is spent, it cannot come back), and so
     // does the person's browser (the page told them it stopped; the helper must not then be
     // able to start control). If the state cannot be read, fail closed and end it.
+    // A silent peer and a socket close both stop sharing. Distinguish them
+    // using only server observations, without logging any client payload.
     let reason = match side {
+        Side::Technician if missed_heartbeat => "technician heartbeat timeout",
+        Side::Participant if missed_heartbeat => "participant heartbeat timeout",
         Side::Technician => "technician left",
         Side::Participant => "participant left",
         Side::Helper => "helper closed",
