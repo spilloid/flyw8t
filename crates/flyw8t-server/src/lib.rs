@@ -14,6 +14,7 @@ pub mod agent_update_release;
 pub mod api;
 pub mod audit;
 pub mod auth;
+mod browser_rdp;
 pub mod client_ip;
 pub mod config;
 mod desktop_admission;
@@ -35,6 +36,7 @@ mod hosted_handoff;
 pub mod jobs;
 pub mod metrics;
 pub mod mfa;
+mod migrations;
 pub mod network;
 pub mod oidc;
 pub mod passkeys;
@@ -104,7 +106,7 @@ pub async fn init(config: Config) -> anyhow::Result<Shared> {
         .connect(&config.database_url)
         .await
         .context("connecting to PostgreSQL")?;
-    MIGRATOR.run(&db).await.context("applying migrations")?;
+    migrations::run(&db).await.context("applying migrations")?;
     if let Some((_, rp_id)) = flyw8t_protocol::webauthn::origin_and_rp_id(&config.public_url) {
         if !flyw8t_protocol::webauthn::rp_id_usable(&rp_id) {
             tracing::warn!(
@@ -263,6 +265,12 @@ pub fn router(state: Shared) -> Router {
         .route("/probe/heartbeat", post(network::heartbeat))
         .route("/devices/{id}", get(web::device))
         .route("/devices/{id}/activity", get(web::device_activity))
+        .route("/devices/{id}/join", get(support::join_device))
+        .route("/devices/{id}/rdp", post(browser_rdp::open))
+        .route(
+            "/devices/{id}/rdp/settings",
+            get(browser_rdp::settings).post(browser_rdp::save),
+        )
         .route(
             "/devices/{id}/physical-console/check",
             post(web::check_physical_console),
@@ -336,6 +344,10 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/scripts/{id}/revisions/{number}/approvals",
             post(trust::upload_approval),
+        )
+        .route(
+            "/scripts/{id}/revisions/{number}/approvals/passkey",
+            post(trust::browser_approval::approve),
         )
         .route(
             "/devices/{id}/scripts",
@@ -424,6 +436,23 @@ pub fn router(state: Shared) -> Router {
         .route("/api/support/{id}/ws", get(support::technician_ws))
         .route("/api/support/participant/ws", get(support::participant_ws))
         .route("/api/support/helper/ws", get(support::helper_ws))
+        .route("/mobile", get(support::mobile::setup))
+        .route(
+            "/join",
+            get(support::mobile::landing).post(support::mobile::browser_join),
+        )
+        .route(
+            "/mobile/join",
+            get(support::mobile::landing).post(support::mobile::browser_join),
+        )
+        .route("/mobile/setup.png", get(support::mobile::qr))
+        .route("/mobile/android.apk", get(support::mobile::apk))
+        .route(
+            "/.well-known/assetlinks.json",
+            get(support::mobile::association),
+        )
+        .route("/api/support/mobile/redeem", post(support::mobile::redeem))
+        .route("/api/support/mobile/ws", get(support::mobile::socket))
         .route("/s/helper/{file}", get(support::helper_download))
         .route("/s", get(support::entry_page).post(support::enter_code))
         .route(
@@ -618,7 +647,7 @@ async fn stylesheet() -> Response {
 /// Ready means the database answers; liveness (`/healthz`) means only that the process does.
 async fn readyz(State(state): State<Shared>) -> Response {
     match sqlx::query("SELECT 1").execute(&state.db).await {
-        Ok(_) => "ready".into_response(),
+        Ok(_) => ready_response(option_env!("FLYWAT_BUILD_ID")),
         Err(e) => {
             tracing::warn!(error = %e, "readiness check failed");
             (StatusCode::SERVICE_UNAVAILABLE, "database unavailable").into_response()
@@ -639,6 +668,19 @@ async fn hosted_readyz(State(state): State<Shared>) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     readyz(State(state)).await
+}
+
+fn ready_response(build: Option<&str>) -> Response {
+    let mut response = "ready".into_response();
+    if let Some(id) = build.filter(|id| !id.is_empty()) {
+        if let Ok(value) = HeaderValue::from_str(id) {
+            response.headers_mut().insert("x-flywat-build", value);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        }
+    }
+    response
 }
 
 async fn metrics_handler(State(state): State<Shared>) -> Response {
@@ -984,6 +1026,19 @@ fn canonical_origin(url: &str) -> Option<String> {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn flywat_build_identity_only_on_configured_ready_response() {
+        for build in [None, Some(""), Some("invalid\nvalue")] {
+            assert!(!ready_response(build)
+                .headers()
+                .contains_key("x-flywat-build"));
+        }
+        let response = ready_response(Some("alpha-test-1"));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-flywat-build"], "alpha-test-1");
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    }
 
     #[test]
     fn only_the_script_editor_gets_the_larger_body_limit() {

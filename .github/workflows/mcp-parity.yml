@@ -36,12 +36,18 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             base=${PR_BASE:?}
-          elif [[ "$GITHUB_REF" == refs/tags/* || "$BEFORE" =~ ^0{40}$ ]]; then
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_REF" == refs/tags/* || "$BEFORE" =~ ^0{40}$ ]]; then
             base=refs/remotes/origin/main
           else
             base=${BEFORE:?}
           fi
           base=$(git rev-parse --verify --end-of-options "$base^{commit}")
+          # Only the original pilot predates the inventory. Use the reviewed
+          # main baseline when crossing that specific historical boundary.
+          if [[ "$GITHUB_REF" == refs/heads/alpha/flywat && "$base" == 083f19cc1a854c8695388aa96f11219d040ebad4 ]]; then
+            base=$(git rev-parse --verify refs/remotes/origin/main)
+            git merge-base --is-ancestor "$base" HEAD
+          fi
           echo "PARITY_BASE=$base" >> "$GITHUB_ENV"
           if git cat-file -e "$base:docs/mcp-operations.json" 2>/dev/null; then
             git show "$base:scripts/mcp_ratchet.py" > "$RUNNER_TEMP/mcp_ratchet.py"

@@ -23,19 +23,28 @@ const commitOf = async (d) => sha(`flyw8t-sas-commit-v1|${SID}|${await sha(d)}`)
 
 // A page with support.js loaded. `localDer` is this browser's certificate, `remoteDer` the
 // one the other end presents over DTLS.
-async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, initialSocketState = 1, beforeRemote, newCanvas, post }) {
+async function page({ role, localDer, remoteDer, transports = 1, delayCert = false, lateCerts = 0, certificateAccess = true, control = false, initialSocketState = 1, beforeRemote, newCanvas, post, mobile = false, copy, ice = [] }) {
   const els = new Map();
   const el = (id) => {
     if (!els.has(id)) {
       els.set(id, {
         id, hidden: false, disabled: false, textContent: '', className: '', dataset: {}, srcObject: null,
         handlers: {}, addEventListener(t, f) { this.handlers[t] = f; },
+        remove() { this.removed = true; }, load() { this.loaded = true; },
+        focus() { this.focused = true; }, select() { this.selected = true; }, scrollTo() {},
         click() { return this.handlers.click && this.handlers.click({ preventDefault() {} }); },
       });
     }
     return els.get(id);
   };
-  el('support').dataset = { role, session: SID, ice: '[]', state: role === 'participant' ? 'authorizing' : 'waiting', control: control ? '1' : '0' };
+  el('support').dataset = { role, session: SID, ice: JSON.stringify(ice), state: role === 'participant' ? 'authorizing' : 'waiting', control: control ? '1' : '0' };
+  if (mobile) {
+    Object.assign(el('support').dataset, { mobile: '1', inviteMs: '600000' });
+    el('remote').paused = true;
+    el('remote').play = async function () { this.paused = false; };
+    el('mobile-link').value = 'https://rmm.example/mobile/join#unit-test';
+  }
+  let clock = 0, wallOffset = 0, timer, historyPath;
   const sockets = [];
   const peers = [];
   const hintTimers = new Map();
@@ -48,6 +57,7 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
     static OPEN = 1;
     constructor() { this.readyState = initialSocketState; this.sent = []; sockets.push(this); }
     send(x) { this.sent.push(JSON.parse(x)); }
+    close() { this.readyState = 3; }
   }
   class RTCPeerConnection {
     static async generateCertificate() {
@@ -60,10 +70,21 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
       this.remoteDescription = null; this.localDescription = null; this.appliedIce = []; peers.push(this);
     }
     addTrack(t) { this.tracks.push(t); }
+    addTransceiver(kind, config) {
+      assert.equal(kind, 'video');
+      assert.equal(config.direction, 'sendonly');
+      this.sender = {
+        track: null, parameters: [],
+        async replaceTrack(track) { this.track = track; },
+        getParameters() { return { encodings: [{}] }; },
+        async setParameters(value) { this.parameters.push(value); },
+      };
+      return { sender: this.sender };
+    }
     ends() {
       return Array.from({ length: transports }, () => ({
         transport: certificateAccess
-          ? { getRemoteCertificates: () => (lateCerts-- > 0 ? [] : [remoteDer]) }
+          ? { state: 'connected', getRemoteCertificates: () => (lateCerts-- > 0 ? [] : [remoteDer]) }
           : {},
       }));
     }
@@ -82,9 +103,16 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
   }
   const windowHandlers = {};
   const context = {
-    document: { getElementById: el, addEventListener() {}, createElement: newCanvas },
+    document: {
+      hidden: false, handlers: {}, getElementById: el, createElement: newCanvas,
+      addEventListener(name, callback) { (this.handlers[name] ??= []).push(callback); },
+    },
     location: { protocol: 'https:', host: 'rmm.example' },
-    WebSocket, RTCPeerConnection, MediaStream: class {},
+    WebSocket, RTCPeerConnection,
+    MediaStream: class { constructor(tracks) { this.getTracks = () => tracks; } },
+    history: { replaceState(_state, _title, path) { historyPath = path; } },
+    performance: { now: () => clock },
+    setInterval(fn) { timer = fn; return fn; }, clearInterval() { timer = null; },
     crypto: webcrypto, TextEncoder, AbortController, atob, btoa, fetch: post,
     setTimeout(fn, delay) {
       if (delay < 2500) return setTimeout(fn, delay);
@@ -96,12 +124,21 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
     navigator: { mediaDevices: { getDisplayMedia: () => { pickerCalls += 1; return new Promise((res, rej) => { resolvePicker = res; rejectPicker = rej; }); } } },
     window: { addEventListener: (t, f) => { windowHandlers[t] = f; } },
   };
+  if (mobile) context.Date = { now: () => clock + wallOffset };
+  if (copy) context.navigator.clipboard = { writeText: copy };
   vm.runInNewContext(SOURCE, context);
   await settle();
   const ws = sockets[0];
   const track = { kind: 'video', readyState: 'live', stopped: false, stop() { this.stopped = true; } };
   return {
     el, ws, peers, windowHandlers, track,
+    hide(hidden) {
+      context.document.hidden = hidden;
+      context.document.handlers.visibilitychange.forEach(fn => fn());
+    },
+    advance(ms) { clock += ms; timer?.(); },
+    moveWall(ms) { wallOffset += ms; timer?.(); },
+    historyPath,
     showDelayedHint() {
       const callbacks = [...hintTimers.values()];
       hintTimers.clear();
@@ -118,6 +155,367 @@ async function page({ role, localDer, remoteDer, transports = 1, delayCert = fal
 }
 
 const state = (s) => ({ type: 'state', state: s, label: s, peer_present: true });
+const phoneViewer = (overrides = {}) => page({
+  mobile: true, role: 'technician', localDer: der('viewer'), remoteDer: der('phone'), ...overrides,
+});
+const heartbeat = remaining_ms => ({ type: 'heartbeat', remaining_ms });
+
+test('phone invitation copies the HTTPS fragment, falls back to selection, and is removed on join', async () => {
+  let copied;
+  const t = await phoneViewer({ copy(link) { copied = link; } });
+  assert.equal(t.historyPath, '/support/' + SID);
+  await t.el('copy-mobile-link').click();
+  assert.equal(copied, 'https://rmm.example/mobile/join#unit-test');
+  assert.match(t.el('mobile-copy-status').textContent, /copied/);
+  await t.recv(state('authorizing'));
+  assert.equal(t.el('mobile-link').value, '');
+  assert.ok(t.el('mobile-invite').removed);
+  assert.ok(t.el('mobile-replace').hidden);
+  assert.equal(t.sent('signal').length, 0);
+  const manual = await phoneViewer();
+  await manual.el('copy-mobile-link').click();
+  assert.ok(manual.el('mobile-link').focused && manual.el('mobile-link').selected);
+  manual.el('end-live').click();
+  assert.ok(manual.el('mobile-invite').removed);
+  assert.equal(manual.sent('end').length, 1);
+});
+
+test('phone viewer rejects early offers and cannot fall back to unverified video', async () => {
+  const early = await phoneViewer();
+  await early.recv(offer());
+  assert.equal(early.peers.length, 0);
+  assert.equal(early.sent('end').length, 1);
+  const t = await phoneViewer({ certificateAccess: false });
+  await t.recv(state('connecting'));
+  await t.recv(offer());
+  t.peers[0].connect();
+  await settle();
+  assert.equal(t.sent('media').length, 0);
+  assert.equal(t.sent('end').length, 1);
+  assert.equal(t.el('support').dataset.state, 'ended');
+  assert.equal(t.el('support').dataset.failure, 'certificate-unavailable');
+});
+
+const testIce = [
+  { urls: 'stun:stun.example' },
+  { urls: ['turn:turn.example?transport=udp', 'turns:turn.example?transport=tcp'],
+    username: 'temporary-test-user', credential: 'fixture-password' },
+];
+
+test('mobile ICE preserves direct and relay options, with strict server-selected relay validation', async () => {
+  for (const mode of ['direct', 'automatic fallback', 'relay only']) {
+    const forced = mode === 'relay only';
+    const ice = forced ? { iceServers: testIce, iceTransportPolicy: 'relay' } : testIce;
+    const t = await phoneViewer({ ice });
+    await t.recv(state('connecting'));
+    await t.recv(offer());
+    const pc = t.peers[0];
+    assert.equal(pc.cfg.iceTransportPolicy, forced ? 'relay' : 'all');
+    assert.equal(JSON.stringify(pc.cfg.iceServers), JSON.stringify(testIce));
+    assert.equal(t.el('support').dataset.ice, undefined);
+    const relayed = mode !== 'direct';
+    pc.getStats = async () => routeStats(relayed ? 'relay' : 'host', 'srflx');
+    pc.connect();
+    await settle();
+    assert.equal(t.el('connection-route').textContent, relayed ? 'TURN relay' : 'Direct');
+    assert.equal(t.sent('media').length, 0, 'route selection does not prove decoded media');
+    pc.iceConnectionState = 'disconnected';
+    pc.oniceconnectionstatechange();
+    assert.equal(t.el('support').dataset.failure, 'ice-disconnected');
+    assert.match(t.el('peer').textContent, relayed ? /Last route TURN relay/ : /Last route Direct/);
+    assert.doesNotMatch(t.el('peer').textContent, /192\.0|198\.51|temporary-test-user|fixture-password/);
+  }
+  const broken = await phoneViewer({ ice: { iceServers: [testIce[0]], iceTransportPolicy: 'relay' } });
+  await broken.recv(state('waiting'));
+  await broken.recv(state('connecting'));
+  await broken.recv(offer());
+  assert.equal(broken.peers.length, 0);
+  assert.equal(broken.el('support').dataset.failure, 'relay-unavailable');
+  assert.equal(broken.sent('end').length, 1);
+});
+
+test('at 15.36s a failed ICE path with fresh heartbeats differs from a silent signaling socket', async () => {
+  for (const failure of ['ice-failed', 'heartbeat-timeout', 'signaling-lost', 'dtls-failed']) {
+    const t = await phoneViewer({ ice: testIce });
+    await t.recv(state('connecting'));
+    await t.recv(offer());
+    await t.recv(heartbeat(7200000));
+    const pc = t.peers[0];
+    pc.onicecandidateerror({ url: 'turn:turn.example', errorText: 'fixture-password', address: '192.0.2.100' });
+    t.advance(12000);
+    if (failure !== 'heartbeat-timeout') await t.recv(heartbeat(7188000));
+    t.advance(3360);
+    if (failure === 'ice-failed') {
+      pc.iceConnectionState = 'failed';
+      pc.connectionState = 'failed';
+      pc.onconnectionstatechange();
+    } else if (failure === 'dtls-failed') {
+      pc.iceConnectionState = 'connected';
+      pc.getReceivers = () => [{ transport: { state: 'failed' } }];
+      pc.connectionState = 'failed';
+      pc.onconnectionstatechange();
+    }
+    t.ws.onclose();
+    assert.equal(t.el('support').dataset.failure, failure);
+    assert.equal(t.el('support').dataset.state, 'ended');
+    assert.ok(pc.closed);
+    assert.match(t.el('peer').textContent, /TURN request failed/);
+    assert.match(t.el('peer').textContent, failure === 'heartbeat-timeout' ? /heartbeat 15s/ : /heartbeat 3s/);
+    assert.doesNotMatch(t.el('peer').textContent, /192\.0|turn\.example|temporary-test-user|fixture-password/);
+    assert.equal(t.sent('media').length, 0);
+  }
+});
+
+async function livePhone() {
+  const t = await phoneViewer();
+  await t.recv(state('connecting'));
+  assert.equal(t.sent('signal')[0].data.commit, await commitOf(der('viewer')));
+  await t.recv(offer());
+  const pc = t.peers[0];
+  const before = t.sent('signal').length;
+  pc.onicecandidate({ candidate: { candidate: '' } });
+  assert.equal(t.sent('signal').length, before);
+  const video = t.el('remote');
+  video.requestVideoFrameCallback = fn => { video.deferred = fn; };
+  pc.ontrack({ track: t.track, streams: [] });
+  pc.connect();
+  await settle();
+  assert.equal(t.sas(), await expectedCode(der('viewer'), der('phone')));
+  assert.equal(t.sent('media').length, 0);
+  video.onloadeddata();
+  assert.equal(t.sent('media').length, 0);
+  Object.assign(video, { readyState: 2, videoWidth: 720, videoHeight: 1280 });
+  video.onloadeddata();
+  video.deferred();
+  assert.deepEqual(t.sent('media'), [{ type: 'media', state: 'connected' }]);
+  await t.recv(state('connected'));
+  assert.equal(t.el('support').dataset.state, 'connected');
+  return t;
+}
+
+async function mobileParticipant({ relay = true, remoteDer, configure } = {}) {
+  const viewer = der('viewer');
+  const p = await page({ mobile: true, role: 'participant', localDer: der('phone'),
+    remoteDer: remoteDer || viewer, ice: testIce });
+  await p.recv(state('authorizing'));
+  const allowing = p.el('allow').click();
+  await p.pick();
+  await allowing;
+  await p.recv(state('connecting'));
+  await p.recv({ type: 'signal', data: { commit: await commitOf(viewer) } });
+  const pc = p.peers[0];
+  assert.equal(pc.sender.track, null);
+  assert.equal(pc.tracks.length, 0);
+  pc.getStats = async () => routeStats(relay ? 'relay' : 'host', 'srflx');
+  configure?.(pc.sender);
+  await p.recv({ type: 'signal', data: { sdp: { type: 'answer', sdp: VIDEO_SDP } } });
+  pc.connect();
+  await settle();
+  return p;
+}
+
+test('phone Stop queues its cause after capture stops and before RTC closes, even across app switches', async () => {
+  const p = await mobileParticipant();
+  const pc = p.peers[0];
+  assert.equal(pc.sender.track, p.track);
+  assert.equal(p.sas(), await expectedCode(der('viewer'), der('phone')));
+  await p.recv(state('connected'));
+  p.hide(true);
+  for (let second = 4; second <= 32; second += 4) {
+    p.advance(4000);
+    await p.recv(heartbeat(7200000 - second * 1000));
+  }
+  assert.equal(p.sent('heartbeat').length, 8);
+  assert.equal(p.sent('end').length, 0);
+  assert.equal(p.track.stopped, false);
+  p.hide(false);
+  const send = p.ws.send.bind(p.ws);
+  let ordering;
+  p.ws.send = msg => {
+    ordering = [p.track.stopped, pc.closed];
+    send(msg);
+  };
+  p.el('end').click();
+  p.track.onended();
+  p.windowHandlers.pagehide();
+  assert.deepEqual(ordering, [true, false]);
+  assert.deepEqual(p.sent('end'), [{ type: 'end', cause: 'button' }]);
+  assert.ok(pc.closed && p.track.stopped);
+  assert.equal(p.sas(), '');
+  assert.equal(p.ws.readyState, 3);
+});
+
+test('automatic viewer and phone termination never report a manual button', async () => {
+  const t = await livePhone();
+  t.track.onended();
+  t.el('end-live').click();
+  assertStopped(t);
+  assert.deepEqual(t.sent('end'), [{ type: 'end', cause: 'track-ended' }]);
+  const manual = await livePhone();
+  manual.el('end-live').click();
+  manual.track.onended();
+  assert.deepEqual(manual.sent('end'), [{ type: 'end', cause: 'button' }]);
+  for (const cause of ['track-ended', 'pagehide', 'heartbeat-timeout', 'ice-disconnected']) {
+    const p = await mobileParticipant();
+    const pc = p.peers[0];
+    p.hide(true);
+    if (cause === 'track-ended') {
+      p.track.onended();
+      assert.equal(p.el('state').textContent, 'Screen capture ended. Sharing stopped.');
+    }
+    if (cause === 'pagehide') p.windowHandlers.pagehide();
+    if (cause === 'heartbeat-timeout') p.advance(15000);
+    if (cause === 'ice-disconnected') {
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange();
+    }
+    p.hide(false);
+    await p.recv(heartbeat(7200000));
+    assert.deepEqual(p.sent('end'), [{ type: 'end', cause }]);
+    assert.ok(pc.closed && p.track.stopped);
+    assert.equal(p.sas(), '');
+  }
+  const p = await mobileParticipant();
+  p.ws.send = () => { throw new Error('socket unavailable'); };
+  p.el('end').click();
+  assert.ok(p.track.stopped && p.peers[0].closed && p.ws.readyState === 3);
+});
+
+test('only a verified relayed participant limits uplink bursts and never raises existing limits', async () => {
+  const direct = await mobileParticipant({ relay: false });
+  assert.equal(direct.peers[0].sender.parameters.length, 0);
+  const relay = await mobileParticipant();
+  const sender = relay.peers[0].sender;
+  assert.deepEqual(sender.parameters, [{ encodings: [{ maxBitrate: 2500000, maxFramerate: 15 }] }]);
+  const constrained = await mobileParticipant({ configure(s) {
+    s.getParameters = () => ({ encodings: [{ maxBitrate: 500000, maxFramerate: 8 }] });
+  } });
+  assert.deepEqual(constrained.peers[0].sender.parameters, [{ encodings: [{ maxBitrate: 500000, maxFramerate: 8 }] }]);
+  const unsupported = await mobileParticipant({ configure(s) {
+    s.setParameters = async () => { throw new Error('unsupported'); };
+  } });
+  assert.deepEqual(unsupported.sent('media'), [{ type: 'media', state: 'connected' }]);
+  const mismatch = await mobileParticipant({ remoteDer: der('other') });
+  assert.equal(mismatch.peers[0].sender.track, null);
+  assert.equal(mismatch.peers[0].sender.parameters.length, 0);
+  assert.equal(mismatch.sent('media').length, 0);
+  assert.ok(mismatch.track.stopped);
+});
+
+function assertStopped(t) {
+  assert.equal(t.el('support').dataset.state, 'ended');
+  assert.ok(t.el('viewer').hidden && t.track.stopped && t.peers[0].closed);
+  assert.equal(t.el('remote').srcObject, null);
+  assert.equal(t.sas(), '');
+  assert.equal(t.el('mobile-replace').hidden, false);
+}
+
+test('phone playback rejection or pause clears the viewer even after decoding', async () => {
+  const t = await phoneViewer();
+  await t.recv(state('connecting'));
+  await t.recv(offer());
+  const pc = t.peers[0];
+  const video = t.el('remote');
+  video.play = async () => { throw new Error('Playback blocked'); };
+  Object.assign(video, { readyState: 4, videoWidth: 720, videoHeight: 1280 });
+  pc.ontrack({ track: t.track, streams: [] });
+  pc.connect();
+  await settle();
+  assert.equal(t.sent('media').length, 0);
+  assertStopped(t);
+  const live = await livePhone();
+  assert.equal(live.el('remote').paused, false);
+  live.el('remote').onpause();
+  assertStopped(live);
+});
+
+test('phone viewer supports zoom, excludes screenshots, stops locally and clears the last frame', async () => {
+  const t = await livePhone();
+  t.el('phone-zoom').value = 'double';
+  t.el('phone-zoom').handlers.change();
+  assert.equal(t.el('phone-viewport').dataset.zoom, 'double');
+  await t.recv(screenshotAllowed);
+  assert.equal(t.sent('screenshot_permission').length, 0);
+  assert.equal(t.el('screenshot-status').textContent, '');
+  t.el('end-live').click();
+  assertStopped(t);
+  assert.equal(t.sent('end').length, 1);
+});
+
+test('a corrected wall clock cannot extend either watchdog, and suspension still expires', async () => {
+  for (const cap of [true, false]) {
+    const t = await livePhone();
+    t.moveWall(9000);
+    await t.recv(heartbeat(cap ? 11000 : 7191000));
+    t.moveWall(-9000);
+    t.advance(cap ? 11000 : 15000);
+    assertStopped(t);
+    if (cap) assert.match(t.el('state').textContent, /2-hour/);
+    else assert.equal(t.el('support').dataset.failure, 'heartbeat-timeout');
+  }
+  const suspended = await livePhone();
+  await suspended.recv(heartbeat(7200000));
+  suspended.moveWall(15000);
+  assertStopped(suspended);
+  assert.equal(suspended.el('support').dataset.failure, 'heartbeat-timeout');
+});
+
+test('an early server end preserves local facts without attributing a remote cause', async () => {
+  const t = await phoneViewer({ ice: testIce });
+  await t.recv(state('connecting'));
+  await t.recv(heartbeat(7200000));
+  await t.recv({ type: 'ended', state: 'closed', label: 'Ended' });
+  t.ws.onclose();
+  assert.equal(t.el('support').dataset.failure, 'ended-before-live');
+  assert.match(t.el('state').textContent, /remote cause is unknown/);
+  assert.match(t.el('peer').textContent, /Last route Unavailable/);
+  assert.equal(t.sent('end').length, 0);
+});
+
+test('phone deadline can only shorten and neither state updates nor late heartbeats revive it', async () => {
+  const t = await livePhone();
+  await t.recv(heartbeat(7000));
+  t.advance(4000);
+  await t.recv(state('connected'));
+  await t.recv(heartbeat(7200000));
+  assert.equal(t.sent('heartbeat').length, 2);
+  t.advance(3000);
+  assertStopped(t);
+  await t.recv(heartbeat(7200000));
+  assert.equal(t.sent('heartbeat').length, 2);
+});
+
+test('phone viewer independently enforces the 7200-second ceiling while receiving heartbeats', async () => {
+  const t = await livePhone();
+  assert.equal(t.el('phone-remaining').textContent, '2:00:00 remaining');
+  for (let i = 0; i < 719; i++) {
+    t.advance(10000);
+    await t.ws.onmessage({ data: JSON.stringify(heartbeat(7200000)) });
+  }
+  assert.equal(t.el('support').dataset.state, 'connected');
+  assert.equal(t.el('phone-remaining').textContent, '0:10 remaining');
+  t.advance(10000);
+  assertStopped(t);
+  assert.match(t.el('state').textContent, /2-hour/);
+});
+
+test('phone viewer closes on network silence, track loss, peer disconnect, or server revocation', async () => {
+  for (const cause of ['silent', 'track', 'peer', 'revoked']) {
+    const t = await livePhone();
+    if (cause === 'silent') {
+      t.advance(4000);
+      await t.recv(heartbeat(7196000));
+      t.advance(15000);
+    }
+    if (cause === 'track') t.track.onended();
+    if (cause === 'peer') {
+      t.peers[0].connectionState = 'disconnected';
+      t.peers[0].onconnectionstatechange();
+    }
+    if (cause === 'revoked') await t.recv({ type: 'ended', state: 'revoked', label: 'Access ended' });
+    assertStopped(t);
+  }
+});
 const candidate = (name) => ({ type: 'signal', data: { candidate: { candidate: name } } });
 
 const screenshotGrant = 'e6894a0b-e580-47d4-abd9-2459e0311001';

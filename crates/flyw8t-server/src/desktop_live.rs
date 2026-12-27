@@ -132,6 +132,7 @@ pub(crate) async fn run(
         .config
         .desktop_signer
         .as_ref()
+        .filter(|s| s.applies_to(grant.device_id))
         .map(|key| key.sign(&grant, &live.viewer.email))
         .transpose()
     else {

@@ -2,7 +2,20 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
-## Unreleased
+## 0.5.0 — 2026-12-27
+
+- Share a screen with an explicit invitation and permission in compatible browsers, including Safari on iOS 27. Verify the six digits before sharing content. Stop on either device. Phone sharing ends automatically after two hours.
+- Use short-lived credentials for direct-first WebRTC with coturn or Cloudflare TURN fallback. [Provider setup](docs/turn.md)
+- Upgrade from either supported migration lineage without replacing applied records. Take a verified backup before upgrading. [Migration guide](docs/migration-lineages.md)
+
+- Administrators can pin a desktop signing key for one Windows enrollment without changing its local consent policy. The viewer retains its selected logon while reconnecting and rejects late video, held key repeats and delayed admission responses from previous attempts. Windows invalidates the old target after a session change or uncertain identity check. Local Stop also revokes permission at the media worker.
+
+- Review and approve routine PowerShell revisions in the browser with a passkey listed in the console's signed script trust list.
+- Allow independent Windows service installations keyed to their console hostnames, with independent enrollment, state, and update paths. Preserve the existing service for its enrolled console.
+- Enable Background Terminal by default for enrolled Windows services. Store explicit local disable independently for each console installation.
+- Put **Join Session**, **RDP**, **Terminal**, and **Run Script** on the device page. Join Session opens your linked browser support session or offers a device-scoped invitation.
+- Let administrators link enrolled Windows devices to their Guacamole RDP connections. Technicians open the mapped connection in the browser after Flyw8t checks their device scope.
+- Mark the sign-in page and console as **ALPHA** when the deployment opts in.
 
 - Windows participants reject altered technician labels, size the notice for the full identity and access description, and discard pending input at grant expiry. A backward clock change cannot restore a pruned desktop authorization.
 

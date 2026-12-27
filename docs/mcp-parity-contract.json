@@ -1,4 +1,56 @@
 {
+  "boundary_reviews": {
+    "mobile.setup": {
+      "review": "docs/reviews/0.5-mcp.md#mobile-setup",
+      "denial_test": "crates/flyw8t-server/tests/support_browser.rs#mobile_invitation_and_signed_out_setup",
+      "operation": "b9601ec65de89f91c41ecbe9d806e59af064d006f9e832cd17e02d607fd68b04"
+    },
+    "mobile.invitation": {
+      "review": "docs/reviews/0.5-mcp.md#mobile-invitation",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "fec3489c1725f7086e5e2cd6b9ce2f4fc88f360459197ff02bc9623050d8eb29"
+    },
+    "mobile.review": {
+      "review": "docs/reviews/0.5-mcp.md#mobile-review",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "d542e36480382305b248775a45191f3244eaa0d449c07d405c0ff9cea4fb7847"
+    },
+    "mobile.capture": {
+      "review": "docs/reviews/0.5-mcp.md#mobile-capture",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "ae902445c7037ec5909a22256221ee75d51d74cef3d4dc09bceb9a40aa62108c"
+    },
+    "mobile.heartbeat": {
+      "review": "docs/reviews/0.5-mcp.md#mobile-heartbeat",
+      "denial_test": "crates/flyw8t-server/tests/support/mobile.rs#mobile_silent_participant_times_out_with_socket_still_open",
+      "operation": "73a499854786796cb594f362bd64e6f0f80a2719ed4fb02e9a4528600397886b"
+    },
+    "support.device-join": {
+      "review": "docs/reviews/0.5-mcp.md#support-device-join",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "2a1aa01d2fe43d328105c55b63cd267c8e073cb657110adb8a5c5c59adec44bc"
+    },
+    "desktop.console-launch": {
+      "review": "docs/reviews/0.5-mcp.md#desktop-console-launch",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "e318537f134b7784000130da3635db5daf4a9d570fba50f74220ce80b07e7069"
+    },
+    "desktop.browser-rdp": {
+      "review": "docs/reviews/0.5-mcp.md#desktop-browser-rdp",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "49c7d09fe420555eec55ee0e4b5356bcce90f058fdeff3a1e7d7c438db643217"
+    },
+    "desktop.browser-rdp-settings": {
+      "review": "docs/reviews/0.5-mcp.md#desktop-browser-rdp-settings",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "e2d02b1a35ca77e1926d8b7710a0f7b7dc75dbcb70d989688c6edb38eab3ad9e"
+    },
+    "trust.browser-approval": {
+      "review": "docs/reviews/0.5-mcp.md#trust-browser-approval",
+      "denial_test": "crates/flyw8t-server/tests/mcp_boundaries.rs#stdio_denies_private_browser_actions",
+      "operation": "59913b84291f88f3b1d0a962588805f5c1147a0fc250a509d64f94b631b7e0f8"
+    }
+  },
   "profiles": {
     "admin": [
       "device_detail",

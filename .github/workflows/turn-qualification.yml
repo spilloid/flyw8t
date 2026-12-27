@@ -1,0 +1,50 @@
+name: Isolated TURN qualification
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  routes:
+    name: ICE paths and attended browser sharing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare private TURN fixture without installing a system service
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          mapfile -t libs < <(apt-cache depends coturn | awk '$1 == "Depends:" && $2 ~ /^lib/ {print $2}')
+          test "${#libs[@]}" -gt 0
+          sudo apt-get install --no-install-recommends -y "${libs[@]}"
+          cd "$RUNNER_TEMP"
+          apt-get download coturn
+          dpkg-deb --extract coturn_*.deb turn-fixture
+          test -x turn-fixture/usr/bin/turnserver
+          python3 -m venv ice-venv
+          ice-venv/bin/pip install --disable-pip-version-check aioice==0.10.1
+          echo "$RUNNER_TEMP/ice-venv/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/turn-fixture/usr/bin" >> "$GITHUB_PATH"
+      - name: Check actual UDP paths and released allocations under a direct route block
+        run: bash scripts/qualify-turn.sh --hosted
+      - name: Build the real Flyw8t browser fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x "$(pg_config --bindir)/initdb"
+          test -x /usr/bin/google-chrome
+          binary=$(cargo test --locked -p flyw8t-server --test support_browser \
+            --no-run --message-format=json-render-diagnostics | \
+            jq -er 'select(.target.name == "support_browser" and .executable != null) | .executable')
+          test -x "$binary"
+          echo "SUPPORT_BROWSER=$binary" >> "$GITHUB_ENV"
+      - name: Verify invitation, consent, synthetic video, digits and Stop on all three routes
+        run: bash scripts/qualify-turn.sh --hosted "$SUPPORT_BROWSER"

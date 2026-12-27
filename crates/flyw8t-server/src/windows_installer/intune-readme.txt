@@ -19,13 +19,15 @@ Detection rules
   Enforce signature     No (the detector verifies the installed agent signature)
 
 Assign to a test group first. After installation, check the device's site,
-connection, and version in Flyw8t. Uninstall removes the Windows service
-and retains the endpoint identity for recovery.
+connection, and version in Flyw8t. Each console hostname receives its own agent
+service. Uninstall verifies that the enrollment matches the bundle's console,
+removes its Windows service, and retains its endpoint identity for recovery.
 
 For an existing enrollment, apply the signed agent upgrade separately and
 wait for the agent to check in. Detection uses the original enrollment
 scope, which an upgraded agent can recover from the console's token history.
-Check that scope with flyw8t-agent status --json on the device.
+Check that scope by running status --json against that console's agent state on
+the device. An existing legacy service retains its original registration.
 
 The installer can enroll new devices only while the token is valid and has
 uses left. Use a newly issued bundle for later enrollment waves. Anyone

@@ -2,6 +2,7 @@ use crate::fmt;
 use crate::model::*;
 use flyw8t_domain::finding::{freshness, Freshness};
 use flyw8t_domain::job::{outcome, ExecState, Tone, ALL_STATES};
+use flyw8t_protocol::display;
 use flyw8t_protocol::terminal::{TerminalAccount, TERMINAL_CONSENT_TIMEOUT};
 use flyw8t_protocol::{script::WindowsExecutionAccount, CATALOG};
 use leptos::prelude::*;
@@ -81,6 +82,10 @@ pub(crate) fn shell(
     body: impl IntoView + 'static,
 ) -> String {
     shell_with(title, ctx, active, refresh, None, body)
+}
+
+fn alpha_marker() -> impl IntoView {
+    view! { <span class="alpha-marker">"ALPHA"</span> }
 }
 
 /// The authenticated page frame. Pages that need JavaScript supply their own script.
@@ -216,6 +221,7 @@ fn console_frame(
                     <a class="brand console-brand" href="/" aria-label="flyw8t home">
                         <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
                         <span class="console-collapse">"flyw8t"</span>
+                        {ctx.is_alpha.then(alpha_marker)}
                     </a>
                     <nav class="console-routes" aria-label="Main">
                         {nav}{family}
@@ -451,7 +457,13 @@ fn job_table(rows: Vec<JobRow>, now: OffsetDateTime, show_device: bool) -> impl 
 // ---------------------------------------------------------------------------------------
 
 /// The sign-in page. `login_token` is the value of the sign-in cookie set with it (login CSRF).
-pub fn login_page(error: Option<String>, no_admin: bool, login_token: &str, oidc: bool) -> String {
+pub fn login_page(
+    error: Option<String>,
+    no_admin: bool,
+    login_token: &str,
+    oidc: bool,
+    is_alpha: bool,
+) -> String {
     let note = no_admin.then(|| {
         view! {
             <p class="flash bad">
@@ -466,7 +478,7 @@ pub fn login_page(error: Option<String>, no_admin: bool, login_token: &str, oidc
             {head("Sign in · flyw8t".into(), None, None)}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"</h1>
+                    <h1>"flyw8t"{is_alpha.then(alpha_marker)}</h1>
                     <p class="muted">"Lightweight agents. Heavyweight control."</p>
                     {note}
                     {err}
@@ -1097,8 +1109,8 @@ fn workstation_desktop_policy(
         </form>
     });
     let local = (enabled && policy.applied && !policy.endpoint_opted_in && policy.can_edit).then(|| view! {
-        <p class="muted small">"To opt in for this enrollment, run this command in PowerShell as administrator on the workstation."</p>
-        <pre><code>{r#"& "$env:ProgramFiles\flyw8t\flyw8t-agent.exe" desktop-policy enable"#}</code></pre>
+        <p class="muted small">"To opt in, open PowerShell as administrator in this enrollment’s installed agent folder. Replace the placeholder with the exact console URL used for enrollment."</p>
+        <pre><code>{r#".\flyw8t-agent.exe --console "<enrolled console URL>" desktop-policy enable"#}</code></pre>
     });
     view! {
         <div id="desktop-policy">
@@ -1362,22 +1374,93 @@ fn desktop_launch_section(ctx: &PageCtx, d: &DeviceDetail) -> Option<impl IntoVi
         Some(h) => format!("Confirm {h} in Technician before connecting."),
         None => "Enter the computer name or IP address in Technician.".into(),
     };
+    let device = d.row.id;
     Some(view! {
         <details class="device-overflow">
             <summary class="device-button" aria-label="More device actions">{icon("Ellipsis")}</summary>
             <div class="desktop-link-help"><div class="device-overflow-menu">
+            {ctx.can_control.then(|| view! {
+                <p class="muted small" id="rdp-hint">"RDP signs in to Windows and may lock the local screen."</p>
+                <form method="post" action=format!("/devices/{device}/rdp")>
+                    <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                    <button type="submit" class="device-button" aria-describedby="rdp-hint">"Browser RDP"</button>
+                </form>
+                {ctx.is_admin.then(|| view! { <p><a href=format!("/devices/{device}/rdp/settings")>"Configure browser RDP"</a></p> })}
+            })}
+            <p><a href=format!("/devices/{device}/join")>"Join Session (attended support)"</a></p>
             <p class="muted small">{target}" Direct connections require a LAN or VPN route."</p>
             <ul>
+                <li><a href=format!("flyw8t://open/console{query}")>"Open physical desktop in Technician"</a></li>
                 <li><p class="muted small">"RDP opens Technician and may lock the local screen."</p>
                     <a href=format!("flyw8t://open/sign-in{query}")>"Sign in with RDP"</a></li>
                 <li><a href=format!("flyw8t://open/assist{query}")>"Help a Windows session through Technician"</a></li>
-                <li><a href=format!("flyw8t://open/terminal{query}")>"Open direct SSH"</a>" · Requires SSH on this device."</li>
+                <li><a href=format!("flyw8t://open/terminal{query}")>"Open direct SSH"</a>" · Requires SSH on the device."</li>
             </ul>
             {windows_downloads("technician", "Download Flyw8t Technician (Windows x64)")}
             <p class="muted small">"Check the executable against SHA256SUMS and verify the publisher signature. Open Technician and choose Browser links → Enable for this Windows user."</p>
             </div></div>
         </details>
     })
+}
+
+pub fn browser_rdp_unavailable(
+    ctx: &PageCtx,
+    device: uuid::Uuid,
+    name: &str,
+    gateway_configured: bool,
+) -> String {
+    shell(
+        "RDP",
+        ctx,
+        Nav::Devices,
+        None,
+        view! {
+            <p class="crumbs"><a href=format!("/devices/{device}#device-connection-options")>{name.to_owned()}</a></p>
+            <h1>"RDP"</h1>
+            <p>{if gateway_configured {
+                "This device needs a Guacamole connection link. Ask an administrator to link its RDP connection."
+            } else {
+                "An administrator needs to configure the browser RDP gateway first."
+            }}</p>
+            {(gateway_configured && ctx.is_admin).then(|| view! {
+                <p><a class="button" href=format!("/devices/{device}/rdp/settings")>"Configure browser RDP"</a></p>
+            })}
+        },
+    )
+}
+
+pub fn browser_rdp_settings(
+    ctx: &PageCtx,
+    device: uuid::Uuid,
+    name: &str,
+    form: Option<(String, Option<String>)>,
+) -> String {
+    shell(
+        "Configure browser RDP",
+        ctx,
+        Nav::Devices,
+        None,
+        view! {
+            <p class="crumbs"><a href=format!("/devices/{device}#device-connection-options")>{name.to_owned()}</a></p>
+            <h1>"Configure browser RDP"</h1>
+            {if let Some((gateway, existing)) = form {
+                view! {
+                    <p>"Open the device’s RDP connection in Guacamole and copy its connection URL."
+                        " The gateway still controls who can use it."</p>
+                    <form class="card stack" method="post" action=format!("/devices/{device}/rdp/settings")>
+                        <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                        <label>"Guacamole connection URL"
+                            <input type="url" name="connection" maxlength="768" value=existing.unwrap_or_default()/>
+                        </label>
+                        <p class="muted small">"Gateway: "{gateway}". Clear the URL and save to remove the link."</p>
+                        <button type="submit">"Save connection"</button>
+                    </form>
+                }.into_any()
+            } else {
+                view! { <p>"Set "<code>"FLYW8T_GUACAMOLE_URL"</code>" to the gateway’s HTTPS address before linking a connection."</p> }.into_any()
+            }}
+        },
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2021,6 +2104,9 @@ fn render_device_page(
                         <a class="device-button" data-console-action="script" href=format!("/devices/{}/scripts", d.row.id)>{icon("FileCode2")}"Run script"</a>
                     })}
                     {direct_tools}
+                    {(!windows && ctx.can_support && !d.row.retired).then(|| view! {
+                        <a class="device-button" href=format!("/devices/{}/join", d.row.id)>"Join Session"</a>
+                    })}
                 </div>
                 {enrolled_desktop.then(|| view! {
                     <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy">{icon("ShieldCheck")}{desktop_policy}</p>
@@ -3292,8 +3378,10 @@ pub fn support_list_page(
     invite: Option<SupportInvite>,
     device: Option<SupportDevice>,
     control_available: bool,
+    mobile_enabled: bool,
 ) -> String {
     let now = ctx.now;
+    let device_detail = device.as_ref().map(|d| (d.id, d.name.clone()));
     let invite = invite.map(|i| {
         let href = format!("/support/{}", i.session_id);
         view! {
@@ -3307,7 +3395,8 @@ pub fn support_list_page(
             </section>
         }
     });
-    let rows = if sessions.is_empty() {
+    let has_sessions = !sessions.is_empty();
+    let rows = if !has_sessions {
         view! { <p class="empty">"No support sessions yet."</p> }.into_any()
     } else {
         let body = sessions
@@ -3344,13 +3433,45 @@ pub fn support_list_page(
         }
     });
     let no_orgs = orgs.is_empty().then(|| view! { <p class="flash bad">"You are not assigned to any organization, so you cannot start a session. Ask an administrator."</p> });
+    let unified = mobile_enabled && device.is_none() && !orgs.is_empty();
+    let phone = unified.then(|| {
+        let organization = if orgs.len() == 1 {
+            view! {
+                <input type="hidden" name="organization" value=orgs[0].id.to_string()/>
+                <span class="muted">{orgs[0].name.clone()}</span>
+            }.into_any()
+        } else {
+            let choices = orgs.iter()
+                .map(|o| view! { <option value=o.id.to_string()>{o.name.clone()}</option> })
+                .collect_view();
+            view! { <label>"Organization"<select name="organization" required=true>{choices}</select></label> }.into_any()
+        };
+        view! {
+            <section class="card phone-setup">
+                <h2>"Help someone"</h2>
+                <p>"Send one invitation. They choose what to share and can stop at any time."</p>
+                <form id="mobile-create" method="post" action="/support" class="inline-form">
+                    <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                    <input type="hidden" name="capability" value="mobile"/>
+                    {organization}
+                    <button type="submit">"Create invitation"</button>
+                </form>
+                <p class="muted">"View only for up to 2 hours · Stay on your call for audio"</p>
+                <details class="setup-options">
+                    <summary>"Set up a phone ahead of time"</summary>
+                    <p>"The link checks for browser sharing first. To install early, send this link or show the setup QR. Neither starts a session."</p>
+                    <a href="/mobile">"Phone setup"</a>" · "<a href="/mobile/setup.png" download="phone-setup.png">"Download setup QR"</a>
+                </details>
+            </section>
+        }
+    });
     let org_options = orgs
         .into_iter()
         .map(|o| view! { <option value=o.id.to_string()>{o.name}</option> })
         .collect_view();
     let request = match device {
         Some(d) => view! {
-            <p>"Link this screen share to "<strong>{d.name}</strong>" in "{d.organization.name}". The participant chooses the source to share."</p>
+            <p>"Send an invitation to the person at "<strong>{d.name}</strong>". The participant chooses the source to share."</p>
             <form method="post" action="/support" class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <input type="hidden" name="device" value=d.id.to_string()/>
@@ -3360,7 +3481,7 @@ pub fn support_list_page(
             </form>
         }.into_any(),
         None => view! {
-            <p>"The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. Either person can end the session."</p>
+            <p>{if unified { "For a computer support request with a note or additional permissions." } else { "The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. Either person can end the session." }}</p>
             {control_explanation}
             <form method="post" action="/support" class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
@@ -3370,28 +3491,89 @@ pub fn support_list_page(
                     <label class="inline"><input type="radio" name="capability" value="view" checked=true/>" View screen"</label>
                     {control_choice}
                 </fieldset>
-                <button type="submit">"Create invitation"</button>
+                <button type="submit">{if unified { "Create separate request" } else { "Create invitation" }}</button>
             </form>
         }.into_any(),
     };
+    let scoped = device_detail.is_some();
     let body = view! {
-        <h1>"Support"</h1>
+        {device_detail.map(|(id, name)| view! {
+            <p class="crumbs"><a href=format!("/devices/{id}#device-connection-options")>{name}</a></p>
+        })}
+        <h1>{if scoped { "Join Session" } else { "Support" }}</h1>
         {no_orgs}
         {invite}
-        <section class="card">
-            <h2>"Invite someone"</h2>
-            {request}
-        </section>
-        <section>
-            <h2>"Recent sessions"</h2>
-            {rows}
-        </section>
+        {phone}
+        {if unified {
+            view! {
+                <details class="advanced-support">
+                    <summary>"Advanced support options"</summary>
+                    {request}
+                </details>
+            }.into_any()
+        } else {
+            view! { <section class="card"><h2>"Start an attended session"</h2>{request}</section> }.into_any()
+        }}
+        {(!scoped || has_sessions).then(|| view! {
+            <section>
+                <h2>"Recent sessions"</h2>
+                {rows}
+            </section>
+        })}
     };
     shell("Support", ctx, Nav::Support, None, body)
 }
 
-pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &str) -> String {
-    let title = format!("Support session {}", fmt::short_id(s.id));
+/// Render the one-time invitation alongside the viewer so the technician is
+/// already attached when the participant approves. No second tab or redirect.
+pub fn support_session_page(
+    ctx: &PageCtx,
+    s: SupportSessionView,
+    ice_servers: &str,
+    invite: Option<SupportInvite>,
+) -> String {
+    let title = if s.mobile {
+        "Help someone".to_string()
+    } else {
+        format!("Support session {}", fmt::short_id(s.id))
+    };
+    let mobile = if s.mobile { "1" } else { "0" };
+    let phone_invite = invite
+        .filter(|i| {
+            i.session_id == s.id && s.mobile && !s.observer && !s.terminal && s.state == "waiting"
+        })
+        .map(|i| {
+            let qr = qr_svg(&i.link, "Scan to review the invitation");
+            view! {
+                <section id="mobile-invite" class="card">
+                    {qr}
+                    <div>
+                        <h2>"Scan or send the link"</h2>
+                        <p>"Keep this page open while they join."</p>
+                        <input type="text" aria-label="Single-use invitation link" readonly=true autocomplete="off" spellcheck="false" id="mobile-link" value=i.link hidden=true/>
+                        <div class="copy-controls">
+                            <button id="copy-mobile-link" type="button">"Copy link"</button>
+                            <span id="mobile-copy-status" role="status"></span>
+                        </div>
+                        <p>"Or read them this 9-digit join code"</p>
+                        <p id="mobile-code" class="code-big">{i.code}</p>
+                        <p class="muted">"Enter it at "<span class="mono">{i.entry_url}</span></p>
+                        <p class="muted">"Expires in "<span id="invite-remaining">{i.minutes}" minutes"</span>" or when used."</p>
+                    </div>
+                </section>
+            }
+        });
+    let hide_replace = !s.terminal && s.state != "waiting";
+    let replace = (s.mobile && !s.observer).then(|| view! {
+        <form method="post" action="/support" id="mobile-replace" class="inline-form" hidden=hide_replace>
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="capability" value="mobile"/>
+            <input type="hidden" name="replace" value=s.id.to_string()/>
+            <button class="secondary" type="submit">"New invitation"</button>
+            <span class="muted">"Replaces the previous link and join code."</span>
+        </form>
+    });
+    let invite_ms = (s.invite_expires_at - s.now).whole_milliseconds().max(0);
     let end_url = format!("/support/{}/end", s.id);
     let live = !s.terminal;
     let end_form = live.then(|| {
@@ -3399,7 +3581,7 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
             <form method="post" action=end_url class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <button type="submit" class="bad" id="end-live">"End session"</button>
-                <span class="muted">"Ending is immediate and the invitation can never be used again."</span>
+                {(!s.mobile).then(|| view! { <span class="muted">"Ending is immediate and the invitation can never be used again."</span> })}
             </form>
         }
     });
@@ -3436,12 +3618,20 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
     let body = view! {
         <p class="crumbs"><a href="/support">"Support"</a>" / "</p>
         <h1>{title.clone()}" "<span id="state-badge" class=support_badge_class(state)>{label}</span></h1>
-        <div id="support" data-role="technician" data-session=s.id.to_string() data-control=control data-csrf=ctx.csrf.clone() data-ice=ice_servers.to_string() data-state=data_state>
+        <div id="support" data-role="technician" data-session=s.id.to_string() data-control=control data-csrf=ctx.csrf.clone() data-ice=ice_servers.to_string() data-state=data_state data-mobile=mobile data-invite-ms=invite_ms.to_string()>
             <p class="lead" id="state" aria-live="polite">{label}</p>
             <p class="muted" id="peer" aria-live="polite" hidden=true></p>
             <p class="flash bad" id="error" aria-live="assertive"></p>
             {observer}
             {ended}
+            {phone_invite}
+            {replace}
+            {s.mobile.then(|| view! {
+                <p class="phone-summary">
+                    <strong>{s.organization.clone()}</strong>" · View only · "
+                    <span id="phone-remaining">"Up to 2 hours"</span>
+                </p>
+            })}
             <dl class="facts card">
                 <dt>"Organization"</dt><dd>{s.organization.clone()}</dd>
                 {linked}
@@ -3451,13 +3641,31 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
                 <dt>"Invitation valid until"</dt><dd>{fmt::timestamp(s.invite_expires_at)}</dd>
             </dl>
             <div id="sas-box" class="card sas" hidden=true>
-                <strong>"Security code: "</strong><span id="sas" class="mono"></span>
-                <p class="muted">"Ask them to read the code on their screen. If it is different, end the session: someone may be in the middle."</p>
+                <strong>{if s.mobile { "6-digit security code " } else { "Security code: " }}</strong><span id="sas" class="mono"></span>
+                <p class="muted">"Ask them to read the code on their screen. If it is different, end the session immediately."</p>
             </div>
             <section id="viewer" class="card" hidden=true>
                 <h2>"Their shared screen"</h2>
-                <video id="remote" autoplay=true muted=true playsinline=true></video>
-                <p id="screenshot-status" class="muted" role="status" hidden=true></p>
+                {if s.mobile {
+                    view! {
+                        <label class="inline">"Zoom"
+                            <select id="phone-zoom">
+                                <option value="fit">"Fit screen"</option>
+                                <option value="wide">"Full width"</option>
+                                <option value="double">"Double width"</option>
+                            </select>
+                        </label>
+                        <div id="phone-viewport" data-zoom="fit" tabindex="0" role="region" aria-label="Shared phone screen">
+                            <video id="remote" autoplay=true muted=true playsinline=true></video>
+                        </div>
+                        <p class="muted">"Protected content may appear blank."</p>
+                    }.into_any()
+                } else {
+                    view! {
+                        <video id="remote" autoplay=true muted=true playsinline=true></video>
+                        <p id="screenshot-status" class="muted" role="status" hidden=true></p>
+                    }.into_any()
+                }}
                 <details id="connection-details">
                     <summary>"Connection details"</summary>
                     <dl class="facts">
@@ -3475,16 +3683,28 @@ pub fn support_session_page(ctx: &PageCtx, s: SupportSessionView, ice_servers: &
         ctx,
         Nav::Support,
         None,
-        script.then_some("/static/support.js"),
+        script.then_some(support_script_url()),
         body,
     )
+}
+
+// An edge or browser cache may keep the previous ICE policy implementation
+// across a deployment. Both peers need the script embedded with this HTML.
+fn support_script_url() -> &'static str {
+    static URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use base64::Engine;
+        let digest = ring::digest::digest(&ring::digest::SHA256, crate::SUPPORT_JS.as_bytes());
+        let version = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+        format!("/static/support.js?v={version}")
+    });
+    URL.as_str()
 }
 
 /// The participant's pages: no account, no navigation.
 fn participant_shell(title: &str, script: bool, body: impl IntoView + 'static) -> String {
     render(view! {
         <html lang="en">
-            {head(format!("{title} · flyw8t"), None, script.then_some("/static/support.js"))}
+            {head(format!("{title} · flyw8t"), None, script.then_some(support_script_url()))}
             <body class="login">
                 <main class="card narrow">{body}</main>
             </body>
@@ -3505,6 +3725,161 @@ pub fn support_handoff_page(ctx: &PageCtx, handoff: uuid::Uuid) -> String {
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <button type="submit">"Create screen-view invitation"</button>
             </form>
+        },
+    )
+}
+
+fn android_download(apk_available: bool) -> impl IntoView {
+    if apk_available {
+        view! {
+            <p><a class="button" href="/mobile/android.apk" download="">"Download for Android"</a></p>
+            <p>"Open the download and tap Install. If your phone blocks it, leave your protections on and tell the person helping you."</p>
+        }.into_any()
+    } else {
+        view! { <p>"The download is unavailable. You can still use the support app if it’s installed."</p> }.into_any()
+    }
+}
+
+/// Advance setup is independent of joining and cannot redeem invitations.
+pub fn mobile_page(apk_available: bool, apple_mobile: bool) -> String {
+    let title = if apple_mobile {
+        "Set up an iPhone or iPad"
+    } else {
+        "Set up phone support"
+    };
+    participant_shell(
+        title,
+        false,
+        view! {
+            <div class="phone-install">
+                <p class="muted">"Phone support"</p>
+                <h1>{title}</h1>
+                <p>"This is setup only. Nothing is being shared."</p>
+                {if apple_mobile {
+                    view! { <p>"Open your invitation directly in Safari. If your device supports screen sharing, you can join without installing an app."</p> }.into_any()
+                } else {
+                    android_download(apk_available).into_any()
+                }}
+                <p>"On the call, open the invitation and check who’s asking before you share."</p>
+            </div>
+        },
+    )
+}
+
+pub fn join_page(apple: bool, android: bool, available: bool) -> String {
+    let fallback = if apple {
+        view! {
+            <p>"On this iPhone or iPad, open the invitation in Safari if you haven’t already."</p>
+            <p>"If this message remains in Safari, screen sharing is unavailable in this browser."</p>
+            <p>"Tell your technician what appears under Browser details. Keep your join code private."</p>
+        }.into_any()
+    } else if android {
+        view! {
+            <p><button type="button" id="open-app" hidden=true>"Open the support app"</button></p>
+            <p>"You can also open the support app and enter the 9-digit code from your helper."</p>
+            <details class="setup-options">
+                <summary>"Need the app? Install it here"</summary>
+                {android_download(available)}
+                <p>"After installing, tap the original invitation again and open it in the support app."</p>
+            </details>
+        }.into_any()
+    } else {
+        view! { <p>"Open the same invitation in a browser that supports screen sharing, such as Chrome on a computer."</p> }.into_any()
+    };
+    participant_shell(
+        "Join support",
+        true,
+        view! {
+            <div class="phone-install" id="join-screen">
+                <p class="muted">"Phone support"</p>
+                <h1>"Get help with this screen"</h1>
+                <p id="join-hint" role="status">"Check who’s asking before you decide. Nothing is shared yet."</p>
+                <form method="post" action="/join" id="join-request" class="stack" autocomplete="off" hidden=true>
+                    <label id="manual-code">"9-digit join code"
+                        <input name="code" type="text" inputmode="numeric" autocomplete="off" required=true maxlength="11" pattern="[0-9]{3} ?[0-9]{3} ?[0-9]{3}" placeholder="123 456 789"/>
+                    </label>
+                    <button type="submit">"Review request"</button>
+                </form>
+                <div id="join-fallback" hidden=true>
+                    {fallback}
+                    <p class="muted">"Opening this page didn’t use the invitation or share anything."</p>
+                    <details>
+                        <summary>"Browser details"</summary>
+                        <p id="missing-features"></p>
+                    </details>
+                </div>
+                <noscript>"Open your invitation in a browser with JavaScript enabled."</noscript>
+            </div>
+        },
+    )
+}
+
+pub fn join_error(message: &str) -> String {
+    participant_shell(
+        "Join support",
+        false,
+        view! {
+            <h1>"Couldn’t join"</h1>
+            <p role="alert">{message.to_owned()}</p>
+            <p>"Nothing was shared."</p>
+            <a href="/join">"Enter a join code"</a>
+        },
+    )
+}
+
+pub fn join_review(
+    id: uuid::Uuid,
+    ice: &str,
+    technician: &str,
+    organization: &str,
+    origin: &str,
+) -> String {
+    participant_shell(
+        "Review request",
+        true,
+        view! {
+            <div id="support" data-role="participant" data-session=id.to_string() data-control="0" data-mobile="1" data-ice=ice.to_string() data-state="authorizing">
+                <h1 id="participant-heading" data-live="Screen sharing">"Review request"</h1>
+                <p><strong>{technician.to_string()}</strong>" wants to see your screen."</p>
+                <p class="muted">{organization.to_string()}" · "{origin.to_string()}</p>
+                <p id="state" aria-live="polite">"Connecting…"</p>
+                <p id="peer" hidden=true></p>
+                <p id="error" class="flash bad" role="alert"></p>
+                <div id="screen-permissions">
+                    <p>"You choose what to share. View only, for up to 2 hours. No sound or control."</p>
+                    <p>"Close private information first. Notifications may be visible and protected screens may look blank."</p>
+                </div>
+                <div id="decide" class="stack">
+                    <button type="button" id="allow" disabled=true>"Share screen"</button>
+                    <button type="button" id="decline" class="secondary">"Decline"</button>
+                </div>
+                <button type="button" id="end" class="bad" hidden=true>"Stop sharing"</button>
+                <p id="phone-remaining" aria-live="off"></p>
+                <div id="sas-box" class="sas" hidden=true>
+                    <strong>"Security code "</strong><span id="sas" class="mono"></span>
+                    <p>"Compare these six digits aloud. Stop immediately if they differ."</p>
+                </div>
+            </div>
+        },
+    )
+}
+
+pub fn computer_invite_on_phone(apple: bool) -> String {
+    participant_shell(
+        "Computer invitation",
+        false,
+        view! {
+            <div class="phone-install">
+                <p class="muted">"Phone support"</p>
+                <h1>"This invitation is for a computer"</h1>
+                <p>"Nothing was shared. Open the link or enter the code on the computer you want to show."</p>
+                <h2>"Need help with this phone?"</h2>
+                <p>{if apple {
+                    "Ask for a new invitation from Help someone. Open the new invitation in Safari."
+                } else {
+                    "Ask the person helping you to send a new invitation from Help someone. Open it in the support app."
+                }}</p>
+            </div>
         },
     )
 }
@@ -3659,10 +4034,9 @@ pub fn support_consent_page(v: SupportConsentView, ice_servers: &str) -> String 
 
 /// A QR code as one SVG path built from the module matrix: markup, not a script or an image
 /// resource, so it passes the console's `default-src 'none'` policy.
-fn qr_svg(data: &str) -> impl IntoView {
+fn qr_svg(data: &str, label: &'static str) -> impl IntoView {
     let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
-        return view! { <p class="muted">"QR code unavailable; enter the key by hand."</p> }
-            .into_any();
+        return view! { <p class="muted">"QR code unavailable. Use manual entry."</p> }.into_any();
     };
     let width = code.width();
     let quiet = 4;
@@ -3679,7 +4053,7 @@ fn qr_svg(data: &str) -> impl IntoView {
     let size = width + 2 * quiet;
     let view_box = format!("0 0 {size} {size}");
     view! {
-        <svg class="qr" viewBox=view_box role="img" aria-label="QR code for your authenticator app" shape-rendering="crispEdges">
+        <svg class="qr" viewBox=view_box role="img" aria-label=label shape-rendering="crispEdges">
             <rect width="100%" height="100%" fill="#fff"/>
             <path d=d fill="#000"/>
         </svg>
@@ -3738,7 +4112,7 @@ pub fn mfa_setup_page(v: MfaSetupView) -> String {
             <ol class="steps">
                 <li>"Scan this with an authenticator app (for example Aegis, 2FAS, Google Authenticator or a password manager)."</li>
             </ol>
-            {qr_svg(&v.otpauth_uri)}
+            {qr_svg(&v.otpauth_uri, "QR code for your authenticator app")}
             <p class="muted">"Can't scan? Enter this key for "<strong>{v.email}</strong>" (time-based, 6 digits, 30 seconds):"</p>
             <pre class="output secret" id="totp-key">{v.secret}</pre>
             <ol class="steps" start="2">
@@ -3816,6 +4190,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
         .into_iter()
         .map(|k| {
             let url = format!("/account/passkeys/{}/remove", k.id);
+            let signer = format!("/account/passkeys/{}/signer.json", k.id);
             let used = match k.last_used_at {
                 Some(t) => time_cell(now, t).into_any(),
                 None => view! { <span class="muted">"never"</span> }.into_any(),
@@ -3826,6 +4201,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
                     <td data-label="Added">{time_cell(now, k.created_at)}</td>
                     <td data-label="Last used">{used}</td>
                     <td>
+                        {ctx.can_view_scripts.then(|| view! { <a href=signer>"Download public signer file"</a> })}
                         <form method="post" action=url class="inline-form">
                             <input type="hidden" name="csrf" value=csrf.clone()/>
                             <button type="submit" class="link">"Remove"</button>
@@ -3906,7 +4282,7 @@ pub fn account_page(ctx: &PageCtx, a: AccountView) -> String {
             <h2>"Two-step verification"</h2>
             {mfa}
         </section>
-        <section>
+        <section id="passkeys">
             <h2>"Passkeys and security keys"</h2>
             {passkeys}
         </section>
@@ -4006,7 +4382,7 @@ pub fn passkey_new_page(ctx: &PageCtx, v: PasskeyNewView) -> String {
     };
     let body = view! {
         <h1>"Add a passkey"</h1>
-        <p class="muted">"A passkey or security key confirms changes that widen what can run (sudo mode), and will sign script approvals. It must check that it is you (a PIN, a fingerprint or your device's unlock), not only be touched."</p>
+        <p class="muted">"A passkey or security key confirms changes that widen what can run (sudo mode). A passkey listed in Script trust can also approve eligible C0 and C1 revisions. Use a key that verifies you with a PIN, fingerprint, or device unlock."</p>
         {ceremony_form(v.ceremony, ctx.csrf.clone(), fields, "Add passkey")}
         <p><a href="/account">"Cancel"</a></p>
     };
@@ -4131,15 +4507,15 @@ fn diff_table(rows: Vec<DiffRow>) -> impl IntoView {
         .into_iter()
         .map(|r| match r {
             DiffRow::Same { old, new, text } => view! {
-                <tr><td class="n">{old}</td><td class="n">{new}</td><td class="t">{format!("  {text}")}</td></tr>
+                <tr><td class="n">{old}</td><td class="n">{new}</td><td class="t" dir="ltr">{format!("  {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Removed { old, text } => view! {
-                <tr class="del"><td class="n">{old}</td><td class="n"></td><td class="t">{format!("- {text}")}</td></tr>
+                <tr class="del"><td class="n">{old}</td><td class="n"></td><td class="t" dir="ltr">{format!("- {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Added { new, text } => view! {
-                <tr class="add"><td class="n"></td><td class="n">{new}</td><td class="t">{format!("+ {text}")}</td></tr>
+                <tr class="add"><td class="n"></td><td class="n">{new}</td><td class="t" dir="ltr">{format!("+ {}", display::sanitized(&text))}</td></tr>
             }
             .into_any(),
             DiffRow::Folded(n) => view! {
@@ -4454,7 +4830,11 @@ pub fn script_revision_page(
 ) -> String {
     let id = s.id;
     let n = r.number;
-    let approvals_view = approvals_card(ctx, id, n, approvals);
+    let browser_eligible =
+        can_edit && approvals.trusted && matches!(r.risk_class.as_str(), "C0" | "C1");
+    let browser_ready = browser_eligible
+        && matches!(&approvals.browser, Some(BrowserApprovalStep::Ready(a)) if !a.credentials.is_empty());
+    let approvals_view = approvals_card(ctx, id, n, approvals, can_edit, browser_eligible);
     let unchanged = |rows: &[DiffRow]| rows.iter().all(|d| matches!(d, DiffRow::Folded(_)));
     let changes_view = changes.map(|c| {
         let (source, params) = (c.source, c.parameters);
@@ -4481,8 +4861,12 @@ pub fn script_revision_page(
     });
     let note =
         (!r.note.is_empty()).then(|| view! { <dt>"What changed"</dt><dd>{r.note.clone()}</dd> });
-    let params = (!r.parameters.is_empty())
-        .then(|| view! { <h2>"Parameters"</h2><pre class="code">{r.parameters.clone()}</pre> });
+    let source = display::block(&r.source);
+    let params = if r.parameters.is_empty() {
+        view! { <p class="muted">"No parameters."</p> }.into_any()
+    } else {
+        view! { <pre class="code" dir="ltr">{display::block(&r.parameters)}</pre> }.into_any()
+    };
     let title = format!("{}: revision {n}", s.name);
     let body = view! {
         <p class="crumbs"><a href="/scripts">"Scripts"</a>" / "<a href=script_href>{s.name.clone()}</a>" / "</p>
@@ -4497,15 +4881,24 @@ pub fn script_revision_page(
             <dt>"File"</dt><dd><a href=download>"Download"</a></dd>
         </dl>
         {checks}
-        {approvals_view}
         {changes_view}
         <section class="card">
             <h2>"Script"</h2>
-            <pre class="code">{r.source.clone()}</pre>
+            <p class="muted small">"Review the full source and parameter declarations. Backslashes and invisible characters use escapes such as "<code>"\\t"</code>" or "<code>"\\u{202e}"</code>"."</p>
+            <pre class="code" dir="ltr">{source}</pre>
+            <h2>"Parameters"</h2>
             {params}
         </section>
+        {approvals_view}
     };
-    shell(&title, ctx, Nav::Scripts, None, body)
+    shell_with(
+        &title,
+        ctx,
+        Nav::Scripts,
+        None,
+        browser_ready.then_some("/static/passkey.js"),
+        body,
+    )
 }
 
 /// A committed same-origin document lets the following user navigation send Strict cookies.
@@ -4529,9 +4922,47 @@ pub fn oidc_return_page(href: String, label: &'static str, missing_freshness: bo
     )
 }
 
-fn approvals_card(ctx: &PageCtx, id: uuid::Uuid, n: i32, a: ApprovalsView) -> impl IntoView {
+fn browser_approval_form(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    revision: i32,
+    approval: BrowserApproval,
+) -> impl IntoView {
+    let credentials = approval
+        .credentials
+        .into_iter()
+        .map(|(key, name)| view! { <option value=key.to_string()>{display::sanitized(&name)}</option> })
+        .collect_view();
+    view! {
+        <form method="post" action=format!("/scripts/{id}/revisions/{revision}/approvals/passkey")
+              id="webauthn" class="stack" data-options=approval.options>
+            <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+            <input type="hidden" name="approved_at" value=approval.approved_at.to_string()/>
+            <input type="hidden" name="client_data_json" value=""/>
+            <input type="hidden" name="credential_id" value=""/>
+            <input type="hidden" name="authenticator_data" value=""/>
+            <input type="hidden" name="signature" value=""/>
+            <label>"Passkey"<select name="passkey_id" required>{credentials}</select></label>
+            <p class="muted small">"Approval statement hash "<code id="webauthn-statement-hash"></code></p>
+            <button type="submit" disabled=true>"Approve with passkey"</button>
+            <p id="webauthn-status" class="muted" role="status"></p>
+        </form>
+        <noscript><p class="flash bad">"Passkeys need JavaScript in this browser."</p></noscript>
+    }
+}
+
+fn approvals_card(
+    ctx: &PageCtx,
+    id: uuid::Uuid,
+    n: i32,
+    a: ApprovalsView,
+    can_edit: bool,
+    browser_eligible: bool,
+) -> impl IntoView {
     let request = format!("/scripts/{id}/revisions/{n}/approval-request.json");
     let action = format!("/scripts/{id}/revisions/{n}/approvals");
+    let valid = a.rows.iter().any(|row| row.valid);
+    let has_rows = !a.rows.is_empty();
     let rows = a
         .rows
         .into_iter()
@@ -4547,28 +4978,56 @@ fn approvals_card(ctx: &PageCtx, id: uuid::Uuid, n: i32, a: ApprovalsView) -> im
             }
         })
         .collect_view();
+    let browser = a
+        .browser
+        .filter(|step| browser_eligible && !matches!(step, BrowserApprovalStep::Ready(a) if a.credentials.is_empty()))
+        .map(|step| match step {
+            BrowserApprovalStep::Ready(approval) => browser_approval_form(ctx, id, n, approval).into_any(),
+            BrowserApprovalStep::RegisterPasskey => view! {
+                <p><a href="/account/passkeys/new">"Register a passkey"</a>" and ask a Script trust administrator to add it as a signer for this revision’s scope and risk class."</p>
+            }.into_any(),
+            BrowserApprovalStep::AskTrustAdmin => view! {
+                <p>"Download the public signer file from "<a href="/account#passkeys">"your passkeys"</a>" and ask a Script trust administrator to add it for this revision’s scope and risk class."</p>
+            }.into_any(),
+            BrowserApprovalStep::ConfirmSudo => view! {
+                <p><a href=format!("/sudo?next=/scripts/{id}/revisions/{n}")>"Confirm your identity for sudo mode"</a>" to return here and sign this revision."</p>
+            }.into_any(),
+        });
     let body = if a.trusted {
         view! {
+            {(!valid).then(|| view! { <p>"This revision needs a current approval before it can run."</p> })}
+            {valid.then(|| view! { <p>"This revision has a current approval. A device needs its own verified trust pin before it can run scripts."</p> })}
+            {has_rows.then(|| view! {
             <table class="list">
                 <thead><tr><th>"Approved by"</th><th>"Key"</th><th>"When"</th><th>"State"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
-            <p>"To approve with your offline key: download the "<a href=request>"approval request"</a>
-               ", review the script file itself, then run "<code>"flyw8t-sign approve --request approval-request.json --source <the file you reviewed> --out approval.json"</code>" and paste the result here."</p>
-            <form method="post" action=action>
-                <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
-                <label>"Signed approval"<textarea name="approval" rows="6" maxlength="65536" required></textarea></label>
-                <button type="submit">"Store approval"</button>
-            </form>
+            })}
+            {browser}
+            {can_edit.then(|| view! {
+                <details>
+                    <summary>"Approve with an offline signing key"</summary>
+                    <p>"Download the "<a href=request>"approval request"</a>" and this revision’s source. Review the source on your signing workstation and sign the request with the key listed for you."</p>
+                    <p><code>"flyw8t-sign approve --key signer.key --request approval-request.json --source reviewed.ps1 --out approval.json"</code></p>
+                    <form method="post" action=action>
+                        <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
+                        <label>"Signed approval"<textarea name="approval" rows="6" maxlength="65536" required></textarea></label>
+                        <button type="submit">"Store approval"</button>
+                    </form>
+                </details>
+            })}
         }
         .into_any()
     } else {
-        view! { <p>"No trust list yet: an administrator sets one up on the "<a href="/admin/trust">"Trust page"</a>"."</p> }.into_any()
+        view! {
+            <p>"No trust list yet. An administrator must set up script trust before anyone can approve revisions."</p>
+            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Set up script trust"</a></p> })}
+        }.into_any()
     };
     view! {
         <section class="card">
             <h2>"Approvals"</h2>
-            <p class="muted">"An agent runs a revision only with a valid approval it checks itself. What this page shows is a convenience: the agent does not rely on it."</p>
+            <p class="muted">"The agent independently verifies approvals before running this revision."</p>
             {body}
         </section>
     }
@@ -4694,8 +5153,8 @@ pub fn run_script_page(
         </p>
         {empty.then(|| view! {
             <p class="empty">"No approved revisions are available for this device."</p>
-            <p>"Open the script library to create a revision or review its approvals."</p>
-            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Review script trust"</a></p> })}
+            <p>"Open the script library to review or approve a Windows revision. For the first run on a device, verify its trust pin locally."</p>
+            {ctx.is_admin.then(|| view! { <p><a href="/admin/trust">"Check script trust setup"</a></p> })}
         })}
         {(!empty).then(|| view! {
             <p>"Runs under the Windows agent’s account, typically LocalSystem when installed as a service. The result shows the account reported by the agent."</p>
@@ -4763,6 +5222,7 @@ pub fn trust_page(
     origin: String,
     passkeys: Vec<(uuid::Uuid, String)>,
 ) -> String {
+    let has_passkey = !passkeys.is_empty();
     let keys = passkeys
         .into_iter()
         .map(|(id, name)| {
@@ -4770,6 +5230,11 @@ pub fn trust_page(
             view! { <li><a href=href>{name}</a></li> }
         })
         .collect_view();
+    let draft = if has_passkey {
+        format!("flyw8t-sign draft-genesis --key root.key --person \"Your Name\" --rp-id {rp_id} --origin {origin} --signer passkey-signer.json --out draft.json")
+    } else {
+        format!("flyw8t-sign draft-genesis --key root.key --person \"Your Name\" --rp-id {rp_id} --origin {origin} --out draft.json")
+    };
     let upload = |label: &'static str| {
         view! {
             <form method="post" action="/admin/trust/versions">
@@ -4782,17 +5247,36 @@ pub fn trust_page(
     let body = match t {
         None => view! {
             <h1>"Script trust"</h1>
-            <p>"No trust list yet. Scripts cannot run until there is one, and agents are pinned to it."</p>
+            <p>"No trust list yet. Set it up once for this console, then pin it on each device before its first script run."</p>
             <section class="card">
-                <h2>"Set it up"</h2>
+                <h2>"Create the trust list"</h2>
                 <ol>
-                    <li>"On your own machine: "<code>"flyw8t-sign keygen --out root.key"</code>". Keep a second copy somewhere else."</li>
-                    <li>"Optionally, download a passkey of yours as a signer entry: "<ul>{keys}</ul></li>
-                    <li><code>{format!("flyw8t-sign draft-genesis --key root.key --person <you> --rp-id {rp_id} --origin {origin} [--signer passkey-signer.json] --out draft.json")}</code></li>
-                    <li><code>"flyw8t-sign genesis --key root.key --draft draft.json --out genesis.json"</code>". It prints the trust fingerprint: keep it in your own notes. Agents pin that copy, not this page."</li>
-                    <li>"Paste genesis.json here."</li>
+                    <li>
+                        {if has_passkey {
+                            view! { <p>"Download the public signer file for the passkey you want to use to approve C0 and C1 revisions."</p><ul>{keys}</ul> }.into_any()
+                        } else {
+                            view! { <p><a href="/account/passkeys/new">"Add a passkey"</a>" for browser approval and return here to download its public signer file. For offline-only approval, continue with the commands below."</p> }.into_any()
+                        }}
+                    </li>
+                    <li>
+                        <p>"Create the root key on your signing workstation. Keep the key and an independent backup under your control."</p>
+                        <p><code>"flyw8t-sign keygen --out root.key"</code></p>
+                    </li>
+                    <li>
+                        <p>"Draft the list and review the signers before signing it."</p>
+                        {has_passkey.then(|| view! {
+                            <p>"If you hold both keys, pass the "<code>"person_id"</code>" from the signer file with "<code>"--person-id"</code>" when drafting the root entry. Script trust then recognizes both keys as yours."</p>
+                        })}
+                        <p><code>{draft}</code></p>
+                        <p><code>"flyw8t-sign genesis --key root.key --draft draft.json --out genesis.json"</code></p>
+                    </li>
+                    <li>"Save the trust fingerprint printed by the signing tool in your own records. Paste the signed genesis.json below."</li>
                 </ol>
                 {upload("Signed first version")}
+            </section>
+            <section class="card">
+                <h2>"Before the first run"</h2>
+                <p>"Pin your independently recorded fingerprint and the expected organization on the device. Then open a saved script revision and approve it. A C0 or C1 revision is ready to run once it has a valid approval and the device has a verified pin."</p>
             </section>
         }
         .into_any(),
@@ -4815,7 +5299,7 @@ pub fn trust_page(
             };
             view! {
                 <h1>"Script trust"</h1>
-                <p class="muted">"Everything on this page comes from this server. Under a compromised server none of it is proof: compare the fingerprint with your own notes, and versions with "<code>"flyw8t-sign show"</code>" and "<code>"flyw8t-agent trust status"</code>"."</p>
+                <p class="muted">"Compare this server’s fingerprint with your independent records. Check which trust list a device holds with "<code>"flyw8t-agent trust status"</code>" before its first script run."</p>
                 <dl class="facts card">
                     <dt>"Fingerprint"</dt><dd class="mono">{t.fingerprint}</dd>
                     <dt>"Deployment"</dt><dd class="mono">{t.deployment}</dd>
@@ -4871,8 +5355,132 @@ mod tests {
             can_run_scripts: true,
             flash: None,
             version: "9.9.9",
+            is_alpha: false,
             family: Vec::new(),
         }
+    }
+
+    #[test]
+    fn mobile_install_and_reopen_pages_are_inert() {
+        for available in [true, false] {
+            for apple in [true, false] {
+                let setup = mobile_page(available, apple);
+                let join = join_page(apple, !apple, available);
+                assert!(!setup.contains("<script") && !setup.contains("<form"));
+                for page in [&setup, &join] {
+                    assert_eq!(page.contains("iPhone or iPad"), apple);
+                    assert_eq!(page.contains("android.apk"), !apple && available);
+                    assert!(!page.contains("/mobile/join"));
+                }
+                assert!(join.contains(r#"action="/join""#));
+                assert!(join.contains(r#"id="join-fallback" hidden"#));
+                assert_eq!(join.contains("open-app"), !apple);
+            }
+        }
+    }
+
+    #[test]
+    fn phone_invitation_is_scoped_to_enabled_channels_and_the_creator() {
+        let context = PageCtx {
+            is_alpha: true,
+            ..ctx()
+        };
+        let orgs = vec![OrgRef {
+            id: Uuid::nil(),
+            name: "Sample".into(),
+        }];
+        let stable = ctx();
+        let start = |ctx: &PageCtx, orgs| {
+            support_list_page(ctx, vec![], orgs, None, None, true, ctx.is_alpha)
+        };
+        let form = start(&context, orgs.clone());
+        assert!(form.contains("Help someone"));
+        assert_eq!(form.matches("Create invitation").count(), 1);
+        assert!(form.contains("Advanced support options"));
+        assert!(!form.contains("support-kind"));
+        assert!(form.contains("up to 2 hours"));
+        assert!(form.contains("/mobile/setup.png"));
+        assert!(
+            support_list_page(&stable, vec![], orgs.clone(), None, None, true, true)
+                .contains("mobile-create")
+        );
+        assert!(!start(&stable, orgs).contains("mobile-create"));
+        assert!(!start(&context, vec![]).contains("mobile-create"));
+
+        let id = Uuid::nil();
+        let now = context.now;
+        let invitation = SupportInvite {
+            session_id: id,
+            code: "123 456 789".into(),
+            link: "https://support.example/join#fixture".into(),
+            entry_url: "https://support.example/join".into(),
+            minutes: 10,
+        };
+        let mut session = SupportSessionView {
+            id,
+            mobile: true,
+            created_by: "Technician".into(),
+            organization: "Sample".into(),
+            linked_device: None,
+            observer: false,
+            note: None,
+            state: "waiting",
+            state_label: "Waiting",
+            terminal: false,
+            capabilities: vec!["view_screen".into()],
+            created_at: now,
+            invite_expires_at: now + Duration::minutes(10),
+            ended_at: None,
+            end_reason: None,
+            now,
+        };
+        let render = |s| support_session_page(&context, s, "[]", Some(invitation.clone()));
+        let html = render(session.clone());
+        let src = format!(r#"src="{}""#, support_script_url());
+        assert!(src.starts_with(r#"src="/static/support.js?v="#));
+        assert!(html.contains(&src));
+        assert!(join_page(true, false, false).contains(&src));
+        assert!(join_review(id, "[]", "Helper", "Sample", "example.org").contains(&src));
+        assert!(html.contains(r#"data-mobile="1""#));
+        assert!(html.contains(r#"data-invite-ms="600000""#));
+        assert!(html.contains(r#"class="qr""#));
+        assert!(html.contains(&invitation.link));
+        assert!(html.contains(&invitation.code));
+        assert!(html.contains("Copy link"));
+        assert!(html.contains("New invitation"));
+        assert!(html.contains("6-digit security code"));
+        assert!(html.contains("Up to 2 hours"));
+        assert!(!html.contains("screenshot-status"));
+        session.observer = true;
+        let observed = render(session.clone());
+        assert!(!observed.contains(&invitation.link));
+        assert!(!observed.contains("mobile-replace"));
+        assert!(!observed.contains("/static/support.js"));
+        session.observer = false;
+        session.state = "authorizing";
+        assert!(!render(session).contains(&invitation.code));
+    }
+
+    #[test]
+    fn alpha_marker_appears_only_when_enabled() {
+        let render_console = |ctx: &PageCtx| {
+            shell(
+                "Overview",
+                ctx,
+                Nav::Overview,
+                None,
+                view! { <p>"Fleet"</p> },
+            )
+        };
+        let context = ctx();
+        assert!(!render_console(&context).contains("alpha-marker"));
+        assert!(!login_page(None, false, "", false, false).contains("alpha-marker"));
+        let alpha = PageCtx {
+            is_alpha: true,
+            ..context
+        };
+        assert!(render_console(&alpha).contains("ALPHA"));
+        assert!(login_page(None, false, "", false, true).contains("ALPHA"));
     }
 
     #[test]
@@ -4887,6 +5495,87 @@ mod tests {
             .contains("class=\"mono device-signing-key\""));
         assert!(run_script_page(&ctx(), job, "device", "key", vec![])
             .contains("class=\"mono device-signing-key\""));
+    }
+
+    #[test]
+    fn browser_approval_follows_the_complete_escaped_revision_review() {
+        let ready = || {
+            BrowserApprovalStep::Ready(BrowserApproval {
+                approved_at: 1234,
+                options: "{}".into(),
+                credentials: vec![(Uuid::nil(), "Lab key".into())],
+            })
+        };
+        let render = |risk: &str, trusted, can_edit, step| {
+            script_revision_page(
+                &ctx(),
+                ScriptView {
+                    id: Uuid::nil(),
+                    name: "Review fixture".into(),
+                    description: String::new(),
+                    organization: None,
+                    language: "powershell".into(),
+                    language_label: "PowerShell",
+                    extension: "ps1",
+                },
+                RevisionView {
+                    number: 1,
+                    source: "Write-Output first\nWrite-Output <script>\u{202e}last".into(),
+                    risk_class: risk.into(),
+                    parameters: "Label = ask \"check\u{200b}label\"".into(),
+                    hash: "revision-hash".into(),
+                    note: String::new(),
+                    author: "Author".into(),
+                    created_at: OffsetDateTime::UNIX_EPOCH,
+                    checker: None,
+                    unchecked: None,
+                },
+                vec![],
+                vec![],
+                None,
+                ApprovalsView {
+                    trusted,
+                    browser: Some(step),
+                    ..Default::default()
+                },
+                can_edit,
+            )
+        };
+        let html = render("C0", true, true, ready());
+        let button = html.find("Approve with passkey").unwrap();
+        assert!(html.find("1 | Write-Output first").unwrap() < button);
+        assert!(
+            html.find("Write-Output &lt;script&gt;\\u{202e}last")
+                .unwrap()
+                < button
+        );
+        assert!(html.find("check\\u{200b}label").unwrap() < button);
+        assert!(!html.contains(['\u{202e}', '\u{200b}']));
+        assert!(html.contains("name=\"approved_at\" value=\"1234\""));
+        assert!(html.contains("name=\"passkey_id\""));
+        assert!(html.contains("/approvals/passkey"));
+        assert!(html.contains("/static/passkey.js"));
+        assert!(html.contains("--key signer.key"));
+        assert!(render("C1", true, true, ready()).contains("Approve with passkey"));
+        for html in [
+            render("C2", true, true, ready()),
+            render("C3", true, true, ready()),
+            render("C0", false, true, ready()),
+            render("C0", true, false, ready()),
+        ] {
+            assert!(!html.contains("Approve with passkey"));
+            assert!(!html.contains("/static/passkey.js"));
+        }
+        let sudo = render("C0", true, true, BrowserApprovalStep::ConfirmSudo);
+        assert!(sudo.contains(&format!("/sudo?next=/scripts/{}/revisions/1", Uuid::nil())));
+        assert!(!sudo.contains("Approve with passkey"));
+        assert!(!sudo.contains("/static/passkey.js"));
+        assert!(
+            render("C0", true, true, BrowserApprovalStep::RegisterPasskey)
+                .contains("href=\"/account/passkeys/new\"")
+        );
+        assert!(render("C1", true, true, BrowserApprovalStep::AskTrustAdmin)
+            .contains("href=\"/account#passkeys\""));
     }
 
     fn first_page() -> JobsView {

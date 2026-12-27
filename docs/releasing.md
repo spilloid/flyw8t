@@ -19,6 +19,16 @@ For the attended Windows viewing rehearsal, run the signing check on the reviewe
 
 The MSVC helper links its VC runtime statically and uses the Windows system UCRT, matching the agent. Windows CI and the signing rehearsal run `python scripts/check-helper-runtime.py <helper.exe>` with LLVM's `llvm-readobj` to reject VC redistributable DLL imports and require dependent-load flags of exactly `0x800` (System32 only). The checker prints the imports and flags it found. Put LLVM on `PATH`, install it under `Program Files/LLVM` on Windows, or supply `--llvm-readobj <path>`. Also launch the signed helper on a clean Windows machine without the Visual C++ redistributable and verify the named-window consent dialog and Decline outcome; an import check alone does not establish that the UI starts.
 
+## Shared source and channel promotion
+
+Develop on short branches from main and submit a pull request. A passing push to main advances alpha/flywat by fast-forward and dispatches the attested image workflow. A divergent branch fails closed. Merge any independent changes back through review before retrying. The deployment controller checks the builder revision, image digest, attestation and service build ID. A change to the builder requires review of the private delivery pin before rollout.
+
+Main can move without moving production. Each release uses a reviewed main revision that has passed the [phone acceptance procedure](phone-sharing.md#acceptance-with-physical-devices), CI, the signing rehearsal and the [upgrade and recovery checks](migration-lineages.md). Record the revision, observed images, anonymized test results and rollback point in the release ticket. Schedule a quiet period for schema changes. Preserve the old image and a verified database backup together.
+
+For 0.5 and later, prepare the [signed ARM64 package](../mobile/android/README.md) in an unpublished draft before tagging. The workflow verifies the signer, package identity and digest, adds the APK to the nine desktop and server binaries, and checks the full draft against the manifest before publishing. Stop if a tag or draft already exists unexpectedly. Investigate interrupted uploads before retrying.
+
+The weekly CI run uses synthetic data and disposable PostgreSQL, Chromium and coturn. It cannot prove physical iPhone or Android capture. For each rollout, compare the running image digest and build ID with the deployment pin and verify the signed-out participant page, protected console, health and advertised downloads independently. Release promotion stays manual.
+
 ## Compose upgrade rehearsal
 
 The container CI job tests fresh deployment, MFA sign-in and database recovery. It also upgrades the published 0.2.0 container to the candidate on the same disposable PostgreSQL database. The upgrade checks the migration history, signs in through MFA and opens an organization created before the upgrade. It then restores the original snapshot and boots the published 0.2.0 image. Recovery checks the original account and organization and confirms that a record created after the snapshot is absent.

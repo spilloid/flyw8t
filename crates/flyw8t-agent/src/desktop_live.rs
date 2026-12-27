@@ -103,15 +103,17 @@ impl Desktop {
         if !self.authority_current() {
             self.authority = DesktopAuthority::Unavailable;
         }
-        let observed = (self.authority != DesktopAuthority::Unavailable)
-            .then(SignedInConsole::observe)
-            .and_then(Result::ok);
         let opt_in = read_local_opt_in(&self.dir, self.org?, self.device);
         // A new opt-in generation invalidates tickets even after a fast off/on cycle.
-        if self.last_opt_in.replace(opt_in) != Some(opt_in)
-            || self.console.as_ref().map(|(c, _)| c) != observed.as_ref()
-        {
-            self.console = observed.map(|c| (c, Uuid::new_v4()));
+        let opt_in_changed = self.last_opt_in.replace(opt_in) != Some(opt_in);
+        if self.authority == DesktopAuthority::Unavailable {
+            self.console = None;
+        } else if opt_in_changed || self.console.as_ref().is_none_or(|(c, _)| !c.is_current()) {
+            // A failed observation permanently invalidates the previous target,
+            // even when Windows reports the same identity again immediately.
+            self.console = SignedInConsole::observe()
+                .ok()
+                .map(|console| (console, Uuid::new_v4()));
         }
         let status = DesktopStatus {
             policy,
@@ -120,7 +122,11 @@ impl Desktop {
                 if self.console.is_some() {
                     ConsoleState::Unlocked
                 } else {
-                    crate::terminal::windows_identity::console_state()
+                    match crate::terminal::windows_identity::console_state() {
+                        // A lock flag alone cannot identify an eligible logon.
+                        ConsoleState::Unlocked => ConsoleState::Unavailable,
+                        observed => observed,
+                    }
                 }
             }),
             targets: self.console.iter().map(|(_, id)| *id).collect(),
@@ -217,13 +223,13 @@ impl Desktop {
                 }
             }
             ServerMsg::DesktopKeepAlive { binding } => {
-                let session = self
-                    .session
-                    .as_mut()
+                self.session
+                    .as_ref()
                     .filter(|s| s.grant.binding == binding)?;
-                if session.last.elapsed() > Duration::from_secs(4) {
-                    return self.stop(EndReason::TransportLost);
+                if let Some(reply) = self.check() {
+                    return Some(reply);
                 }
+                let session = self.session.as_mut()?;
                 session.last = Instant::now();
                 session.ui.keep_alive();
                 None

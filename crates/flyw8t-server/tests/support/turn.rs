@@ -1,0 +1,136 @@
+use super::*;
+use flyw8t_server::support::turn::TurnConfig;
+
+const SECRET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+async fn relay_server(alpha: bool) -> TestServer {
+    let mut cfg = test_config(&fresh_database().await);
+    cfg.is_alpha = alpha;
+    cfg.turn = TurnConfig::from_settings(|k| match k {
+        "FLYW8T_TURN_PROVIDER" => Some("coturn".into()),
+        "FLYW8T_TURN_SECRET" => Some(SECRET.into()),
+        "FLYW8T_TURN_URLS" => Some(r#"["turn:relay.example:3478?transport=udp"]"#.into()),
+        "FLYW8T_TURN_PARTICIPANT_URLS" if alpha => {
+            Some(r#"["turn:outside.example:3478?transport=udp"]"#.into())
+        }
+        "FLYW8T_TURN_FORCE_RELAY" => Some(alpha.to_string()),
+        _ => None,
+    })
+    .unwrap();
+    start(cfg).await
+}
+
+fn has_relay(r: &common::Response) -> bool {
+    assert!(!r.body.contains(SECRET));
+    r.body.contains("turn:relay.example:3478")
+}
+
+async fn page(server: &TestServer, path: &str, cookie: &str) -> common::Response {
+    server
+        .request(
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn product_turn_is_for_the_owner_and_bound_browser_only() {
+    let server = relay_server(false).await;
+    let admin = server.admin_sudo().await;
+    let org = admin.create_org(&server, "Relay").await;
+    let tech = add_user(
+        &server,
+        &admin,
+        "relay@example.test",
+        "technician",
+        Some(org),
+    )
+    .await;
+    let inv = create_invite_in(&server, &tech, org).await;
+    let path = format!("/support/{}", inv.session);
+    assert!(!has_relay(&page(&server, &path, "").await));
+    assert!(!has_relay(
+        &page(&server, "/s/session", "flyw8t_support=invalid").await
+    ));
+    assert!(!has_relay(
+        &page(&server, &format!("/s/{}", inv.link_token), "").await
+    ));
+    for _ in 0..3 {
+        assert!(!has_relay(&admin.get(&server, &path).await));
+    }
+    for _ in 0..3 {
+        let owner = tech.get(&server, &path).await;
+        assert!(has_relay(&owner));
+        assert!(!owner.body.contains("iceTransportPolicy"));
+        assert_eq!(owner.headers[header::CACHE_CONTROL], "no-store");
+    }
+    // The observer could not consume the owner's grant budget.
+    assert!(!has_relay(&tech.get(&server, &path).await));
+    let cookie = spend_link(&server, &inv.link_token).await.unwrap();
+    let bound = page(&server, "/s/session", &cookie).await;
+    assert!(has_relay(&bound));
+    assert_eq!(bound.headers[header::CACHE_CONTROL], "no-store");
+    let end = tech.post(&server, &format!("{path}/end"), &[]).await;
+    assert_eq!(end.status, StatusCode::SEE_OTHER);
+    assert!(!has_relay(&page(&server, "/s/session", &cookie).await));
+    server.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn unified_turn_requires_explicit_join_and_preserves_native_shape() {
+    let server = relay_server(true).await;
+    let admin = server.admin_sudo().await;
+    let org = admin.create_org(&server, "Relay").await.to_string();
+    for native in [true, false] {
+        let invite = admin
+            .post(
+                &server,
+                "/support",
+                &[("organization", &org), ("capability", "mobile")],
+            )
+            .await;
+        assert!(has_relay(&invite));
+        assert!(!invite.body.contains("outside.example"));
+        assert!(invite.body.contains("iceTransportPolicy"));
+        let token = extract(&invite.body, r"/join#([A-Za-z0-9_-]{43})").unwrap();
+        assert!(!has_relay(&page(&server, "/join", "").await));
+        let response = if native {
+            server
+                .request(
+                    Request::post("/api/support/mobile/redeem")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({"invite":token}).to_string()))
+                        .unwrap(),
+                )
+                .await
+        } else {
+            server
+                .request(
+                    Request::post("/join")
+                        .header(header::HOST, server.addr.to_string())
+                        .header(header::ORIGIN, origin(&server).unwrap())
+                        .body(Body::from(form(&[("invite", &token)])))
+                        .unwrap(),
+                )
+                .await
+        };
+        assert_eq!(response.status, StatusCode::OK);
+        assert!(!has_relay(&response));
+        assert!(response.body.contains("turn:outside.example:3478"));
+        assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        if native {
+            let ice = &response.json()["ice_servers"];
+            assert!(ice.is_array());
+            assert!(ice[0]["credential"].is_string());
+            assert!(!response.body.contains("iceTransportPolicy"));
+        } else {
+            assert!(response.body.contains("iceTransportPolicy"));
+        }
+    }
+    server.stop().await;
+}

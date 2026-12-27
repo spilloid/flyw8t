@@ -4,9 +4,13 @@ flyw8t (pronounced *flyweight*) is a self-hosted remote monitoring and managemen
 
 **Windows enrollment.** Start in **Devices → Enroll a Windows device** or download an installer from a site. Open it on the PC you manage to enroll the signed **agent** and start its service. The signed **Technician** app opens from your device page on your Windows workstation. An end user can also share a screen with you in their browser. [Install and verify the Windows beta](docs/beta-trial.md) · [Product tour and screenshots](https://spilloid.github.io/flyw8t/)
 
-**0.4.0 hosted handoff prerelease.** A private workspace can hand a support request to a signed-in technician. The participant still has to grant consent. This remains a prerelease.
+**0.5.0 release candidate.** [Set up attended phone sharing](docs/phone-sharing.md) for supported iPhone Safari versions and the signed Android participant. Use [temporary TURN credentials](docs/turn.md) for networks that block a direct connection. Read the [database upgrade guide](docs/migration-lineages.md) before deploying.
+
+**Hosted handoff.** A private workspace can hand a support request to a signed-in technician. The participant still has to grant consent. This remains a prerelease.
 
 **Native desktop audit.** The server can store endpoint-confirmed session receipts and display the technician and session reference in Device Activity. An enrolled test agent delivered both reports during synthetic Rust-to-Chromium video playback. Physical Windows streaming remains open. [Receipt details](docs/attended-support.md#native-desktop-receipts-in-device-activity) · [Desktop follow-up #75](https://github.com/spilloid/flyw8t/issues/75)
+
+[Interactive lab desktop and acceptance evidence](docs/desktop-acceptance.md)
 
 **Terminal and Scripts.** Open an opted-in Windows device and choose **Terminal** for interactive PowerShell. To run an approved script, choose **Run script** on the device, or start at **Scripts → Run on a device**. Open the resulting job to see its account, exit code and output. [Background terminal](docs/background-terminal.md) · [Running scripts](docs/running-scripts.md) · [Sprint acceptance checklist](docs/roadmap.md#030-sprint-acceptance)
 

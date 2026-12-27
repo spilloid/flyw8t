@@ -217,7 +217,7 @@
     if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey ||
         e.target.isContentEditable || e.target.closest("input, textarea, select, [role=textbox], canvas") ||
         shell.hasAttribute("data-console-open-rail") ||
-        document.querySelector('dialog[open], #background-terminal, #support, #desktop-pilot, #desktop-alpha:is([data-state="connecting"],[data-state="live"],[data-state="waiting"])')) return;
+        document.querySelector('dialog[open], #background-terminal, #support, #desktop-pilot, #desktop-alpha:is([data-state="connecting"],[data-state="choosing"],[data-state="live"],[data-state="waiting"])')) return;
     const key = e.key.toLowerCase();
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && key === "k") {
       e.preventDefault();

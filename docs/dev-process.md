@@ -38,6 +38,22 @@ Same-family implementation and review. Desktop QA reran 64 synthetic trials, fou
 
 The [initial audit](mcp-parity.md) classified 280 operations with 201 open executable gaps. The gate passed 23 structural and comparison tests, 16 adapter tests, both server feature profiles and the consented browser path on 10t7. Temporary adapter mutations removed query, exposed jobs to read scope and hid the diagnostic from admin. Each failed the executable test. The restored binary passed. No remote CI or release review is claimed.
 
+## 2026-12-26 · #57 VM 107 runtime sprint
+
+On the isolated Flywat lineage, Sol implemented the viewer and Windows transition guards. Astra checked the dedicated guest and staged native verification. Same-family review. The server selects a dedicated signer for the enrolled device. The existing Windows status command reports the independently installed pin. Local approval stays independent. Regression cases cover delayed admission, retired video callbacks, held keys, loss of console identity and Stop during active media. The VM trial uses the installed service, preserves the opt-in and keeps a protected rollback copy. Browser simulation and hosted observations are recorded separately.
+
+## Flywat alpha Windows desktop port · 2026-12-26
+
+The [#57](https://github.com/spilloid/flyw8t/issues/57) candidate ports the signed-in Windows console, effective consent, authenticated prompt outcomes, pinned desktop grants and target-bound reconnect to the alpha image lineage. The viewer and relay end stalled sessions. The endpoint fails closed if the authorization clock moves backwards. The alpha browser approval, Guacamole handoff, per-console Windows installation and lab provider stay available through their existing paths.
+
+The local opt-in instructions select the enrolled console explicitly so a second Windows installation cannot redirect approval to the default service. The follow-up checks both the UTC and elapsed deadline in the Windows participant. The notice must fit the full technician and permission text before Ready. No installed agent or policy changes are part of this server deployment.
+
+The candidate carries PostgreSQL admission and receipt checks, Chromium with a simulated enrolled endpoint, and the focused Windows observer fixture. The compiled MCP adapter check covers rejection of native attempt IDs by both attended support calls. The alpha image retains its existing verification and provenance workflow. Native Windows, protected signing and cold-boot evidence are tracked in the [acceptance ledger](desktop-acceptance.md).
+
+## Flywat alpha promotion · 2026-12-26
+
+The alpha image workflow checks the server, adapter and compiled MCP browser workflow before publication. It uses the full parity runner when present. Each successful build records a GitHub provenance attestation against the image digest. Only the Flywat Dockerfile supplies the compile-time build ID returned on successful database readiness. The deployment controller must compare that ID to the intended build and verify the image digest separately. A ready response cannot prove Windows agent behavior.
+
 Method: corporate-strategy `standards/STD-001-adversarial-review.md`. The orchestrator writes the contract and tests, adjudicates every finding, and owns the final diff. Reviewers are consultants. A finding is accepted only after it is reproduced or confirmed by reading; a fix is accepted only after a test that would fail without it.
 
 Every round is logged here, including the ones that went badly.
@@ -668,6 +684,20 @@ The first Chrome capture run lost its DevTools socket after the sign-in pages. T
 The hosted registry owns workspace membership and the staff allowance. Flyw8t maps one registry UUID to one organization and serializes enrollment across its tokens. Screen-view grants use OIDC issuer and subject, with revisions that prevent delayed delivery from reinstating revoked access. Hosted invitations and participant credentials expire in the grant-removal transaction alongside the staff member's sign-in.
 
 The synthetic acceptance cases use a test OIDC provider, PostgreSQL, test agents and two WebSocket peers. They cover repeated provisioning, the last concurrent endpoint claim, retirement and reuse, isolation of organization access, participant consent and current-session revocation. The dedicated deployment, real identity provider, browser screen share through an AnchorDesk ticket and cross-family security review remain release gates.
+
+## Browser-first device actions, 2026-12-05
+
+The Windows device page puts Join Session, RDP, Terminal and Run Script together. Join Session reuses a browser session started by the same technician for the selected device and organization. New device-linked invitations use the participant’s screen selection. Browser RDP checks the active technician and Windows enrollment, records the request, and opens the configured Guacamole connection. Guacamole authorizes the connection and performs the Windows sign-in.
+
+On 10t7, 39 device, support, script library and sign-in tests passed against disposable PostgreSQL. The two-browser consent and screen-sharing test also passed. Chromium’s layout suite passed, and the Windows device view was inspected at desktop and phone widths. Strict all-target Clippy passed for the server and web crates. Removing the gateway-origin check made the cross-origin mapping case return a redirect instead of the expected 422. Restoring the check passed the regression.
+
+Chromium reached a disposable Windows 11 copy through a private Guacamole 1.6.0 instance on 10t7. Windows recorded a new Remote Desktop logon and showed Explorer running in the test user’s active RDP session. The copy had no production network route. The copy, test gateway and test credentials were removed after acceptance. The original lab VM stayed stopped.
+
+The complete acceptance started on the authenticated Flyw8t device page. Chromium clicked RDP, signed into the isolated gateway over HTTPS, and displayed the Windows desktop. Keyboard input opened Notepad in that RDP session. The guest reported the same active session for Notepad and the Windows shell, and Flyw8t recorded the requested handoff. The first browser attempt caught a form policy that blocked the gateway redirect. The device page now allows that destination only when it offers RDP, and the complete acceptance passed with that policy.
+
+At the time of that rehearsal, the HomeLab gateway hostname returned HTTP 404 and the active cluster had no Guacamole deployment. Production rollout requires a working gateway, a mapped RDP connection and verification of the HomeLab sign-in from the device page. The existing Technician launcher remains available for direct Windows tools pending production acceptance and equivalent physical-console support.
+
+On 2026-12-08 the browser-first changes were recovered from the rehearsal record and applied to the 0.3.1 source. The rehearsal above used the 0.3.0 baseline. The recovered candidate requires its own verification.
 
 ## Enrolled desktop receipts, 2026-12-22
 

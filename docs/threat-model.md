@@ -26,7 +26,7 @@ flyw8t is privileged remote-execution infrastructure: whoever controls it contro
 ### T1: Arbitrary command execution
 - **Control:** built-in jobs name one of four compiled-in, read-only actions. Parameters are typed and validated on the server and again on the agent. Catalog child processes use absolute paths and argument vectors. The ping target accepts only IP or hostname characters and cannot begin with `-`. Script jobs use approvals verified by the agent under its pinned trust policy.
 - **Evidence:** `ping_target_rejects_option_injection_and_shell_metacharacters`, `unknown_actions_do_not_deserialize`, `invalid_params_never_reach_a_process`, the API test that `shell.exec` is rejected.
-- **Planned terminal:** a live technician session introduces general PowerShell execution under the selected Windows account. Treat access to the session as access to that account on the enrolled device. Local administrator opt-in, browser authorization, and session lifecycle controls are required. See [Background terminal](background-terminal.md#authorization-and-audit).
+- **Background terminal:** a live technician session introduces general PowerShell execution under the selected Windows account. Treat access to the session as access to that account on the enrolled device. Local endpoint policy, browser authorization, and session lifecycle controls apply. Separate console enrollments share the Windows host's LocalSystem trust boundary. See [Background terminal](background-terminal.md#authorization-and-audit).
 
 ### T2: Cross-tenant access
 - **Control:** every query is scoped by the caller's organizations; out-of-scope records return 404. Job creation re-checks scope before permission. The database enforces job organization = device organization. Devices get their organization from the enrollment token, never from anything they send.
@@ -76,7 +76,7 @@ flyw8t is privileged remote-execution infrastructure: whoever controls it contro
 
 ### T10: Compromised server or database
 - **Current controls:** a compromised server can request catalog actions and read inventory. The endpoint holds its private key, and Argon2id protects passwords at rest. [ADR-0015](decisions/ADR-0015-script-trust-and-running.md) defines agent-verified script approvals and fresh authorization for C2 and C3 runs. Section 9 describes which signed jobs a compromised server can still request.
-- **Planned terminal:** local opt-in and the locally authorized account constrain where an interactive terminal may run and with what privileges. If the server is the sole authority for a terminal grant, a server compromise would give access to every enabled maintenance account. Evaluate the terminal grant and revocation model against that exposure before shipping.
+- **Background terminal:** local policy and the authorized Windows account constrain where an interactive terminal may run and with what privileges. A compromised console can affect every installed device that permits its maintenance account. Signed-in-user requests still require local approval, and local policy can disable terminal access for each enrollment.
 
 ### T11: Secrets in logs, URLs and responses (STD-006b)
 - **Control:** tokens are shown once and stored hashed; API token responses are never re-displayed; reveal pages send `Cache-Control: no-store`; audit records hold credential *prefixes*; agent logs never include tokens or keys; the enrollment token is passed by flag or environment, never in a URL.

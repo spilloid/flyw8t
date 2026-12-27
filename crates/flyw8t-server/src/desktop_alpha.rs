@@ -70,6 +70,7 @@ struct Armed {
     connection: Uuid,
     provider: Arc<dyn Provider>,
     allow_control: bool,
+    revoked: CancellationToken,
     lease: Arc<Semaphore>,
 }
 
@@ -87,9 +88,16 @@ impl Alpha {
                 connection: connection_id,
                 provider,
                 allow_control,
+                revoked: CancellationToken::new(),
                 lease: Arc::new(Semaphore::new(1)),
             })
             .is_ok()
+    }
+
+    pub fn disarm(&self) {
+        if let Some(armed) = self.0.get() {
+            armed.revoked.cancel();
+        }
     }
 
     pub fn is_armed_for(&self, device: Uuid) -> bool {
@@ -111,13 +119,16 @@ impl Alpha {
     }
 
     fn target(&self, device: Uuid) -> Option<&Armed> {
-        self.0.get().filter(|armed| armed.device == device)
+        self.0
+            .get()
+            .filter(|armed| !armed.revoked.is_cancelled() && armed.device == device)
     }
 }
 
 impl Armed {
     fn is_current(&self, state: &Shared) -> bool {
-        state.registry.current_conn(self.device) == Some(self.connection)
+        !self.revoked.is_cancelled()
+            && state.registry.current_conn(self.device) == Some(self.connection)
     }
 }
 
@@ -306,6 +317,7 @@ impl Session {
             }
             tokio::select! {
                 biased;
+                _ = self.armed.revoked.cancelled() => return (EndReason::AccessRevoked, None),
                 _ = time::sleep_until(deadline) => return (EndReason::TimedOut, None),
                 complete = &mut stream.done => return (EndReason::ProviderFailed, Some(complete.is_ok())),
                 _ = stream.stop.cancelled() => return (EndReason::ProviderFailed, None),

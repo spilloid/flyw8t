@@ -13,7 +13,10 @@ MANIFEST = "SHA256SUMS"
 def expected_binaries(tag):
     if not re.fullmatch(r"v[0-9][0-9A-Za-z.+-]*", tag):
         raise ValueError("Expected a release tag beginning with v and a version number")
+    version = tuple(int(n) for n in re.match(r"v([0-9]+)(?:[.]([0-9]+))?", tag).groups("0"))
+    android = [f"flyw8t-support-{tag}-arm64-v8a.apk"] if version >= (0, 5) else []
     return sorted(
+        android +
         [f"flyw8t-{name}-{tag}-x86_64-pc-windows-msvc.exe" for name in (*COMPONENTS, "technician")]
         + [f"flyw8t-{name}-{tag}-x86_64-unknown-linux-gnu" for name in COMPONENTS]
     )

@@ -109,6 +109,7 @@ pub(crate) fn ctx(p: &Principal, flash: Option<Flash>) -> PageCtx {
         can_run_scripts: p.can(Permission::RunScripts),
         flash,
         version: env!("CARGO_PKG_VERSION"),
+        is_alpha: p.is_alpha,
         family: FAMILY.get().cloned().unwrap_or_default(),
     }
 }
@@ -219,6 +220,7 @@ pub(crate) fn login_page_response(
             no_admin,
             &token,
             state.config.oidc.is_some(),
+            state.config.is_alpha,
         )),
     )
         .into_response()
@@ -537,6 +539,9 @@ pub async fn device(
                 && !job.state.is_terminal()
                 && job.state != flyw8t_domain::job::ExecState::OutcomeUnknown
         });
+        let can_open_rdp = p.can(Permission::RunControlSessions)
+            && !d.row.retired
+            && d.os_family.eq_ignore_ascii_case("windows");
         let context = ctx(&p, flash(q.m.as_deref()));
         #[cfg(feature = "desktop-pilot")]
         if p.role == Role::Admin {
@@ -563,19 +568,20 @@ pub async fn device(
                 ));
             }
         }
-        if let Some(policy) = crate::desktop_policy::visible(&state.db, &p, id).await? {
-            let status = state.registry.desktop_status(id);
-            d.desktop_policy = Some(
-                policy.view(
-                    status
-                        .as_ref()
-                        .filter(|s| s.policy == policy.applied())
-                        .map(|s| s.policy.revision),
-                    status.as_ref().is_some_and(|s| s.opted_in),
-                    p.can(Permission::ManageDesktopPolicy),
-                ),
-            );
-            let unavailable = match state.registry.current_conn(id) {
+        let mut response =
+            if let Some(policy) = crate::desktop_policy::visible(&state.db, &p, id).await? {
+                let status = state.registry.desktop_status(id);
+                d.desktop_policy = Some(
+                    policy.view(
+                        status
+                            .as_ref()
+                            .filter(|s| s.policy == policy.applied())
+                            .map(|s| s.policy.revision),
+                        status.as_ref().is_some_and(|s| s.opted_in),
+                        p.can(Permission::ManageDesktopPolicy),
+                    ),
+                );
+                let unavailable = match state.registry.current_conn(id) {
                 Some(conn)
                     if !state.registry.has_capability(
                         id,
@@ -595,15 +601,20 @@ pub async fn device(
                     .err(),
                 None => Some(crate::desktop_admission::WAITING),
             };
-            return desktop_html(flyw8t_web::device_page_with_desktop_status(
-                &context,
-                d,
-                &history,
-                refreshing,
-                unavailable,
-            ));
+                desktop_html(flyw8t_web::device_page_with_desktop_status(
+                    &context,
+                    d,
+                    &history,
+                    refreshing,
+                    unavailable,
+                ))?
+            } else {
+                html(flyw8t_web::device_page(&context, d, &history, refreshing))?
+            };
+        if can_open_rdp {
+            crate::browser_rdp::allow_form_redirect(&state, &mut response)?;
         }
-        html(flyw8t_web::device_page(&context, d, &history, refreshing))
+        Ok(response)
     })
     .await
 }
