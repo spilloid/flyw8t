@@ -7,7 +7,12 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const site = new URL('../site/', import.meta.url);
-const captures = ['devices', 'enrollment', 'windows-device'].map(name => 'screenshots/' + name + '.png');
+const captures = ['devices', 'enrollment', 'windows-device', 'support'].map(name => 'screenshots/' + name + '.png');
+const manifest = await readFile(new URL('../Cargo.toml', site), 'utf8');
+const version = /\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
+assert.ok(version, 'Missing workspace version');
+const html = await readFile(new URL('index.html', site), 'utf8');
+assert.ok(html.includes('Console tour · v' + version + '<'), 'Refresh the console tour for v' + version);
 const browsers = process.platform === 'win32'
   ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map(root => path.join(root, 'Google/Chrome/Application/chrome.exe'))
   : ['/usr/bin/google-chrome', '/usr/bin/chromium'];
@@ -85,7 +90,7 @@ try {
     const { images, overflow, sections } = result.result.value;
     assert.equal(result.result.value.width, width);
     assert.equal(result.result.value.dark, theme === 'dark');
-    assert.deepEqual(images.map(i => i.file).sort(), [...captures].sort(), 'Expected the three console screenshots');
+    assert.deepEqual(images.map(i => i.file).sort(), [...captures].sort(), 'Expected the complete console tour');
     for (const i of images) assert.ok(i.decoded && i.alt && i.linked, i.file + ' needs an image description and full-size caption link');
     assert.ok(!overflow && sections, 'Horizontal overflow or a broken in-page link at ' + width + 'px');
     console.log(width + 'px ' + theme + ': screenshots, full-size links and layout passed');
