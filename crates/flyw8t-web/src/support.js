@@ -102,6 +102,7 @@
   let pc = null;
   let stream = null;
   let ended = false;
+  let endingHere = false;
   let cert = null;
   let commitment = null; // participant: the technician's commitment, from signaling
   let committed = false; // technician: commitment sent
@@ -410,7 +411,7 @@
 
   // End from this page: stop locally first, then tell the server if it can still hear us.
   function endHere(state, label, reason, cause = reason || 'automatic') {
-    if (ended) return;
+    if (ended || endingHere) return;
     if (!mobile) {
       finish(state, label, reason);
       send({ type: 'end' });
@@ -420,6 +421,8 @@
     // RTC so the viewer closing on remote track loss need not win the race.
     // Both peers still tear down immediately, even if signaling is unusable.
     if (browserJoin && stream) {
+      // A synchronous onended during stop() must not replace the initiating cause.
+      endingHere = true;
       stream.getTracks().forEach(track => track.stop());
       stream = null;
     }
