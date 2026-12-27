@@ -5,6 +5,7 @@ All notable changes to flyw8t. Dates are UTC.
 ## 0.5.0 — 2026-12-27
 
 - Share a screen with an explicit invitation and permission in compatible browsers, including Safari on iOS 27. Verify the six digits before sharing content. Stop on either device. Phone sharing ends automatically after two hours.
+- Distinguish a participant tapping Stop from a capture source ending, a technician ending the session or a lost heartbeat.
 - Use short-lived credentials for direct-first WebRTC with coturn or Cloudflare TURN fallback. [Provider setup](docs/turn.md)
 - Upgrade from either supported migration lineage without replacing applied records. Take a verified backup before upgrading. [Migration guide](docs/migration-lineages.md)
 
