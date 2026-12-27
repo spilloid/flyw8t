@@ -10,6 +10,9 @@ def main():
     root = Path(sys.argv[1])
     host = os.environ["FLYWAT_HOST"]
     app = os.environ["FLYWAT_BUNDLE"]
+    prefix = os.environ["FLYWAT_PREFIX"].rstrip(".")
+    if not re.fullmatch(r"[A-Z0-9]{10}", prefix):
+        raise SystemExit("Expected a ten-character application identifier prefix.")
     for value in (host, app):
         labels = value.split(".")
         if len(value) > 240 or len(labels) < 2 or not all(
@@ -25,7 +28,7 @@ def main():
         info = plistlib.loads(path.read_bytes())
         if info["CFBundleIdentifier"] != "org.example.flywatpersonal" + suffix:
             raise SystemExit("Unexpected input. Use the unconfigured Flywat Personal artifact.")
-        info.update(FlywatHost=host, FlywatBundle=app, CFBundleIdentifier=app + suffix)
+        info.update(FlywatHandoff=f"{prefix}.{app}.handoff", FlywatHost=host, FlywatBundle=app, CFBundleIdentifier=app + suffix)
         changes.append((path, plistlib.dumps(info, fmt=plistlib.FMT_BINARY)))
     for path, contents in changes:
         path.write_bytes(contents)

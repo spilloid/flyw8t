@@ -13,10 +13,10 @@ settings:
     TARGETED_DEVICE_FAMILY: '1'
     SUPPORTS_MACCATALYST: NO
     CODE_SIGN_STYLE: Automatic
-    CODE_SIGN_ENTITLEMENTS: Broadcast/Broadcast.entitlements
+    CODE_SIGN_ENTITLEMENTS: Keychain.entitlements
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) FLYWAT_CODE_ONLY
     MARKETING_VERSION: '0.1.0'
-    CURRENT_PROJECT_VERSION: '2'
+    CURRENT_PROJECT_VERSION: '3'
 targets:
   Flywat:
     platform: iOS

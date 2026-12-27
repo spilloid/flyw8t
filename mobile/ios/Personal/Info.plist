@@ -20,6 +20,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>FlywatBundle</key>
 	<string>$(FLYWAT_BUNDLE)</string>
+	<key>FlywatHandoff</key>
+	<string>$(AppIdentifierPrefix)$(FLYWAT_BUNDLE).handoff</string>
 	<key>FlywatHost</key>
 	<string>$(FLYWAT_HOST)</string>
 	<key>NSLocalNetworkUsageDescription</key>

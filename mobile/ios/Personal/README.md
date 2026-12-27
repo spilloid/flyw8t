@@ -1,7 +1,7 @@
 # Flywat Personal
 
 Use a nine-digit join code with this ReplayKit-only development build. Both
-targets require the same App Group. The host has no Universal Links entitlement.
+targets require the same dedicated Keychain access group. The host has no Universal Links entitlement.
 The app and extension must be signed for the device before installation.
 
 The archive has the generated Xcode 16.4 project, source, device framework,
@@ -22,13 +22,13 @@ DEVELOPMENT_TEAM = REPLACE_LOCALLY
 ```
 
 The extension uses the host bundle ID with a `.broadcast` suffix. The shared
-App Group is `group.$(FLYWAT_BUNDLE)`. Confirm the app and extension both have
-this exact group in their provisioning profiles. Stop if the group is missing.
+Keychain group is `$(AppIdentifierPrefix)$(FLYWAT_BUNDLE).handoff`. Confirm the app and extension both have
+provisioning profiles authorizing this group and signed entitlements that use this exact group.
 The project uses the included device framework without downloading a package.
 
 The xcconfig applies only to a new Xcode build. To prepare a separate copy of
 the unsigned app for local signing, use `python3 configure.py /path/to/copy/Flywat.app`
-with `FLYWAT_HOST` and `FLYWAT_BUNDLE` in the environment. This changes the
+with `FLYWAT_HOST`, `FLYWAT_BUNDLE` and `FLYWAT_PREFIX` in the environment. The prefix is the application identifier prefix from the device profile without its trailing dot. This changes the
 two Info.plist files only. Provision both targets separately and verify their
 signed identifiers, shared entitlement and embedded framework before install.
 The archive uses inert placeholders, so an unconfigured build cannot join.
