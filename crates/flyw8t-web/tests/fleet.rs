@@ -32,6 +32,7 @@ fn ctx() -> PageCtx {
         can_run_scripts: true,
         flash: None,
         version: "9.9.9",
+        is_alpha: false,
         family: Vec::new(),
     }
 }
@@ -209,7 +210,7 @@ fn device_workspace_puts_actions_and_results_before_reference_on_small_screens()
     assert!(live_html.contains("Connected · live") && live_html.contains("24 min ago"));
     assert!(
         live_html.contains("Refresh pending")
-            && live_html.contains("data-refresh-pending=\"true\"")
+            && live_html.contains(r#"data-refresh-pending="true""#)
     );
     assert!(live_html.contains("Disk D:") && !live_html.contains("metric-history"));
     assert_eq!(live_html.matches("class=\"device-event\"").count(), 5);
@@ -341,7 +342,7 @@ fn physical_console_result_distinguishes_observations_from_agent_delivery_failur
 fn device_page_opens_only_the_explicit_desktop_modes() {
     let context = ctx();
     let mut d = windows_device(seen(Duration::hours(1)));
-    let modes = ["assist", "sign-in", "terminal"];
+    let modes = ["assist", "console", "sign-in", "terminal"];
     // A friendly name is not the network address; agent presence is independent of RDP reachability.
     d.row.display_name = Some("Operator's workstation".into());
     for host in ["WS-01", "ws-01.lab.example.", "192.0.2.8"] {
@@ -353,7 +354,7 @@ fn device_page_opens_only_the_explicit_desktop_modes() {
         assert_eq!(html.matches("flyw8t://").count(), modes.len());
         assert!(html.contains("Windows desktop is unavailable while this device is offline"));
         assert!(!html.contains("/support?device="));
-        assert!(!html.contains("Join Session"));
+        assert!(html.contains("Join Session (attended support)"));
         assert_eq!(html.matches(r#"id="desktop-alpha-frame""#).count(), 1);
         assert!(html.contains("Enable for this Windows user"));
         let version = env!("CARGO_PKG_VERSION");
@@ -726,4 +727,58 @@ fn enrollment_downloads_are_pinned_and_setup_commands_are_separate_from_the_toke
     assert!(html.contains("Copy token") && html.contains("Copy setup commands"));
     assert!(html.contains("href=\"/downloads/Install-Flyw8t.ps1\""));
     assert!(html.contains(r".\Install-Flyw8t.ps1"));
+}
+
+#[test]
+fn alpha_enrolled_desktop_header_reports_permissions_policy_and_agent_availability() {
+    let mut d = windows_device(connected());
+    d.desktop_policy = Some(DesktopPolicyView {
+        source: DesktopPolicySource::Company,
+        applied: true,
+        endpoint_opted_in: false,
+        can_edit: true,
+        revision: 0,
+    });
+    let mut context = ctx();
+    context.is_alpha = true;
+    context.can_control = false;
+    let device = d.row.id;
+    let html = device_page(&context, d.clone(), &[], false);
+    let (_, body) = html
+        .split_once(r#"id="device-connection-options""#)
+        .unwrap();
+    let (header, _) = body.split_once("</header>").unwrap();
+    assert!(html.contains("ALPHA"));
+    assert!(header.contains("Ask first"));
+    assert!(header.contains("Applied by the agent"));
+    assert!(header.contains("Control permission is required to request control"));
+    assert!(header.contains("Request control</button>"));
+    assert!(header.contains("View only</button>"));
+    assert!(html.contains(&format!(r#"data-endpoint="/api/devices/{device}/desktop""#)));
+    assert!(html.contains(r#"data-available="true""#));
+    assert!(html.contains(r#"data-can-control="false""#));
+
+    let unavailable = "The Windows agent does not support browser desktop access.";
+    let html = device_page_with_desktop_status(&context, d.clone(), &[], false, Some(unavailable));
+    assert!(html.contains(unavailable));
+    assert!(html.contains(r#"data-available="false""#));
+
+    d.desktop_policy.as_mut().unwrap().source = DesktopPolicySource::Workstation;
+    let html = device_page(&context, d.clone(), &[], false);
+    assert!(html.contains("Ask first · Local opt-in is unconfirmed"));
+    assert!(html.contains("--console"));
+    assert!(html.contains("desktop-policy enable"));
+    assert!(!html.contains(r"$env:ProgramFiles\flyw8t\"));
+    assert!(html.contains(r#"data-unattended="false""#));
+    assert!(!html.contains("Notify with Stop"));
+    d.desktop_policy.as_mut().unwrap().endpoint_opted_in = true;
+    let html = device_page(&context, d.clone(), &[], false);
+    assert!(html.contains("Notify with Stop · Workstation preference"));
+    assert!(html.contains(r#"data-unattended="true""#));
+    context.is_admin = false;
+    let html = device_page(&context, d, &[], false);
+    assert!(html.contains(r#"data-unattended="false""#));
+    assert!(
+        html.contains("Ask first · This workstation allows unattended access for administrators")
+    );
 }

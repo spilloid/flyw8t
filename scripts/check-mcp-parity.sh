@@ -25,6 +25,7 @@ check_one() {
 }
 check_one mcp_parity stdio_mcp_parity
 grep -Fq 'MCP device calls verified' "$log"
+check_one mcp_boundaries stdio_denies_private_browser_actions
 check_one mcp_parity stdio_mcp_parity --features desktop-pilot
 grep -Fq 'MCP device calls verified' "$log"
 check_one support_browser two_browsers_pair_consent_and_share_a_tab

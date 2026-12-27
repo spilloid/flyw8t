@@ -594,8 +594,16 @@ async fn console_renders_cleanly_everywhere() {
             const overflow = document.querySelector(".device-overflow");
             overflow.open = true;
             const box = overflow.querySelector(".device-overflow-menu").getBoundingClientRect();
-            overflow.open = false;
             if (box.left < 0 || box.right > innerWidth) return false;
+            const links = overflow.querySelectorAll('a[href^="flyw8t://open/"]');
+            if (links.length !== 4) return "missing desktop links";
+            for (const link of links) {
+                link.scrollIntoView({block: "center", behavior: "instant"});
+                const r = link.getBoundingClientRect();
+                const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                if (!link.contains(hit)) return [link.pathname, link.getClientRects().length, hit?.tagName, hit?.className];
+            }
+            overflow.open = false;
             for (const tab of document.querySelectorAll(".device-tabs [data-device-tab]")) {
                 tab.click();
                 if (document.querySelector(tab.hash).hidden || !tab.matches("[aria-current]") ||

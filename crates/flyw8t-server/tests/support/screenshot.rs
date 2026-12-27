@@ -3,7 +3,7 @@ use axum::http::Method;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flyw8t_server::auth;
 
-async fn credential(server: &TestServer, email: &str, scope: &str) -> String {
+pub(super) async fn credential(server: &TestServer, email: &str, scope: &str) -> String {
     let secret = format!("fw8_{}", auth::random_secret(32));
     sqlx::query("INSERT INTO api_tokens (user_id, name, prefix, token_hash, scopes)
                  SELECT id, 'Test client', 'fixture', $2, ARRAY[$3]::text[] FROM users WHERE email = $1")

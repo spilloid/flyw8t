@@ -289,6 +289,7 @@ async fn owner_session(state: &Shared, p: &Principal, id: Uuid) -> AppResult<(Uu
     let (all, orgs) = p.scope();
     let row: Option<(Uuid, String, bool)> = sqlx::query_as(
         "SELECT organization_id, state, capabilities = ARRAY['view_screen']::text[]
+          AND NOT EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')
          FROM support_sessions WHERE id = $1 AND created_by = $2 AND organization_id IS NOT NULL
          AND ($3 OR organization_id = ANY($4))",
     )

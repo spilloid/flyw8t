@@ -33,6 +33,7 @@ pub struct PageCtx {
     pub flash: Option<Flash>,
     /// The server's own version, shown in the frame.
     pub version: &'static str,
+    pub is_alpha: bool,
     /// The operator's other products, as configured (`FLYW8T_FAMILY_LINKS`): links only, never a shared sign-in.
     pub family: Vec<FamilyLink>,
 }
@@ -794,6 +795,8 @@ pub struct SupportDevice {
 #[derive(Debug, Clone, Serialize)]
 pub struct SupportSessionView {
     pub id: Uuid,
+    /// A phone can only grant attended viewing and has its own hard deadline.
+    pub mobile: bool,
     pub created_by: String,
     pub organization: String,
     #[serde(skip)]
@@ -1062,6 +1065,22 @@ pub struct ApprovalsView {
     /// Whether a trust list exists yet.
     pub trusted: bool,
     pub rows: Vec<ApprovalRow>,
+    pub browser: Option<BrowserApprovalStep>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowserApprovalStep {
+    RegisterPasskey,
+    AskTrustAdmin,
+    ConfirmSudo,
+    Ready(BrowserApproval),
+}
+
+#[derive(Debug, Clone)]
+pub struct BrowserApproval {
+    pub approved_at: i64,
+    pub options: String,
+    pub credentials: Vec<(Uuid, String)>,
 }
 
 /// An approved revision that could run on a device.

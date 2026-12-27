@@ -50,6 +50,16 @@ struct Cdp {
 
 impl Cdp {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
+        let reply = self.exchange(session, method, params).await;
+        assert!(
+            reply.get("error").is_none(),
+            "CDP call failed for {method} (code {:?})",
+            reply["error"]["code"].as_i64()
+        );
+        reply["result"].clone()
+    }
+
+    async fn exchange(&mut self, session: Option<&str>, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
         let mut msg = json!({"id": id, "method": method, "params": params});
@@ -65,8 +75,7 @@ impl Cdp {
                 .unwrap();
             let v: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             if v["id"] == id {
-                assert!(v.get("error").is_none(), "CDP call failed for {method}");
-                return v["result"].clone();
+                return v;
             }
         }
     }
@@ -82,9 +91,11 @@ impl Cdp {
     }
 
     async fn open(&mut self, url: &str) -> String {
-        let target = self
-            .call(None, "Target.createTarget", json!({"url": url}))
-            .await["targetId"]
+        self.open_target(json!({"url": url})).await
+    }
+
+    async fn open_target(&mut self, params: Value) -> String {
+        let target = self.call(None, "Target.createTarget", params).await["targetId"]
             .as_str()
             .unwrap()
             .to_string();
@@ -143,7 +154,30 @@ impl Cdp {
     async fn wait_for(&mut self, session: &str, what: &str, expr: &str, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.eval(session, expr).await == Value::Bool(true) {
+            // A form post can destroy the old execution context during a
+            // read. Only poll the predicate again, never replay an action.
+            let reply = self
+                .exchange(
+                    Some(session),
+                    "Runtime.evaluate",
+                    json!({"expression": expr, "returnByValue": true, "awaitPromise": true}),
+                )
+                .await;
+            if let Some(error) = reply.get("error") {
+                assert!(
+                    error["code"] == -32000
+                        && matches!(
+                            error["message"].as_str(),
+                            Some(
+                                "Inspected target navigated or closed"
+                                    | "Execution context was destroyed."
+                                    | "Cannot find context with specified id"
+                            )
+                        ),
+                    "CDP failed while waiting for {what} (code {:?})",
+                    error["code"].as_i64()
+                );
+            } else if reply["result"]["result"]["value"] == true {
                 return;
             }
             if tokio::time::Instant::now() > deadline {
@@ -152,6 +186,13 @@ impl Cdp {
                         page: location.pathname.split('/')[1],
                         errorVisible: Boolean(document.querySelector('.flash.bad, #error:not(:empty)')),
                         support: document.getElementById('support')?.dataset.state,
+                        failure: document.getElementById('support')?.dataset.failure,
+                        ice: window.testPeer?.iceConnectionState,
+                        transport: window.testPeer?.connectionState,
+                        playback: document.getElementById('remote')?.readyState,
+                        paused: document.getElementById('remote')?.paused,
+                        verified: Boolean(document.getElementById('sas')?.textContent?.trim()),
+                        visibility: document.visibilityState,
                         passkeyForm: Boolean(document.getElementById('webauthn')),
                         desktop: document.getElementById('desktop-alpha')?.dataset.state,
                     })
@@ -211,6 +252,359 @@ async fn http_json(port: u16, path: &str) -> Value {
     text.split_once("\r\n\r\n")
         .and_then(|(_, b)| serde_json::from_str(b).ok())
         .unwrap_or(Value::Null)
+}
+
+/// Real HTTPS, sign-in, invitation controls and an independent signed-out
+/// browser context. Never print or persist the link, QR, clipboard or code.
+/// Generated browser video is regression coverage only. With disposable TURN
+/// configured on the alpha fixture, FLYW8T_TEST_PHONE_ROUTE=direct checks the
+/// local route, fallback withholds direct candidates during normal ICE, and
+/// forced requires the server to request relay-only validation on both peers.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "launches Chromium and needs PostgreSQL"]
+async fn mobile_invitation_and_signed_out_setup() {
+    use desktop_admission::{chromium, press, start_tls_environment};
+    const WAIT: Duration = Duration::from_secs(15);
+    let (server, base, _, spki) = start_tls_environment(None, true).await;
+    let route = std::env::var("FLYW8T_TEST_PHONE_ROUTE").unwrap_or_else(|_| "direct".into());
+    assert!(matches!(route.as_str(), "direct" | "fallback" | "forced"));
+    let admin = server.admin_sudo().await;
+    admin.create_org(&server, "Sample").await;
+    let (mut cdp, tech, mut child, _profile) = chromium(&spki).await;
+    let guest = cdp
+        .call(None, "Target.createBrowserContext", json!({}))
+        .await;
+    let phone = cdp
+        .open_target(json!({
+            "url": format!("{base}/mobile"),
+            "browserContextId": guest["browserContextId"]
+        }))
+        .await;
+    // Only change candidate availability in the fallback fixture. Keep the
+    // actual browser policy, DTLS certificates, signaling and ICE stack.
+    for tab in [&tech, &phone] {
+        let probe = r#"
+            window.RTCPeerConnection = class extends RTCPeerConnection {
+                constructor(config) {
+                    super(config);
+                    window.testPeer = this;
+                    window.icePolicy = this.getConfiguration().iceTransportPolicy;
+                }
+            };
+            if (WITHHOLD_DIRECT) {
+                window.directWithheld = 0;
+                const send = WebSocket.prototype.send;
+                WebSocket.prototype.send = function(text) {
+                    const msg = JSON.parse(text);
+                    if (msg.type === 'signal') {
+                        const keep = line => {
+                            if (/\btyp relay\b/.test(line)) return true;
+                            window.directWithheld++;
+                            return false;
+                        };
+                        if (msg.data.candidate && !keep(msg.data.candidate.candidate)) return;
+                        if (msg.data.sdp) {
+                            msg.data.sdp.sdp = msg.data.sdp.sdp.split('\r\n')
+                                .filter(line => !line.startsWith('a=candidate:') || keep(line)).join('\r\n');
+                        }
+                    }
+                    return send.call(this, JSON.stringify(msg));
+                };
+            }
+        "#.replace("WITHHOLD_DIRECT", if route == "fallback" { "true" } else { "false" });
+        cdp.call(
+            Some(tab),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source":probe}),
+        )
+        .await;
+    }
+    cdp.wait_for(
+        &phone,
+        "signed-out setup without capture",
+        "document.querySelector('h1')?.innerText === 'Set up phone support' &&
+         !document.querySelector('script,form,video')",
+        WAIT,
+    )
+    .await;
+    cdp.call(
+        Some(&tech),
+        "Page.navigate",
+        json!({"url": format!("{base}/login")}),
+    )
+    .await;
+    cdp.wait_for(
+        &tech,
+        "sign-in form",
+        "!!document.querySelector('input[name=password]')",
+        WAIT,
+    )
+    .await;
+    cdp.eval(
+        &tech,
+        &format!(
+            "document.querySelector('input[name=email]').value = {};
+         document.querySelector('input[name=password]').value = {}; true",
+            json!(ADMIN_EMAIL),
+            json!(ADMIN_PASSWORD)
+        ),
+    )
+    .await;
+    press(&mut cdp, &tech, "form[action='/login'] button").await;
+    cdp.wait_for(
+        &tech,
+        "console",
+        "location.pathname === '/' && !!document.querySelector('header.top')",
+        WAIT,
+    )
+    .await;
+    cdp.call(
+        Some(&tech),
+        "Page.navigate",
+        json!({"url": format!("{base}/support")}),
+    )
+    .await;
+    cdp.wait_for(
+        &tech,
+        "phone invitation form",
+        "document.querySelector('#mobile-create button')?.innerText === 'Create invitation'",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &tech, "#mobile-create button").await;
+    let issued = r#"(() => {
+        const form = document.querySelector('#support');
+        const qr = document.querySelector('#mobile-invite svg.qr');
+        const link = document.querySelector('#mobile-link');
+        return !!(form && form.dataset.mobile === '1' && form.dataset.state === 'waiting' &&
+            location.pathname === '/support/' + form.dataset.session &&
+            qr?.getBoundingClientRect().width >= 220 && qr.querySelector('path') &&
+            qr.querySelector('rect').getAttribute('fill') === '#fff' &&
+            link?.value.startsWith(location.origin + '/join#') &&
+            new URL(link.value).hash.length === 44 &&
+            /^\d{3} \d{3} \d{3}$/.test(document.querySelector('#mobile-code').innerText) &&
+            document.querySelector('#state').innerText.includes('Waiting for them to join'));
+    })()"#;
+    cdp.wait_for(&tech, "one-time link and QR", issued, WAIT)
+        .await;
+    let previous = cdp
+        .eval(&tech, "document.querySelector('#support').dataset.session")
+        .await;
+    let link = cdp
+        .eval(&tech, "document.querySelector('#mobile-link').value")
+        .await;
+    press(&mut cdp, &tech, "#copy-mobile-link").await;
+    cdp.wait_for(
+        &tech,
+        "browser clipboard write",
+        "document.querySelector('#mobile-copy-status')?.innerText.startsWith('Link copied')",
+        WAIT,
+    )
+    .await;
+    // Same invitation, two environments. No device may consume it on load.
+    let limited = cdp
+        .open_target(json!({"url":"about:blank",
+        "browserContextId": guest["browserContextId"]}))
+        .await;
+    cdp.call(
+        Some(&limited),
+        "Network.setUserAgentOverride",
+        json!({"userAgent":"Mozilla/5.0 (Linux; Android 14) Mobile"}),
+    )
+    .await;
+    cdp.call(Some(&limited), "Page.addScriptToEvaluateOnNewDocument",
+        json!({"source":"Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {value:undefined})"})).await;
+    cdp.call(Some(&limited), "Page.navigate", json!({"url":link}))
+        .await;
+    cdp.wait_for(
+        &limited,
+        "app offered only without browser capture",
+        "document.querySelector('#join-fallback')?.hidden === false &&
+         document.querySelector('#open-app')?.hidden === false &&
+         document.querySelector('#missing-features')?.textContent.includes('getDisplayMedia') &&
+         document.querySelector('#join-request')?.hidden === true &&
+         [...document.links].every(a => !a.hash && !a.search)",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &limited, "#open-app").await;
+    cdp.wait_for(
+        &limited,
+        "manual fallback if the app is missing",
+        "location.pathname === '/mobile/join' && location.hash.length === 44 &&
+         document.querySelector('#open-app')?.hidden === true &&
+         document.querySelector('#join-fallback')?.hidden === false",
+        WAIT,
+    )
+    .await;
+    assert!(
+        cdp.eval(&limited, "location.href.replace('/mobile/join#','/join#')")
+            .await
+            == link
+    );
+    cdp.call(
+        Some(&phone),
+        "Network.setUserAgentOverride",
+        json!({"userAgent":"Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) Mobile/15E148"}),
+    )
+    .await;
+    cdp.call(Some(&phone), "Page.navigate", json!({"url":link}))
+        .await;
+    cdp.wait_for(
+        &phone,
+        "web review on a mobile user agent without onward secrets",
+        "location.pathname === '/join' &&
+         document.querySelector('#join-request')?.hidden === false &&
+         document.querySelector('#manual-code')?.hidden === true &&
+         document.querySelector('#join-fallback')?.hidden === true &&
+         !document.querySelector('video') &&
+         [...document.links].every(a => !a.hash && !a.search && a.origin === location.origin)",
+        WAIT,
+    )
+    .await;
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT state = 'waiting' AND invite_hash IS NOT NULL AND code_hash IS NOT NULL
+          AND participant_hash IS NULL FROM support_sessions WHERE id = $1::uuid",
+    )
+    .bind(previous.as_str().unwrap())
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert!(
+        untouched,
+        "opening the copied invitation must not bind a participant"
+    );
+    press(&mut cdp, &tech, "#mobile-replace button").await;
+    cdp.wait_for(
+        &tech,
+        "new invitation",
+        &format!("({issued}) && document.querySelector('#support').dataset.session !== {previous}"),
+        WAIT,
+    )
+    .await;
+    assert!(
+        cdp.eval(&tech, "document.querySelector('#mobile-link').value")
+            .await
+            != link
+    );
+    let invalidated: bool = sqlx::query_scalar(
+        "SELECT state = 'revoked' AND invite_hash IS NULL AND code_hash IS NULL
+          AND participant_hash IS NULL FROM support_sessions WHERE id = $1::uuid",
+    )
+    .bind(previous.as_str().unwrap())
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert!(invalidated);
+    let next = cdp
+        .eval(&tech, "document.querySelector('#mobile-link').value")
+        .await;
+    // A new fragment on the same path may not cause a browser reload.
+    cdp.call(Some(&phone), "Page.navigate", json!({"url":next}))
+        .await;
+    cdp.wait_for(
+        &phone,
+        "review button",
+        "document.querySelector('#join-request')?.hidden === false",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &phone, "#join-request button").await;
+    cdp.wait_for(
+        &phone,
+        "verified browser review",
+        "document.querySelector('#support')?.dataset.state === 'authorizing' &&
+         document.querySelector('#allow')?.disabled === false &&
+         !document.querySelector('#screenshot-panel') && !location.hash",
+        WAIT,
+    )
+    .await;
+    cdp.wait_for(&tech, "invitation spent on review only",
+        "document.querySelector('#support').dataset.state==='authorizing' && !document.querySelector('#mobile-invite')", WAIT).await;
+    // Isolated browser regression only. Neither the device picker nor
+    // any real display is accessed. Physical acceptance is a separate test.
+    cdp.eval(
+        &phone,
+        r#"(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 180;
+        const ctx = canvas.getContext('2d');
+        navigator.mediaDevices.getDisplayMedia = async () => {
+            window.testStream = canvas.captureStream(10);
+            let i = 0;
+            window.testClock = setInterval(() => {
+                ctx.fillStyle = ++i % 2 ? 'orange' : 'cyan';
+                ctx.fillRect(0,0,320,180);
+            }, 150);
+            return window.testStream;
+        };
+        return true;
+    })()"#,
+    )
+    .await;
+    press(&mut cdp, &phone, "#allow").await;
+    cdp.wait_for(&tech, "verified playback",
+        "document.querySelector('#support').dataset.state === 'connected' &&
+         document.querySelector('#remote').videoWidth > 0 && !document.querySelector('#remote').paused",
+        WAIT).await;
+    let comparison = "document.querySelector('#sas').innerText";
+    let digits = cdp.eval(&tech, comparison).await;
+    assert!(digits.as_str().is_some_and(|s| s.len() == 7));
+    assert!(digits == cdp.eval(&phone, comparison).await);
+    for tab in [&tech, &phone] {
+        let policy = if route == "forced" { "relay" } else { "all" };
+        assert_eq!(cdp.eval(tab, "window.icePolicy").await, json!(policy));
+        if route == "fallback" {
+            assert_eq!(cdp.eval(tab, "window.directWithheld > 0").await, true);
+        }
+    }
+    press(&mut cdp, &tech, "#connection-details summary").await;
+    let expected = if route == "direct" {
+        "Direct"
+    } else {
+        "TURN relay"
+    };
+    cdp.wait_for(
+        &tech,
+        "a verified selected ICE pair",
+        &format!("document.querySelector('#connection-route').textContent === '{expected}'"),
+        WAIT,
+    )
+    .await;
+    eprintln!("Browser regression with generated frames. Mode {route}, selected route {expected}.");
+    press(&mut cdp, &tech, "#end-live").await;
+    cdp.wait_for(
+        &phone,
+        "participant capture stopped",
+        "document.querySelector('#support').dataset.state === 'ended' &&
+         window.testStream.getVideoTracks()[0].readyState==='ended'",
+        WAIT,
+    )
+    .await;
+    cdp.eval(&phone, "clearInterval(window.testClock); true")
+        .await;
+    cdp.wait_for(
+        &tech,
+        "local invitation removal",
+        "document.querySelector('#support')?.dataset.state === 'ended' &&
+         !document.querySelector('#mobile-invite')",
+        WAIT,
+    )
+    .await;
+    wait_for("both invitations invalidated", WAIT, || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT count(*) = 2 AND bool_and(ended_at IS NOT NULL AND code_hash IS NULL
+             AND invite_hash IS NULL AND participant_hash IS NULL) FROM support_sessions",
+        )
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap()
+    })
+    .await;
+    let _ = child.kill().await;
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

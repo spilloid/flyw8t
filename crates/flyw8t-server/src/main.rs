@@ -1,5 +1,8 @@
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(feature = "flywat-lab", target_os = "linux"))]
+mod flywat_canary;
+
 fn main() -> anyhow::Result<()> {
     // `flyw8t-server healthcheck`: exit 0 if this host's server reports ready. Used by the
     // container HEALTHCHECK so the image needs no curl.
@@ -26,6 +29,8 @@ async fn run() -> anyhow::Result<()> {
     let config = flyw8t_server::config::Config::from_env()?;
     let state = flyw8t_server::init(config).await?;
     let shutdown = CancellationToken::new();
+    #[cfg(all(feature = "flywat-lab", target_os = "linux"))]
+    flywat_canary::watch(state.clone(), shutdown.clone());
     let s = shutdown.clone();
     tokio::spawn(async move {
         shutdown_signal().await;

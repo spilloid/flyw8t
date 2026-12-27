@@ -21,7 +21,7 @@ pub use local_ui::{run_desktop_participant, LocalConsentUi, LocalUiEvent, Signed
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use windows::desktop_authority;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use windows::{configure_local_opt_in, local_opt_in_status};
+pub use windows::{configure_local_opt_in, desktop_signing_status, local_opt_in_status};
 
 /// Only the existing signed-in provider has a legacy mode. A proof is
 /// meaningful exclusively under an independently provisioned local key.

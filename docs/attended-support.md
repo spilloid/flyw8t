@@ -131,7 +131,7 @@ The commitment is what makes six digits enough. Someone in the middle must choos
 
 **What this does not protect against.** The pages, and so the script that computes the code, come from the flyw8t server. A compromised flyw8t server can serve a script that shows any code it likes, and no in-page check can prevent that. The code protects against a party that can alter signaling but cannot change the page script. Today nobody separate does both, because the same server serves both. The protection becomes meaningful once signaling or TURN is run by someone else while the pages come from your own server. Protection from a compromised server needs client code trusted independently of it (a signed native helper; see Phase C).
 
-**Browser support.** Browsers without `getRemoteCertificates` show "not available in this browser" in place of a code. The session can still report connected after the transport and first-frame checks. Tested in Chrome.
+**Browser support.** Legacy view-only sessions can report connected after the transport and first-frame checks when `getRemoteCertificates` is unavailable. Unified invitations require negotiated certificate verification and stop if it cannot complete.
 
 ## Relay, NAT traversal and deployment
 
@@ -139,17 +139,21 @@ The commitment is what makes six digits enough. Someone in the middle must choos
 |---|---|---|
 | LAN-direct | host ICE candidates | nothing |
 | NAT traversal | STUN server(s) in `FLYW8T_ICE_SERVERS` | a STUN server (any public one, or self-hosted coturn) |
-| Relay fallback | TURN in `FLYW8T_ICE_SERVERS` | self-hosted coturn (sees SRTP ciphertext only) |
+| Relay fallback | `FLYW8T_TURN_PROVIDER` with temporary credentials | self-hosted coturn or Cloudflare Realtime TURN |
 | Public community relay | a flyw8t instance run by someone else, used only for signaling + TURN | **never required**; same binary and config as self-hosted |
 
-`FLYW8T_ICE_SERVERS` defaults to empty (LAN only), so **no third party is contacted unless an operator configures one.** Changing relays never touches agent identities: attended sessions do not involve agents.
+Start with the [TURN setup and validation guide](turn.md) for provider settings,
+network and cost controls, temporary credentials, troubleshooting and rollback.
+The default configuration has no STUN or TURN service. With a provider enabled,
+keep the static ICE lists empty or STUN-only. Attended sessions use separate
+credentials from agent identities.
 
 In the technician's live viewer, open **Connection details** to see the route
 chosen by the browser. **Direct** and **TURN relay** describe the selected ICE
 candidate pair. **Unavailable** means the browser has not supplied enough
 information to identify it. The panel shows no peer addresses or relay credentials.
 The [Compose deployment guide](deployment.md#attended-screen-sharing-across-networks)
-covers relay configuration. This route applies to the WebRTC screen share.
+covers static ICE configuration for deployments without a provider. This route applies to the WebRTC screen share.
 Windows sign-in and Windows shadow in the native preview still use Windows networking.
 
 ## Threats specific to attended support
@@ -212,7 +216,7 @@ The operator decided (2026-10-30) that attended remote control is a distinct pro
 5. The technician's page shows the shared content and a 6-digit security code; the participant's page shows the same code (Chrome or Edge; other browsers say the code is not available).
 6. Either side clicks **End**. Both pages say it ended, and the link or code no longer works.
 
-For two machines on different networks, set `FLYW8T_ICE_SERVERS` (for example `[{"urls":"stun:stun.example.org:3478"}]`, plus a TURN server for restrictive networks) and serve over HTTPS: browsers allow screen capture only in secure contexts (`https://` or `localhost`).
+For two machines on different networks, serve over HTTPS and [configure TURN](turn.md) for restrictive networks. An optional STUN entry in `FLYW8T_ICE_SERVERS` can help find a direct route. Browser screen capture requires a secure context (`https://` or `localhost`).
 
 The automated `support_browser` integration test checks the selected route
 with Chrome, a disposable database, and the real flyw8t consent flow.
@@ -226,3 +230,88 @@ Run `cargo test -p flyw8t-server --test support_browser -- --ignored` with
 For deterministic media, set `FLYW8T_TEST_SYNTHETIC_CAPTURE=1`. After the
 participant clicks Allow, Chrome shares an animated canvas. Omit the setting
 to exercise the platform's normal test capture source and picker behavior.
+
+## Connect from a device
+
+Choose **Join Session** on the device page. One active browser support session you started for that device opens directly. If more than one session is active, choose the intended one from the device’s session list. When you need a new session, the form uses the device’s organization and asks only for the invitation details. Device-linked invitations share the screen the participant chooses.
+
+For **RDP**, the deployment operator sets `FLYW8T_GUACAMOLE_URL` to the HTTPS base address of an existing Guacamole gateway. A Flyw8t administrator opens **Configure browser RDP** on the Windows device and saves the matching Guacamole client URL. Use a Guacamole connection whose Windows target and access grants match that enrolled device. Guacamole authenticates the technician and applies its RDP permissions. Flyw8t records the requested handoff in Device Activity. It cannot confirm that the Windows sign-in succeeded.
+
+**Terminal** and **Run Script** remain in Flyw8t. The device page’s **Direct Windows tools** section carries the existing Technician launch options.
+
+<a id="attended-phone-viewing-on-alpha"></a>
+
+## Attended phone viewing
+
+See the [phone setup and acceptance guide](phone-sharing.md) for Safari, Android and self-hosted deployments.
+
+Sign in and open **Support → Help someone**. Select the organization if prompted
+and choose **Create invitation** while on a voice call. Stay on that
+viewer page. The participant can scan the QR, tap the private link, or type the
+nine-digit join code at /join or in the Android app. **New invitation** retires an unused
+invitation. If someone has already joined, end that session first.
+
+Use the public **Android setup** page at `/mobile` ahead of time. The QR at
+`/mobile/setup.png` contains only that page's URL. If Android blocks the APK,
+leave protections enabled and stop setup.
+
+The invitation opens /join on every device. The page checks for a browser
+screen picker and certificate verification before offering web review.
+If unavailable, only an explicit Android app handoff opens the verified
+/mobile/join path. The single-use token stays in the fragment until review.
+Page loads and install downloads never redeem it. Return to the invitation
+after installation or open the Android app directly and enter the code.
+
+Check the server and technician, close sensitive screens and review the
+notification warning. After **Share screen**, choose **Entire screen** in
+Android for cross-app help. The app itself and protected content can appear
+blank. Read the six-digit security codes aloud before showing anything private.
+Stop immediately on a mismatch. The voice call remains separate. The viewer
+offers zoom and **Connection details** without displaying network addresses.
+
+In a supported browser, only
+**Review request** spends the invitation. Its single-use HttpOnly credential
+is restricted to a same-origin browser socket. The app uses its existing
+bearer credential. A browser credential cannot become a native one.
+Compatible iPhones can join directly in Safari without an installation.
+
+The immutable mobile invitation event marks a view-only session in the existing
+state machine. It cannot grant MCP screenshots or control. Legacy requests remain separate from unified invitations. Both use the existing rate budgets. The app redeems
+explicitly, receives a single-use credential in the HTTPS response and spends
+it in the authorization header of the signaling upgrade. No reconnect or
+renegotiation can restore a stopped share. A two-hour absolute limit begins
+at approval, independent of the invitation TTL and desktop session cap.
+Server heartbeats carry the remaining time. Each endpoint can shorten its
+local deadline and must close on a silent or lost connection.
+
+### Deployment and checks
+
+Configure an HTTPS public origin. Set `FLYW8T_MOBILE_SUPPORT=true` on production. Alpha deployments enable phone invitations by default. Mount
+the verified APK read-only at `/opt/flywat/mobile/android.apk`. Supply its
+lowercase SHA-256 in `FLYW8T_ANDROID_SHA256` and the colon-delimited SHA-256
+certificate fingerprint in `FLYW8T_ANDROID_SIGNER`. On every release verify
+the APK signature, package and scoped intent filter before publishing those
+pins. A missing or mismatched file suppresses the download and domain
+association. Restart the server when changing the release. Mobile ICE
+uses `FLYW8T_MOBILE_ICE_SERVERS` when set, otherwise the existing ICE array.
+STUN alone does not guarantee connectivity through restrictive NAT.
+Follow [TURN validation on alpha](turn.md#validate-on-alpha) to test direct
+connections and automatic relay fallback across networks.
+
+The PostgreSQL tests use a disposable database. Supply the compiled adapter
+via `FLYW8T_TEST_MCP_BINARY` to exercise discovery, session status and denied
+screenshot calls. Run the support suite and the browser test below. Set
+`FLYW8T_TEST_PHONE_WALL_CLOCK=1` to run the two-hour signaling deadline check
+in real time instead of moving the fixture's consent timestamp.
+
+```sh
+cargo test --locked -p flyw8t-server --test support -- --ignored
+cargo test --locked -p flyw8t-server --test support_browser -- --exact mobile_invitation_and_signed_out_setup --ignored
+node --test crates/flyw8t-web/tests/support.test.mjs
+```
+
+A signaling test does not establish that screen frames arrived. Separately
+test on a consenting phone, compare the security codes, verify a fresh
+number in Calculator, rotate, and check both Stop paths, OS revocation,
+network loss, and expiry. Do not log links, codes, addresses, screen content
+or credentials.

@@ -4,13 +4,22 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '27 6 * * 2'
 
 permissions:
   contents: read
 
 jobs:
+  turn:
+    uses: ./.github/workflows/turn-qualification.yml
+
   parity:
     uses: ./.github/workflows/mcp-parity.yml
+
+  android:
+    uses: ./.github/workflows/android-qualification.yml
 
   windows:
     name: Windows (agent target) - fmt, clippy, unit tests, model test
@@ -86,6 +95,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Exercise phone, terminal and usage safeguards
+        run: |
+          node --test crates/flyw8t-web/tests/*.test.mjs
+          python3 -B -m unittest discover -s scripts -p 'test_turn_usage.py' -v
       - name: Check the offline desktop typing target
         run: node scripts/desktop-qa/check-logic.cjs
       - run: rustup show
@@ -94,7 +107,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --target "$TARGET" -- -D warnings
       - name: Build the MCP adapter for the attended browser test
         run: cargo build --locked -p flyw8t-mcp --target "$TARGET"
-      - run: dbus-run-session -- cargo test --workspace --target "$TARGET" -- --include-ignored --skip console_renders_cleanly_everywhere --skip stdio_mcp_parity --nocapture
+      - name: Verify both historical ledgers and preserve enrollment
+        run: |
+          cargo test --locked -p flyw8t-server --test migration_lineages --target "$TARGET" -- --include-ignored | tee "$RUNNER_TEMP/lineages.log"
+          grep -Eq 'test result: ok[.] [4-9][0-9]* passed. 0 failed. 0 ignored' "$RUNNER_TEMP/lineages.log"
+      - run: dbus-run-session -- cargo test --workspace --target "$TARGET" -- --include-ignored --skip console_renders_cleanly_everywhere --skip stdio_mcp_parity --skip stdio_denies_private_browser_actions --nocapture
       # The default suite exercises the enrolled relay. Opt in to just the
       # simulated passkey case here. Other pilot cases require a private lab.
       - name: Desktop passkey cancellation and single-use return
@@ -138,10 +155,16 @@ jobs:
 
   mac-probe:
     name: Mac feasibility probe compiles (no runtime gate)
-    runs-on: macos-latest
+    # The hosted arm64 pool can exhaust its queue before the job is acquired.
+    # The Intel SDK builds and signs both architectures without running the probe.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - run: bash scripts/mac-feasibility.sh --build-only
+      - name: Verify the same probe also builds for Apple silicon
+        run: |
+          MAC_PROBE_ARCH=arm64 bash scripts/mac-feasibility.sh --build-only
+          xcrun lipo target/mac-feasibility/Flyw8tMacProbe.app/Contents/MacOS/Flyw8tMacProbe -verify_arch arm64
 
   standards:
     name: Company standards (STD-002, STD-003, STD-007)
@@ -158,3 +181,32 @@ jobs:
           grep -qF "$v" README.md || { echo "README.md does not mention $v"; exit 1; }
           latest=$(grep -m1 -E '^## .*[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
           [ "$latest" = "$v" ] || { echo "CHANGELOG latest $latest != $v"; exit 1; }
+
+
+  advance-alpha:
+    name: Fast-forward Flywat from green main
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'spilloid/flyw8t'
+    needs: [windows, linux, parity, image, android, mac-probe, standards, turn]
+    runs-on: ubuntu-latest
+    concurrency: flywat-source
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Keep one history and launch the existing attested builder
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin main alpha/flywat
+          if [[ $(git rev-parse origin/main) != "$GITHUB_SHA" ]]; then
+            echo "Superseded by newer main" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git merge-base --is-ancestor origin/alpha/flywat "$GITHUB_SHA"
+          git push origin "$GITHUB_SHA:refs/heads/alpha/flywat"
+          # GITHUB_TOKEN pushes do not trigger push workflows.
+          gh workflow run alpha-image.yml --ref alpha/flywat

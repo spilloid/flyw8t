@@ -51,12 +51,9 @@
     "NumpadEnter",
   ]);
   const physicalCodePattern = /^(Key[A-Z]|Digit[0-9]|Numpad[0-9]|F(?:[1-9]|1[0-2]))$/;
-  let session;
-  let lastRequestedControl;
-  // Reconnect and renewal continue the selected Windows logon only.
-  // Explicit Request control or View only starts a fresh selection.
-  let lastTarget;
-  let needsReauthentication = false;
+  // The selection survives transport failure. Each attempt owns its own
+  // admission, socket, decoder, timeouts and input for that selection.
+  const viewer = { selection: undefined, attempt: undefined };
   const endMessages = new Map([
     ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
     ["verification_unavailable", "Flywat could not complete the access check. Reconnect to try again."],
@@ -80,7 +77,8 @@
       if (!returning || !stored) return;
       const pending = JSON.parse(stored);
       if (pending.device === panel.dataset.device && typeof pending.resume === "string"
-        && typeof pending.control === "boolean") return pending;
+        && typeof pending.control === "boolean"
+        && (pending.target === undefined || typeof pending.target === "string")) return pending;
     } catch {
       // The request can only continue after the server verifies its one-time, passkey-bound resume.
     }
@@ -91,14 +89,16 @@
     status.textContent = message;
   }
 
-  function setControls(active) {
+  function setControls() {
+    const active = Boolean(viewer.attempt);
+    const selection = viewer.selection;
     view.disabled = active || !available;
     control.disabled = active || !available || !canControl;
     close.hidden = !active;
-    reauthenticate.hidden = active || !needsReauthentication;
-    reconnect.hidden = active || needsReauthentication || !lastTarget;
+    reauthenticate.hidden = active || !selection?.target || !selection.needsReauthentication;
+    reconnect.hidden = active || !selection?.target || selection.needsReauthentication;
     if (!reconnect.hidden) {
-      reconnect.textContent = lastRequestedControl ? "Reconnect with control" : "Reconnect view-only";
+      reconnect.textContent = selection.requestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
   }
 
@@ -145,40 +145,48 @@
     return !held || send(active, { type: "release" });
   }
 
-  function finish(active, state, message, stop = false) {
-    if (session !== active) return;
-    const restoreFocus = panel.contains(document.activeElement);
-    session = undefined;
+  function retire(active, stop) {
+    viewer.attempt = undefined;
     window.clearTimeout(active.timeout);
     active.abort.abort();
     releaseInput(active);
     if (stop) send(active, { type: "stop" });
     if (active.socket && active.socket.readyState < WebSocket.CLOSING) active.socket.close();
     if (active.decoder && active.decoder.state !== "closed") active.decoder.close();
+  }
+
+  function finish(active, state, message, stop = false) {
+    if (viewer.attempt !== active) return;
+    const restoreFocus = panel.contains(document.activeElement);
+    retire(active, stop);
     targetForm.hidden = true;
     clearCanvas();
-    setControls(false);
+    setControls();
     setStatus(state, message);
     if (restoreFocus && !document.hidden) {
-      const retry = needsReauthentication ? reauthenticate : reconnect;
+      const retry = viewer.selection.needsReauthentication ? reauthenticate : reconnect;
       (retry.hidden ? (active.requestedControl ? control : view) : retry).focus();
     }
   }
 
   function releaseFocusedInput() {
-    if (session && !releaseInput(session)) {
-      finish(session, "error", "The input connection fell behind. Reconnect to continue.");
+    const active = viewer.attempt;
+    if (active && !releaseInput(active)) {
+      finish(active, "error", "The input connection fell behind. Reconnect to continue.");
     }
   }
 
   function armTimeout(active, milliseconds, message) {
     window.clearTimeout(active.timeout);
-    active.timeout = window.setTimeout(() => finish(active, "error", message, true), milliseconds);
+    const timeout = window.setTimeout(() => {
+      if (active.timeout === timeout) finish(active, "error", message, true);
+    }, milliseconds);
+    active.timeout = timeout;
   }
 
   function displayFrame(active, frame) {
     try {
-      if (session !== active) return;
+      if (viewer.attempt !== active) return;
       const width = frame.displayWidth;
       const height = frame.displayHeight;
       if (width < 1 || height < 1 || width > 4096 || height > 2160) {
@@ -252,7 +260,7 @@
   }
 
   function receive(active, data) {
-    if (session !== active) return;
+    if (viewer.attempt !== active) return;
     try {
       if (typeof data !== "string") {
         decodeAccessUnit(active, data);
@@ -261,7 +269,7 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        needsReauthentication = message.reason === "reauthenticate";
+        viewer.selection.needsReauthentication = message.reason === "reauthenticate";
         const text = endMessages.get(message.reason);
         finish(active, "closed", text ?? "The desktop session ended.");
         return;
@@ -288,7 +296,8 @@
     }
   }
 
-  async function admit(active, { target, resume }) {
+  async function admit(active, resume) {
+    const { target } = active;
     const response = await fetch(admission, {
       method: "POST",
       credentials: "same-origin",
@@ -301,10 +310,11 @@
       signal: active.abort.signal,
     });
     const result = await response.json().catch(() => ({}));
-    if (session !== active) return;
+    if (viewer.attempt !== active) return;
     if (response.ok && typeof result.ticket === "string" && typeof result.target === "string"
       && (!target || target === result.target)) {
-      lastTarget = result.target;
+      viewer.selection.target = result.target;
+      viewer.selection.needsReauthentication = false;
       return result.ticket;
     }
     if (response.status === 428 && !resume
@@ -323,9 +333,11 @@
         return;
       }
     }
-    if (response.status === 409 && Array.isArray(result.targets) && result.targets.length > 0
+    if (!target && !resume && response.status === 409
+      && Array.isArray(result.targets) && result.targets.length > 0
       && result.targets.every(choice => typeof choice.id === "string" && typeof choice.label === "string")) {
       window.clearTimeout(active.timeout);
+      active.timeout = undefined;
       targetSelect.replaceChildren(new Option("Choose a Windows session", ""));
       for (const { id, label } of result.targets) targetSelect.add(new Option(label, id));
       targetForm.hidden = false;
@@ -338,18 +350,18 @@
     finish(active, "error", typeof result.error === "string" ? result.error : "The desktop request could not be admitted.");
   }
 
-  async function open(active, options) {
+  async function open(active, resume) {
     setStatus("connecting", active.requestedControl ? "Requesting desktop control…" : "Requesting view-only access…");
     armTimeout(active, 20000, "The desktop connection timed out. Reconnect to continue.");
     try {
       const support = await VideoDecoder.isConfigSupported(codec);
-      if (session !== active) return;
+      if (viewer.attempt !== active) return;
       if (!support.supported) {
         finish(active, "error", "This browser cannot decode the desktop’s H.264 stream.");
         return;
       }
-      const ticket = await admit(active, options);
-      if (session !== active || !ticket) return;
+      const ticket = await admit(active, resume);
+      if (viewer.attempt !== active || !ticket) return;
       active.decoder = new VideoDecoder({
         output: frame => displayFrame(active, frame),
         error: () => finish(active, "error", "The desktop video could not be decoded.", true),
@@ -359,7 +371,7 @@
       active.socket = socket;
       socket.binaryType = "arraybuffer";
       socket.addEventListener("open", () => {
-        if (session !== active) return;
+        if (viewer.attempt !== active) return;
         if (!send(active, { type: "open", csrf: panel.dataset.csrf, control: active.requestedControl, ticket })) {
           finish(active, "error", "The desktop session could not be opened.");
         }
@@ -372,15 +384,14 @@
     }
   }
 
-  function connect(requestedControl, options = {}) {
-    if (session || !available || typeof requestedControl !== "boolean" || (requestedControl && !canControl)) return;
+  function beginAttempt(resume) {
     window.clearTimeout(refresh);
     clearCanvas();
-    lastRequestedControl = requestedControl;
-    lastTarget = options.target;
-    needsReauthentication = false;
+    targetForm.hidden = true;
+    const { requestedControl, target } = viewer.selection;
     const active = {
       requestedControl,
+      target,
       abort: new AbortController(),
       ready: false,
       control: false,
@@ -392,12 +403,18 @@
       wheelRemainder: 0,
       pointerAnimation: 0,
     };
-    session = active;
+    viewer.attempt = active;
     panel.hidden = false;
-    setControls(true);
+    setControls();
     // Keep the Close session action reachable while the opening button is disabled.
     close.focus();
-    void open(active, options);
+    void open(active, resume);
+  }
+
+  function connect(requestedControl, { target, resume } = {}) {
+    if (viewer.attempt || !available || (requestedControl && !canControl)) return;
+    viewer.selection = { requestedControl, target, needsReauthentication: false };
+    beginAttempt(resume);
   }
 
   function canSendInput(active) {
@@ -412,17 +429,18 @@
   }
 
   function keyInput(event, down) {
-    const active = session;
+    const active = viewer.attempt;
     if (!canSendInput(active) || event.isComposing) return;
     if (down && event.ctrlKey && event.shiftKey && event.code === "Enter") {
       event.preventDefault();
       releaseFocusedInput();
-      if (session === active) close.focus();
+      if (viewer.attempt === active) close.focus();
       return;
     }
     if (!physicalCodes.has(event.code) && !physicalCodePattern.test(event.code)) return;
     event.preventDefault();
     if (down) {
+      if (event.repeat && !active.keys.has(event.code)) return;
       if (sendInput(active, { type: "key", code: event.code, down: true })) active.keys.add(event.code);
     } else if (active.keys.has(event.code)
       && sendInput(active, { type: "key", code: event.code, down: false })) {
@@ -435,8 +453,9 @@
   }
 
   function pointerInput(event, immediate) {
-    const active = session;
+    const active = viewer.attempt;
     if (!event.isPrimary || !canSendInput(active)) return;
+    if (event.buttons !== 0 && active.pointer !== event.pointerId) return;
     event.preventDefault();
     const bounds = canvas.getBoundingClientRect();
     const clamp = (value, limit) => Math.max(0, Math.min(limit - 1, Math.floor(value)));
@@ -453,37 +472,38 @@
     }
     active.pointerMove = sample;
     if (active.pointerAnimation) return;
-    active.pointerAnimation = requestAnimationFrame(() => {
+    const animation = requestAnimationFrame(() => {
+      if (viewer.attempt !== active || active.pointerAnimation !== animation) return;
       active.pointerAnimation = 0;
       const pending = active.pointerMove;
       active.pointerMove = undefined;
-      if (session === active && canSendInput(active)) sendPointer(active, pending);
+      if (canSendInput(active)) sendPointer(active, pending);
     });
+    active.pointerAnimation = animation;
   }
 
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
   const resumeTarget = () => {
-    if (lastTarget) connect(lastRequestedControl, { target: lastTarget });
+    if (!viewer.attempt && viewer.selection?.target) beginAttempt();
   };
   reconnect.addEventListener("click", resumeTarget);
   reauthenticate.addEventListener("click", resumeTarget);
   targetForm.addEventListener("submit", event => {
     event.preventDefault();
-    if (!session || targetForm.hidden || !targetSelect.value) return;
-    targetForm.hidden = true;
-    close.focus();
-    lastTarget = targetSelect.value;
-    void open(session, { target: lastTarget });
+    if (!viewer.attempt || targetForm.hidden || !targetSelect.value) return;
+    viewer.selection.target = targetSelect.value;
+    retire(viewer.attempt, false);
+    beginAttempt();
   });
   close.addEventListener("click", () => {
-    if (session) finish(session, "closed", "Desktop session closed.", true);
+    if (viewer.attempt) finish(viewer.attempt, "closed", "Desktop session closed.", true);
   });
   canvas.addEventListener("keydown", event => keyInput(event, true));
   canvas.addEventListener("keyup", event => keyInput(event, false));
   canvas.addEventListener("blur", releaseFocusedInput);
   canvas.addEventListener("pointerdown", event => {
-    const active = session;
+    const active = viewer.attempt;
     if (!active?.control || canvas.hidden || !event.isPrimary) return;
     canvas.focus({ preventScroll: true });
     if (!canSendInput(active)) return;
@@ -493,18 +513,24 @@
   });
   canvas.addEventListener("pointermove", event => pointerInput(event, false));
   canvas.addEventListener("pointerup", event => {
-    if (session?.pointer === event.pointerId && event.buttons === 0) session.pointer = undefined;
+    const active = viewer.attempt;
+    if (active?.pointer !== event.pointerId) return;
+    if (event.buttons === 0) active.pointer = undefined;
     pointerInput(event, true);
   });
-  canvas.addEventListener("pointercancel", releaseFocusedInput);
+  canvas.addEventListener("pointercancel", event => {
+    if (viewer.attempt?.pointer === event.pointerId) releaseFocusedInput();
+  });
   canvas.addEventListener("lostpointercapture", event => {
-    if (session?.pointer === event.pointerId) releaseFocusedInput();
+    if (viewer.attempt?.pointer === event.pointerId && !canvas.hasPointerCapture(event.pointerId)) {
+      releaseFocusedInput();
+    }
   });
   canvas.addEventListener("contextmenu", event => {
-    if (canSendInput(session)) event.preventDefault();
+    if (canSendInput(viewer.attempt)) event.preventDefault();
   });
   canvas.addEventListener("wheel", event => {
-    const active = session;
+    const active = viewer.attempt;
     if (!canSendInput(active)) return;
     event.preventDefault();
     const unitsPerNotch = [100, 3, 1][event.deltaMode] ?? 100;
@@ -518,11 +544,11 @@
     if (document.hidden) releaseFocusedInput();
   });
   window.addEventListener("pagehide", () => {
-    if (session) finish(session, "closed", "Desktop session closed.", true);
+    if (viewer.attempt) finish(viewer.attempt, "closed", "Desktop session closed.", true);
   });
   window.addEventListener("pageshow", event => {
     if (event.persisted) takePendingRequest();
   });
-  setControls(false);
+  setControls();
   if (pending) connect(pending.control, { target: pending.target, resume: pending.resume });
 })();

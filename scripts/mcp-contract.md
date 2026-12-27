@@ -14,6 +14,8 @@ For a quick comparison run `python3 -B scripts/mcp_parity.py --base HEAD` before
 
 ## Decisions and evidence limits
 
+The [browser boundary check](../crates/flyw8t-server/tests/mcp_boundaries.rs) uses a synthetic administrator token with every supported scope. It checks that this token cannot administer browser RDP, join a device viewer, issue a mobile invitation or approve a revision. Mobile status may report the session state. It must withhold the invitation and screenshot access. The `mobile.capture` operation also covers optional Stop reports on the existing End message. The server attributes each report to the authenticated connection and records only recognized causes. A disconnect alone cannot establish who pressed Stop.
+
 The initial adapter exposed seven possible tools including one of four catalog diagnostics. An inventory-specific status check and terminal handoff leave general job results and terminal execution separate. Sequential replay is covered. Concurrent creates, changed-timeout conflicts, credential attribution beyond the API channel, bounded evidence export and the permissions for future remote input still need work.
 
 VM 107 produced distinct browser denial and timeout messages while both durable outcomes were unknown. A new participant capability separates explicit refusal and displayed prompt expiry from observation loss. Linux tests checked scoped persistence and browser messages with a simulated endpoint. The real adapter rejected native attempt IDs at both attended support calls. Silence cannot prove participant intent. See [desktop acceptance](desktop-acceptance.md) for the original evidence. Installed Windows observer, prompt, lock and cold-boot acceptance remain pending. Keep #57 open.

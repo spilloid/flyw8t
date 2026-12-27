@@ -13,11 +13,15 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use flyw8t_domain::Permission;
 use flyw8t_protocol::script::Revision;
-use flyw8t_protocol::trust::{self, Hash, RiskClass, SignedApproval, SignedList, Verified};
+use flyw8t_protocol::trust::{
+    self, Hash, RiskClass, SignedApproval, SignedList, TrustList, Verified,
+};
 use flyw8t_web::model::{ApprovalRow, Flash, SignerRow, TrustView};
 use serde_json::json;
 use sqlx::{PgConnection, PgExecutor};
 use uuid::Uuid;
+
+pub(crate) mod browser_approval;
 
 /// Versions after `after` (all of them for `None`), in order.
 pub async fn chain_after<'e>(
@@ -283,9 +287,7 @@ pub(crate) async fn approvals_for<'e>(
         let Ok(a) = serde_json::from_str::<SignedApproval>(&body) else {
             continue;
         };
-        let valid = a.approval.matches(&list.deployment_id, rev)
-            && !list.revoked_revisions.contains(&rev.content_hash())
-            && trust::verify_approval(&a, list).is_ok();
+        let valid = approval_is_current(&a, rev, list);
         let who = list.signer(&a.approval.signer);
         view.push(ApprovalRow {
             person: who
@@ -301,6 +303,12 @@ pub(crate) async fn approvals_for<'e>(
         }
     }
     Ok((good, view))
+}
+
+fn approval_is_current(approval: &SignedApproval, rev: &Revision, list: &TrustList) -> bool {
+    approval.approval.matches(&list.deployment_id, rev)
+        && !list.revoked_revisions.contains(&rev.content_hash())
+        && trust::verify_approval(approval, list).is_ok()
 }
 
 /// The request `flyw8t-sign approve` signs from.
@@ -345,8 +353,10 @@ pub async fn upload_approval(
         check_csrf(&p, &form)?;
         let org = crate::scripts::visible(&state, &p, id).await?;
         let back = |code: &str| to(format!("{back_to}?m={code}"));
-        let rev = revision_for(&state, id, number).await?;
-        let Some((_, head)) = head(&state.db).await? else {
+        let mut tx = state.db.begin().await?;
+        crate::auth::recheck_actor(&mut tx, &p, org, true).await?;
+        let rev = revision_for_in(&mut *tx, id, number).await?;
+        let Some((_, head)) = locked_head(&mut tx).await? else {
             return back("approval-no-trust");
         };
         let text = form.get("approval").unwrap_or("").trim().to_string();
@@ -354,35 +364,78 @@ pub async fn upload_approval(
             return back("approval-refused");
         };
         let signer = match trust::verify_approval(&a, &head.list) {
-            Ok(s) if a.approval.matches(&head.list.deployment_id, &rev) && s.may_approve.allows(rev.risk) => s,
+            Ok(s)
+                if a.approval.matches(&head.list.deployment_id, &rev)
+                    && s.may_approve.allows(rev.risk) =>
+            {
+                s
+            }
             _ => return back("approval-refused"),
         };
-        let mut tx = state.db.begin().await?;
-        crate::auth::recheck_actor(&mut tx, &p, org, true).await?;
-        let inserted = sqlx::query(
-            "INSERT INTO script_approvals (script_id, revision_number, signer_key_id, body, uploaded_by)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (script_id, revision_number, signer_key_id) DO NOTHING",
-        )
-        .bind(id)
-        .bind(number)
-        .bind(a.approval.signer.0.to_vec())
-        .bind(&text)
-        .bind(p.user_id)
-        .execute(&mut *tx)
-        .await?;
-        if inserted.rows_affected() > 0 {
-            let mut audit = Audit::user(&p, "script.approve")
-                .target("script", id)
-                .detail(json!({ "revision": number, "signer": signer.key_id().to_string(), "person": signer.person_name }));
-            if let Some(org) = org {
-                audit = audit.org(org);
-            }
-            audit.record(&mut *tx).await?;
-        }
+        store_approval(&mut tx, &p, &rev, &a, signer, &head.list).await?;
         tx.commit().await?;
         back("approval-stored")
     })
     .await
+}
+
+/// Persist only an approval already checked against the locked trust head.
+async fn store_approval(
+    db: &mut PgConnection,
+    actor: &Principal,
+    revision: &Revision,
+    approval: &SignedApproval,
+    signer: &trust::Signer,
+    list: &TrustList,
+) -> AppResult<()> {
+    let script_id = revision.script_id;
+    let number = revision.revision as i32;
+    let key = approval.approval.signer.0.as_slice();
+    // Preserve an existing valid approval on retry. Allow a new signature to replace one that
+    // stopped verifying, for example when a console origin was retired from the trust chain.
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT body FROM script_approvals
+         WHERE script_id = $1 AND revision_number = $2 AND signer_key_id = $3 FOR UPDATE",
+    )
+    .bind(script_id)
+    .bind(number)
+    .bind(key)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(body) = &current {
+        if !approval_is_current(approval, revision, list)
+            || serde_json::from_str::<SignedApproval>(body)
+                .is_ok_and(|existing| approval_is_current(&existing, revision, list))
+        {
+            return Ok(());
+        }
+    }
+    let body = serde_json::to_string(approval).map_err(anyhow::Error::from)?;
+    let inserted = sqlx::query(
+        "INSERT INTO script_approvals (script_id, revision_number, signer_key_id, body, uploaded_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (script_id, revision_number, signer_key_id) DO UPDATE
+         SET body = EXCLUDED.body, uploaded_by = EXCLUDED.uploaded_by, created_at = clock_timestamp()
+         WHERE $6",
+    )
+    .bind(script_id)
+    .bind(number)
+    .bind(key)
+        .bind(body)
+        .bind(actor.user_id)
+    .bind(current.is_some())
+        .execute(&mut *db)
+        .await?;
+    if inserted.rows_affected() > 0 {
+        let mut audit = Audit::user(actor, "script.approve")
+            .target("script", script_id)
+            .detail(json!({ "revision": revision.revision, "signer": signer.key_id().to_string(), "person": signer.person_name }));
+        if let Some(org) = revision.scope {
+            audit = audit.org(org);
+        }
+        audit.record(db).await?;
+    }
+    Ok(())
 }
 
 pub fn flash_for(code: &str) -> Option<Flash> {
@@ -393,6 +446,7 @@ pub fn flash_for(code: &str) -> Option<Flash> {
         "approval-stored" => (true, "Approval stored."),
         "approval-refused" => (false, "Refused: that approval does not verify for this revision under the current trust list."),
         "approval-no-trust" => (false, "There is no trust list yet: set one up on the Trust page first."),
+        "approval-passkey-refused" => (false, "Passkey approval did not verify. Review the revision and try again with an eligible passkey."),
         _ => return None,
     };
     Some(Flash {

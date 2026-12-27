@@ -10,7 +10,7 @@
    | Windows x64 (MSVC) | `flyw8t-server`, `flyw8t-agent`, `flyw8t-mcp`, `flyw8t-sign`, `flyw8t-technician` |
    | Linux x64 (GNU) | `flyw8t-server`, `flyw8t-agent`, `flyw8t-mcp`, `flyw8t-sign` |
 
-   Filenames include the tag and Rust target triple. Windows filenames end in `.exe`.
+   From 0.5.0 onward, the manifest also covers the signed ARM64 Android package. Desktop and server filenames include the tag and Rust target triple. Windows filenames end in `.exe`.
 5. Check the digest of `ghcr.io/spilloid/flyw8t-server:X.Y.Z` in the release notes and pin deployments to that digest. The image is unsigned. A new package on GitHub starts **private**. Give deployments a pull credential or make the package public once in its package settings.
 
 Every release is a pre-release while `docs/threat-model.md` lists blocking open items. Do not describe a release as production-ready.
@@ -18,6 +18,16 @@ Every release is a pre-release while `docs/threat-model.md` lists blocking open 
 For the attended Windows viewing rehearsal, run the signing check on the reviewed main commit with `-f attended_helper_rehearsal=true`. Download the `signed-helper-preview-<commit SHA>` artifact from that run. In the extracted directory run `sha256sum -c SHA256SUMS` and verify `flyw8t-helper.exe` with `scripts/verify-signature.ps1` and the expected publisher. Configure the disposable server's `FLYW8T_HELPER_PATH` with that executable and start an invitation through Support. Compare the participant's downloaded executable digest to the same manifest before exercising the named-window viewing workflow. This build enables `native-window-media` for viewing. Keyboard and mouse acceptance needs a separate input-capable build.
 
 The MSVC helper links its VC runtime statically and uses the Windows system UCRT, matching the agent. Windows CI and the signing rehearsal run `python scripts/check-helper-runtime.py <helper.exe>` with LLVM's `llvm-readobj` to reject VC redistributable DLL imports and require dependent-load flags of exactly `0x800` (System32 only). The checker prints the imports and flags it found. Put LLVM on `PATH`, install it under `Program Files/LLVM` on Windows, or supply `--llvm-readobj <path>`. Also launch the signed helper on a clean Windows machine without the Visual C++ redistributable and verify the named-window consent dialog and Decline outcome; an import check alone does not establish that the UI starts.
+
+## Shared source and channel promotion
+
+Develop on short branches from main and submit a pull request. A passing push to main advances alpha/flywat by fast-forward and dispatches the attested image workflow. A divergent branch fails closed. Merge any independent changes back through review before retrying. The deployment controller checks the builder revision, image digest, attestation and service build ID. A change to the builder requires review of the private delivery pin before rollout.
+
+Main can move without moving production. Each release uses a reviewed main revision that has passed the [phone acceptance procedure](phone-sharing.md#acceptance-with-physical-devices), CI, the signing rehearsal and the [upgrade and recovery checks](migration-lineages.md). Record the revision, observed images, anonymized test results and rollback point in the release ticket. Schedule a quiet period for schema changes. Preserve the old image and a verified database backup together.
+
+For 0.5 and later, prepare the [signed ARM64 package](../mobile/android/README.md) in an unpublished draft before tagging. The workflow verifies the signer, package identity and digest, adds the APK to the nine desktop and server binaries, and checks the full draft against the manifest before publishing. Stop if a tag or draft already exists unexpectedly. Investigate interrupted uploads before retrying.
+
+The weekly CI run uses synthetic data and disposable PostgreSQL, Chromium and coturn. It cannot prove physical iPhone or Android capture. For each rollout, compare the running image digest and build ID with the deployment pin and verify the signed-out participant page, protected console, health and advertised downloads independently. Release promotion stays manual.
 
 ## Compose upgrade rehearsal
 
@@ -90,7 +100,7 @@ matching site and for another site before removing the trial service. The
 rehearsal uses disposable Windows runners.
 
 1. Sign in with a clean Windows user account. Place the signed technician executable in the directory where it will stay. Launch it and select **Browser links → Enable for this Windows user**. Close the app.
-2. Sign in to the candidate web console and open a Windows device. Under **Connect**, try **Open physical desktop** and **Sign in with RDP**. Expand **Technician and connection options** to try **Help a Windows session through Technician** and **Open direct SSH**. Accept the browser's external-app prompt if shown. For each link, confirm that the app shows the intended computer and mode and waits for the technician to continue. Close the app between checks.
+2. Sign in to the candidate web console and open a Windows device. Open **More device actions** (…). Try **Open physical desktop in Technician**, **Sign in with RDP**, **Help a Windows session through Technician** and **Open direct SSH**. Accept the browser's external-app prompt if shown. For each link, confirm that the app shows the intended computer and mode and waits for the technician to continue. Close the app between checks.
 3. Remove the registration from **Browser links**, close the app, and repeat the browser launch. Confirm that Windows no longer opens that copy of the technician app. Record the candidate SHA, Windows and browser versions, and result.
 
 The executable also accepts `--register-protocol` and `--unregister-protocol` for per-user setup from a deployment script.

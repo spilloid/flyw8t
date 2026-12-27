@@ -32,7 +32,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub(crate) mod mobile;
 pub(crate) mod screenshot;
+pub mod turn;
 
 const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 const PEER_BUFFER: usize = 64;
@@ -111,6 +113,7 @@ impl Who {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum In {
+    Heartbeat,
     ScreenshotPermission { grant_id: Uuid, allow: bool },
     Approve,
     ApproveWindowView,
@@ -123,6 +126,9 @@ enum In {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Out {
+    Heartbeat {
+        remaining_ms: Option<i64>,
+    },
     ScreenshotConsent {
         recipient: String,
         grant_id: Uuid,
@@ -814,19 +820,26 @@ pub async fn create(
     note: Option<String>,
     device: Option<Uuid>,
 ) -> AppResult<Created> {
-    create_with_handoff(state, p, organization, control, note, device, None).await
+    create_invitation(state, p, organization, control, note, device, None, None).await
 }
 
-async fn create_with_handoff(
+#[allow(clippy::too_many_arguments)]
+async fn create_invitation(
     state: &Shared,
     p: &Principal,
     organization: Uuid,
     control: bool,
     note: Option<String>,
     device: Option<Uuid>,
+    phone: Option<mobile::Invitation>,
     handoff: Option<Uuid>,
 ) -> AppResult<Created> {
     p.require(Permission::RunSupportSessions)?;
+    if phone.is_some()
+        && (!state.config.mobile_enabled() || control || device.is_some() || handoff.is_some())
+    {
+        return Err(AppError::NotFound);
+    }
     if control && device.is_some() {
         return Err(AppError::BadRequest(
             "Linked support sessions share the screen only.".into(),
@@ -886,6 +899,11 @@ async fn create_with_handoff(
         .bind(format!("support-create:{}", p.user_id))
         .execute(&mut *tx)
         .await?;
+    let replaced = if let Some(mobile::Invitation::Replace(old)) = phone {
+        mobile::invalidate(&mut tx, p, organization, old).await?
+    } else {
+        None
+    };
     let (live,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM support_sessions WHERE created_by = $1
             AND state IN ('created', 'waiting', 'authorizing', 'awaiting_helper', 'connecting', 'connected', 'disconnecting')",
@@ -924,7 +942,11 @@ async fn create_with_handoff(
         SupportState::Created,
         SupportState::Waiting,
         &format!("user:{}", p.email),
-        "invited",
+        if phone.is_some() {
+            "mobile_invited"
+        } else {
+            "invited"
+        },
         "",
     )
     .await?;
@@ -934,10 +956,13 @@ async fn create_with_handoff(
     Audit::user(p, "support.create")
         .org(organization)
         .target("support_session", id)
-        .detail(json!({ "capabilities": capabilities, "linked_device_id": device, "ticket_handoff_id": handoff }))
+        .detail(json!({ "capabilities": capabilities, "linked_device_id": device, "ticket_handoff_id": handoff, "mobile": phone.is_some() }))
         .record(&mut *tx)
         .await?;
     tx.commit().await?;
+    if let Some(old) = replaced {
+        state.support.publish(old, SupportState::Revoked);
+    }
     Ok(Created { id, code, invite })
 }
 
@@ -947,14 +972,30 @@ enum Via {
     Link,
 }
 
-/// Spend an invitation (code or link) and bind the session to this browser.
-/// Returns the session id and the participant credential to set as a cookie.
+/// Only an explicit redemption binds the invitation to a participant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Legacy,
+    Native,
+    Browser,
+}
+
+/// A browser cookie cannot be replayed as a native bearer token or vice versa.
+fn participant_digest(mode: Join, raw: &str) -> Vec<u8> {
+    if mode == Join::Browser {
+        auth::digest(&format!("browser-join:{raw}"))
+    } else {
+        auth::digest(raw)
+    }
+}
+
 async fn bind(
     state: &Shared,
     via: Via,
     digest: &[u8],
     ip: &str,
     user_agent: &str,
+    mode: Join,
 ) -> anyhow::Result<Option<(Uuid, String)>> {
     let participant = auth::random_secret(32);
     let column = match via {
@@ -964,10 +1005,12 @@ async fn bind(
     let mut tx = state.db.begin().await?;
     let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
         "SELECT id, organization_id FROM support_sessions
-          WHERE {column} = $1 AND state = 'waiting' AND invite_expires_at > now()
+          WHERE {column} = $1 AND state = 'waiting' AND invite_expires_at > clock_timestamp()
+          AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited') = $2
           FOR UPDATE"
     ))
     .bind(digest)
+    .bind(mode != Join::Legacy)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, org)) = row else {
@@ -979,7 +1022,7 @@ async fn bind(
                 participant_ip = $3, participant_user_agent = $4, bound_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(auth::digest(&participant))
+    .bind(participant_digest(mode, &participant))
     .bind(ip)
     .bind(user_agent.chars().take(300).collect::<String>())
     .execute(&mut *tx)
@@ -1024,7 +1067,8 @@ async fn participant_session(
         return Ok(None);
     };
     let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, state FROM support_sessions WHERE participant_hash = $1")
+        sqlx::query_as("SELECT id, state FROM support_sessions WHERE participant_hash = $1
+            AND NOT EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')")
             .bind(auth::digest(raw))
             .fetch_optional(&state.db)
             .await?;
@@ -1071,6 +1115,7 @@ fn with_csp(mut resp: Response) -> Response {
 fn session_view(row: SessionRow, viewer: Uuid, now: OffsetDateTime) -> SupportSessionView {
     let st = SupportState::parse(&row.state).unwrap_or(SupportState::Closed);
     SupportSessionView {
+        mobile: row.mobile,
         id: row.id,
         created_by: row.email,
         organization: row.organization.unwrap_or_else(|| "—".into()),
@@ -1091,6 +1136,8 @@ fn session_view(row: SessionRow, viewer: Uuid, now: OffsetDateTime) -> SupportSe
 
 #[derive(sqlx::FromRow)]
 struct SessionRow {
+    mobile: bool,
+    organization_id: Option<Uuid>,
     id: Uuid,
     created_by_id: Uuid,
     email: String,
@@ -1106,7 +1153,9 @@ struct SessionRow {
     end_reason: Option<String>,
 }
 
-const SESSION_SELECT: &str = "SELECT s.id, s.created_by AS created_by_id, u.email, o.name AS organization, s.note, s.state,
+const SESSION_SELECT: &str = "SELECT s.id, s.organization_id,
+                                     EXISTS (SELECT 1 FROM support_events WHERE session_id = s.id AND kind = 'mobile_invited') AS mobile,
+                                     s.created_by AS created_by_id, u.email, o.name AS organization, s.note, s.state,
                                      s.linked_device_id, coalesce(d.display_name, d.hostname) AS linked_device_name,
                                      s.capabilities, s.created_at, s.invite_expires_at, s.ended_at, s.end_reason
                                 FROM support_sessions s JOIN users u ON u.id = s.created_by
@@ -1160,6 +1209,34 @@ async fn linked_support_device(
     })
 }
 
+/// Continue the technician's linked browser session, or offer its scoped invitation.
+pub async fn join_device(
+    State(state): State<Shared>,
+    WebUser(p): WebUser,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let result = async {
+        let device = linked_support_device(&state, &p, id).await?;
+        let current: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM support_sessions
+             WHERE linked_device_id = $1 AND organization_id = $2 AND created_by = $3
+               AND ended_at IS NULL AND state IN ('authorizing', 'awaiting_helper', 'connecting', 'connected')
+             ORDER BY created_at DESC LIMIT 2",
+        )
+        .bind(device.id)
+        .bind(device.organization.id)
+        .bind(p.user_id)
+        .fetch_all(&state.db)
+        .await?;
+        if let [session] = current.as_slice() {
+            return crate::web::to(format!("/support/{session}"));
+        }
+        list(&state, &p, None, Some(device)).await
+    }
+    .await;
+    result.unwrap_or_else(|error| error_response(Some(&crate::web::ctx(&p, None)), error))
+}
+
 pub async fn list_page(
     State(state): State<Shared>,
     WebUser(p): WebUser,
@@ -1188,12 +1265,13 @@ async fn list(
     p.require(Permission::RunSupportSessions)?;
     let (all, orgs) = p.scope();
     let rows: Vec<SessionRow> = sqlx::query_as(&format!(
-        "{SESSION_SELECT} WHERE {} ORDER BY s.created_at DESC LIMIT 50",
+        "{SESSION_SELECT} WHERE {} AND ($4::uuid IS NULL OR s.linked_device_id = $4) ORDER BY s.created_at DESC LIMIT 50",
         session_scope(1)
     ))
     .bind(all)
     .bind(p.user_id)
     .bind(&orgs)
+    .bind(device.as_ref().map(|d| d.id))
     .fetch_all(&state.db)
     .await?;
     let now = OffsetDateTime::now_utc();
@@ -1217,6 +1295,7 @@ async fn list(
         revealed,
         device,
         control_available,
+        state.config.mobile_enabled(),
     ))
     .into_response();
     resp.headers_mut()
@@ -1234,6 +1313,9 @@ pub async fn create_handler(
         check_csrf(&p, &form)?;
         p.require(Permission::RunSupportSessions)?;
         check_creation_rate(&state, &p)?;
+        if form.get("capability") == Some("mobile") {
+            return mobile::issue(&state, &p, &form).await;
+        }
         let org = form
             .get("organization")
             .and_then(|o| o.parse::<Uuid>().ok())
@@ -1335,8 +1417,17 @@ pub(crate) async fn resume_handoff(
             handoff,
         )
         .await?;
-        let session =
-            create_with_handoff(&state, &p, organization, false, None, None, Some(handoff)).await?;
+        let session = create_invitation(
+            &state,
+            &p,
+            organization,
+            false,
+            None,
+            None,
+            None,
+            Some(handoff),
+        )
+        .await?;
         list(
             &state,
             &p,
@@ -1357,11 +1448,13 @@ pub async fn session_page(
     match visible_session(&state, &p, id).await {
         Ok(row) => {
             let view = session_view(row, p.user_id, OffsetDateTime::now_utc());
+            let ice = turn::viewer(&state, &view).await;
             with_csp(
                 Html(flyw8t_web::support_session_page(
                     &crate::web::ctx(&p, None),
                     view,
-                    &state.config.ice_servers,
+                    &ice,
+                    None,
                 ))
                 .into_response(),
             )
@@ -1408,7 +1501,10 @@ fn participant_error(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
-pub async fn entry_page() -> Response {
+pub async fn entry_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     Html(flyw8t_web::support_entry_page(None)).into_response()
 }
 
@@ -1418,12 +1514,22 @@ async fn spend(
     credential: &str,
     ip: String,
     headers: &HeaderMap,
+    mode: Join,
 ) -> Response {
+    // Keep retries on the same invitation flow. The legacy /s form only
+    // accepts computer-specific invitations.
+    let failed = |status: StatusCode, message: &str| {
+        if mode == Join::Browser {
+            with_csp((status, Html(flyw8t_web::join_error(message))).into_response())
+        } else {
+            participant_error(status, message)
+        }
+    };
     if !state
         .limiter
         .allow(&format!("support-code:{ip}"), 10, Duration::from_secs(600))
     {
-        return participant_error(
+        return failed(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many attempts. Wait ten minutes, then try again.",
         );
@@ -1431,7 +1537,7 @@ async fn spend(
     // One support session per browser: binding another would silently replace it.
     match participant_session(state, headers).await {
         Ok(Some((_, st))) if !st.is_terminal() => {
-            return participant_error(
+            return failed(
                 StatusCode::CONFLICT,
                 "This browser is already in a support session. End or decline it on its page (/s/session) first.",
             );
@@ -1450,7 +1556,7 @@ async fn spend(
         ) {
             Some(r) => Some(r),
             None => {
-                return participant_error(
+                return failed(
                     StatusCode::TOO_MANY_REQUESTS,
                     "Code entry is paused because of many wrong codes. Ask your technician to send you the link instead.",
                 )
@@ -1468,10 +1574,13 @@ async fn spend(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    match bind(state, via, &digest, &ip, ua).await {
-        Ok(Some((_, participant))) => {
+    match bind(state, via, &digest, &ip, ua, mode).await {
+        Ok(Some((id, participant))) => {
             if let Some(r) = reservation {
                 state.limiter.refund(r);
+            }
+            if mode != Join::Legacy {
+                return mobile::credentials(state, id, participant, mode == Join::Browser).await;
             }
             let cookie = participant_cookie(state, &participant, 4 * 3600);
             ([(header::SET_COOKIE, cookie)], Redirect::to("/s/session")).into_response()
@@ -1484,7 +1593,7 @@ async fn spend(
                 .detail(json!({ "via": format!("{via:?}").to_lowercase() }))
                 .record(&state.db)
                 .await;
-            participant_error(StatusCode::NOT_FOUND, "That code or link is not valid. It may have expired or already been used. Ask for a new one.")
+            failed(StatusCode::NOT_FOUND, "That code or link is not valid. It may have expired or already been used. Ask for a new one.")
         }
         Err(e) => error_response(None, AppError::Internal(e)),
     }
@@ -1496,6 +1605,9 @@ pub async fn enter_code(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     let form = Form::parse(&body);
     let code = normalize_code(form.get("code").unwrap_or(""));
     if code.len() != 9 {
@@ -1504,7 +1616,7 @@ pub async fn enter_code(
             "Enter the 9-digit code you were given.",
         );
     }
-    spend(&state, Via::Code, &code, ip, &headers).await
+    spend(&state, Via::Code, &code, ip, &headers, Join::Legacy).await
 }
 
 /// `GET /s/{invite}`: a page with a Continue button. Opening the link spends nothing, so a
@@ -1516,6 +1628,9 @@ pub async fn open_invite(
 ) -> Response {
     if invite == "session" {
         return consent_page(&state, &headers).await;
+    }
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
     }
     if invite.len() > 100
         || !invite
@@ -1534,10 +1649,13 @@ pub async fn spend_invite(
     headers: HeaderMap,
     Path(invite): Path<String>,
 ) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     if invite.len() > 100 {
         return participant_error(StatusCode::NOT_FOUND, "That link is not valid.");
     }
-    spend(&state, Via::Link, &invite, ip, &headers).await
+    spend(&state, Via::Link, &invite, ip, &headers, Join::Legacy).await
 }
 
 async fn consent_page(state: &Shared, headers: &HeaderMap) -> Response {
@@ -1581,13 +1699,12 @@ async fn consent_page(state: &Shared, headers: &HeaderMap) -> Response {
         state: st.as_str(),
         state_label: st.label(),
     };
-    let mut resp = with_csp(
-        Html(flyw8t_web::support_consent_page(
-            view,
-            &state.config.ice_servers,
-        ))
-        .into_response(),
-    );
+    let ice = if view.control || st.is_terminal() {
+        "[]".to_string()
+    } else {
+        turn::participant(state, id, false).await
+    };
+    let mut resp = with_csp(Html(flyw8t_web::support_consent_page(view, &ice)).into_response());
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -1615,15 +1732,23 @@ pub async fn technician_ws(
         _ => return StatusCode::UNAUTHORIZED.into_response(),
     };
     // Only the technician the participant is shown (the creator) may receive signaling.
-    let control = match visible_session(&state, &p, id).await {
+    let (control, mobile) = match visible_session(&state, &p, id).await {
         Ok(row) if row.created_by_id == p.user_id => {
-            row.capabilities.iter().any(|c| c == "control_input")
+            if row.mobile && !matches!(row.state.as_str(), "waiting" | "authorizing") {
+                return StatusCode::CONFLICT.into_response();
+            }
+            (
+                row.capabilities.iter().any(|c| c == "control_input"),
+                row.mobile,
+            )
         }
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let who = Who::User(Box::new(p));
     ws.max_message_size(MAX_SIGNAL_BYTES)
-        .on_upgrade(move |socket| run_socket(state, socket, id, Side::Technician, control, who))
+        .on_upgrade(move |socket| {
+            run_socket(state, socket, id, Side::Technician, control, mobile, who)
+        })
 }
 
 pub async fn participant_ws(
@@ -1643,7 +1768,7 @@ pub async fn participant_ws(
             };
             ws.max_message_size(MAX_SIGNAL_BYTES)
                 .on_upgrade(move |socket| {
-                    run_socket(state, socket, id, Side::Participant, control, who)
+                    run_socket(state, socket, id, Side::Participant, control, false, who)
                 })
         }
         _ => StatusCode::UNAUTHORIZED.into_response(),
@@ -1707,6 +1832,7 @@ async fn run_socket(
     id: Uuid,
     side: Side,
     control: bool,
+    mobile: bool,
     who: Who,
 ) {
     let (mut sink, mut stream) = socket.split();
@@ -1738,6 +1864,9 @@ async fn run_socket(
             recheck: recheck.clone(),
         },
     );
+    if mobile && replaced {
+        end_or_force(&state, id, side, &who, "mobile socket replaced").await;
+    }
     let _ = who
         .audit("support.attach")
         .target("support_session", id)
@@ -1763,6 +1892,10 @@ async fn run_socket(
         state.support.publish(id, st);
     }
 
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(4));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_reply = Instant::now();
+    let mut missed_heartbeat = false;
     let mut bucket = Bucket::new();
     let mut every = tokio::time::interval_at(
         tokio::time::Instant::now() + SESSION_RECHECK,
@@ -1800,6 +1933,18 @@ async fn run_socket(
                     }
                 }
             }
+            _ = heartbeat.tick(), if mobile => {
+                let silent = last_reply.elapsed() >= Duration::from_secs(15);
+                if silent || !mobile::heartbeat(&state, id, side).await {
+                    // Expiry may have cancelled this socket inside heartbeat.
+                    // Let the biased close arm deliver its final notice.
+                    if close.is_cancelled() {
+                        continue;
+                    }
+                    missed_heartbeat = silent;
+                    break;
+                }
+            }
             Some(msg) = rx.recv() => {
                 // A peer that stops reading must not keep this task from noticing the end.
                 tokio::select! {
@@ -1834,6 +1979,23 @@ async fn run_socket(
                     state.support.send(id, side, Out::Error { message: "malformed message".into() });
                     continue;
                 };
+                if mobile {
+                    match &msg {
+                        In::Heartbeat => { last_reply = Instant::now(); continue; }
+                        In::End => {
+                            // A legacy or unknown cause still ends the session. Audit only
+                            // the approved, role-specific reasons, never arbitrary text.
+                            let report = serde_json::from_str::<Value>(text.as_str()).ok();
+                            let cause = report.as_ref().and_then(|v| v.get("cause")).and_then(Value::as_str);
+                            end_or_force(&state, id, side, &who, mobile_end_reason(side, cause)).await;
+                            continue;
+                        }
+                        In::ScreenshotPermission { .. } => break,
+                        In::Signal {data} if !mobile::valid_signal(side, data) => break,
+                        In::Approve if side == Side::Participant && !state.support.present(id, Side::Technician) => break,
+                        _ => {}
+                    }
+                }
                 if let Err(e) = on_message(&state, id, side, conn_id, &who, msg).await {
                     tracing::warn!(session = %id, error = %format!("{e:#}"), "support message failed");
                     break;
@@ -1846,7 +2008,11 @@ async fn run_socket(
     // step, the helper going away ends it (its token is spent, it cannot come back), and so
     // does the person's browser (the page told them it stopped; the helper must not then be
     // able to start control). If the state cannot be read, fail closed and end it.
+    // A silent peer and a socket close both stop sharing. Distinguish them
+    // using only server observations, without logging any client payload.
     let reason = match side {
+        Side::Technician if missed_heartbeat => "technician heartbeat timeout",
+        Side::Participant if missed_heartbeat => "participant heartbeat timeout",
         Side::Technician => "technician left",
         Side::Participant => "participant left",
         Side::Helper => "helper closed",
@@ -1855,7 +2021,7 @@ async fn run_socket(
         Ok(Some(st)) => {
             let live = matches!(st, SupportState::Connecting | SupportState::Connected)
                 || (side != Side::Technician && st == SupportState::AwaitingHelper);
-            if live {
+            if live || (mobile && !st.is_terminal()) {
                 end_or_force(&state, id, side, &who, reason).await;
             } else if !st.is_terminal() {
                 state.support.publish(id, st);
@@ -1863,6 +2029,42 @@ async fn run_socket(
         }
         Ok(None) => {}
         Err(_) => end_or_force(&state, id, side, &who, reason).await,
+    }
+}
+
+// The authenticated socket identifies the reporter. Automatic teardown
+// (including a remote track ending first) is not a technician button click.
+// No client-supplied text or identifiers are ever recorded.
+fn mobile_end_reason(side: Side, cause: Option<&str>) -> &'static str {
+    match (side, cause) {
+        (Side::Participant, Some("button")) => "participant reported Stop",
+        (Side::Technician, Some("button")) => "technician reported End",
+        (Side::Participant, Some("track-ended")) => "participant capture track ended",
+        (Side::Technician, Some("track-ended")) => "viewer observed remote track end",
+        (Side::Technician, Some("playback-stopped")) => "viewer playback stopped",
+        (Side::Participant, Some("pagehide")) => "participant page closed",
+        (Side::Technician, Some("pagehide")) => "viewer page closed",
+        (Side::Participant, Some("heartbeat-timeout")) => {
+            "participant reported missing server heartbeats"
+        }
+        (Side::Technician, Some("heartbeat-timeout")) => {
+            "viewer reported missing server heartbeats"
+        }
+        (Side::Participant, Some("ice-disconnected" | "ice-failed")) => {
+            "participant reported ICE loss"
+        }
+        (Side::Technician, Some("ice-disconnected" | "ice-failed")) => "viewer reported ICE loss",
+        (Side::Participant, Some("transport-lost" | "dtls-failed")) => {
+            "participant reported transport loss"
+        }
+        (Side::Technician, Some("transport-lost" | "dtls-failed")) => {
+            "viewer reported transport loss"
+        }
+        (Side::Participant, Some("deadline")) => "participant reached sharing deadline",
+        (Side::Technician, Some("deadline")) => "viewer reached sharing deadline",
+        (Side::Participant, _) => "participant client ended session",
+        (Side::Technician, _) => "viewer client ended session",
+        (Side::Helper, _) => "ended in the helper",
     }
 }
 
@@ -1885,6 +2087,7 @@ async fn on_message(
         );
     };
     match (side, msg) {
+        (_, In::Heartbeat) => {}
         (_, In::ScreenshotPermission { grant_id, allow }) => {
             screenshot::permission(state, id, side, conn_id, who, grant_id, allow).await?;
         }
@@ -2056,15 +2259,17 @@ async fn is_control(state: &Shared, id: Uuid) -> anyhow::Result<bool> {
 /// The browser's Allow. The session's capabilities and state are read under one row lock, so
 /// the choice between "media now" (view) and "the helper next" (control) cannot go stale.
 async fn browser_allow(state: &Shared, id: Uuid, who: &Who) -> anyhow::Result<bool> {
+    let approved = Instant::now();
     let mut tx = state.db.begin().await?;
-    let row: Option<(String, Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT state, organization_id, 'control_input' = ANY (capabilities)
+    let row: Option<(String, Option<Uuid>, bool, bool)> = sqlx::query_as(
+        "SELECT state, organization_id, 'control_input' = ANY (capabilities),
+                  EXISTS (SELECT 1 FROM support_events WHERE session_id = $1 AND kind = 'mobile_invited')
            FROM support_sessions WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((current, org, control)) = row else {
+    let Some((current, org, control, mobile)) = row else {
         return Ok(false);
     };
     if SupportState::parse(&current) != Some(SupportState::Authorizing) {
@@ -2109,6 +2314,15 @@ async fn browser_allow(state: &Shared, id: Uuid, who: &Who) -> anyhow::Result<bo
         state.support.open_relay(id);
     }
     state.support.publish(id, to);
+    if mobile {
+        mobile::start_deadline(state, id, approved);
+        for side in [Side::Technician, Side::Participant] {
+            if !mobile::heartbeat(state, id, side).await {
+                end_or_force(state, id, side, &Who::System, "missing mobile peer").await;
+                break;
+            }
+        }
+    }
     if control {
         state.support.send(
             id,
@@ -2224,7 +2438,9 @@ pub async fn helper_ws(
         Ok(Some(id)) => {
             let who = Who::Helper { ip };
             ws.max_message_size(MAX_SIGNAL_BYTES)
-                .on_upgrade(move |socket| run_socket(state, socket, id, Side::Helper, true, who))
+                .on_upgrade(move |socket| {
+                    run_socket(state, socket, id, Side::Helper, true, false, who)
+                })
         }
         Ok(None) => {
             let _ = Audit::anonymous("support", "helper", "support.helper.attach")
@@ -2309,7 +2525,15 @@ pub async fn helper_download(
 
 pub async fn sweep(state: &Shared) -> anyhow::Result<()> {
     use SupportState::*;
-    let rules: [(&str, f64, SupportState, SupportState, &str); 5] = [
+    let rules: [(&str, f64, SupportState, SupportState, &str); 6] = [
+        (
+            "state = 'connected' AND consented_at + make_interval(secs => $1) <= now()
+                AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')",
+            mobile::LIMIT as f64,
+            Connected,
+            Closed,
+            "phone sharing time limit reached",
+        ),
         (
             "state = 'awaiting_helper' AND awaiting_helper_at + make_interval(secs => $1) <= now()",
             AWAITING_HELPER_TIMEOUT_SECS,

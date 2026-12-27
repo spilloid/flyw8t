@@ -5,6 +5,7 @@ WORKDIR /src
 COPY . .
 # .cargo/config.toml defaults to the Windows MSVC target (for the agent); the server image
 # is Linux, so the target is explicit.
+ARG FLYWAT_BUILD_ID
 RUN cargo build --release --locked -p flyw8t-server --target x86_64-unknown-linux-gnu
 
 FROM debian:bookworm-slim

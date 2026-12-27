@@ -2,7 +2,7 @@
 
 On an enrolled Windows device, select **Run script** beside **Terminal**. You can also open **Scripts → Run on a device** and choose your target there. Pick an approved revision, enter its inputs and choose **Start run**. Follow the job for its outcome and output. **Schedule this revision** is available on eligible C0 and C1 revisions.
 
-To add a script, choose **Scripts → New script**, select PowerShell and choose **Create script**. Paste or load the file, set its parameters and risk class, then save the revision. Open that revision to download its approval request. A script trust administrator sets up the signing root and pins the agent before the first run.
+To add a script, choose **Scripts → New script**, select PowerShell and choose **Create script**. Paste or load the file, set its parameters and risk class, then save the revision. For C0 and C1, you can write, review, approve, run and schedule the script in the browser after your trust administrator has set up the signing root and pinned the agent.
 
 ## 1. The trust root (once per deployment)
 
@@ -16,7 +16,7 @@ flyw8t-sign keygen --out root.key
 
 Keep a second copy of `root.key`, and its passphrase, somewhere else. If every copy is lost, every agent has to be re-enrolled.
 
-In the console, go to **Administration → Script trust**. The page shows the relying-party id and origin of this console. To include a passkey of yours, download its signer entry from there.
+To approve C0 and C1 scripts in the browser, register a passkey under **Account**. Go to **Administration → Script trust** to download its signer entry and find the relying-party ID and origin for this console. Check the signer entry in the offline tool’s review before signing the list.
 
 ```text
 flyw8t-sign draft-genesis --key root.key --person "Your Name" --rp-id <rp id> --origin <origin> [--signer passkey-signer.json] --out draft.json
@@ -53,7 +53,9 @@ flyw8t-sign device add --name "dev box" --key-id sha256:…
 
 ## 3. Approve a revision
 
-On the revision's page, download the **approval request**. Review the script file itself, then:
+For C0 and C1, open the saved revision and review the full source, parameters, risk and scope. Confirm a passkey for sudo mode if prompted, then select **Approve with passkey** and verify yourself with a passkey whose signer entry allows this revision. The agent verifies that signature when it receives the run.
+
+For offline approval, expand **Approve with an offline signing key** and download the **approval request**. Review the script file on your signing workstation, then:
 
 ```text
 flyw8t-sign approve --key root.key --request approval-request.json --source reviewed.ps1 --out approval.json
@@ -111,7 +113,7 @@ The agent retries persisting the exact result after a transient journal-write fa
 
 ## Not built yet
 
-- Passkey signing in the browser, for approvals and run signatures. Use `flyw8t-sign`.
+- Browser approval for C2 and C3, and browser signing of individual run authorizations. Use `flyw8t-sign` for those.
 - Secure delivery of secret script parameters.
 - Linux and macOS runners. The agent runs PowerShell on Windows only.
 - Drafting list changes in the console. Edit the head into the next version and sign it with `flyw8t-sign sign-list`.

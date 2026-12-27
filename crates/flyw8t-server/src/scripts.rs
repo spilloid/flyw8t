@@ -785,9 +785,21 @@ pub async fn revision_page(
             risk_from: (prev.risk_class != r.risk_class).then(|| prev.risk_class.clone()),
         });
         let rev = crate::trust::revision_for(&state, id, number).await?;
-        let (_, approvals) = crate::trust::approvals(&state, &rev).await?;
-        let trusted = crate::trust::head(&state.db).await?.is_some();
-        html(flyw8t_web::script_revision_page(
+        let head = crate::trust::head(&state.db).await?;
+        let trusted = head.is_some();
+        let (rows, browser) = if let Some((_, head)) = head {
+            let (_, rows) = crate::trust::approvals_for(&state.db, &rev, &head.list).await?;
+            let browser =
+                crate::trust::browser_approval::options(&state, &p, &rev, &head.list).await?;
+            (rows, browser)
+        } else {
+            (Vec::new(), None)
+        };
+        let has_browser_approval = matches!(
+            &browser,
+            Some(flyw8t_web::model::BrowserApprovalStep::Ready(_))
+        );
+        let view = flyw8t_web::script_revision_page(
             &ctx(&p, flash(m.m.as_deref())),
             script_view(&s),
             revision_view(&r),
@@ -796,10 +808,16 @@ pub async fn revision_page(
             changes,
             flyw8t_web::model::ApprovalsView {
                 trusted,
-                rows: approvals,
+                rows,
+                browser,
             },
             can_edit(&p),
-        ))
+        );
+        if has_browser_approval {
+            Ok(crate::passkeys::ceremony_page(view))
+        } else {
+            html(view)
+        }
     })
     .await
 }

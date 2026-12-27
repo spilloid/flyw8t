@@ -8,6 +8,21 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const lines = text => text.replaceAll('\r\n', '\n');
 
+// Match flyw8t_protocol::console_instance::console_id. The hostname selects
+// the installation. The full origin, including the port, binds the enrollment.
+function consoleIdFor(origin) {
+  return createHash('sha256').update(new URL(origin).hostname).digest('hex').slice(0, 32);
+}
+
+function detectorFor(template, origin, organization, site, version) {
+  return '\uFEFF' + lines(template
+    .replaceAll('__SERVER_URL__', "'" + origin + "'")
+    .replaceAll('__ORGANIZATION_ID__', "'" + organization + "'")
+    .replaceAll('__SITE_ID__', "'" + site + "'")
+    .replaceAll('__CONSOLE_ID__', "'" + consoleIdFor(origin) + "'")
+    .replaceAll('__VERSION__', "'" + version + "'"));
+}
+
 export async function exerciseSignedTrial({ origin, binaries, shell, call, evaluate, waitFor, organization, site, otherSite }) {
   assert.equal(process.platform, 'win32');
   assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
@@ -24,6 +39,9 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
   await fs.writeFile(path.join(dir, 'SHA256SUMS'), hash + '  ' + name + '\n', { flag: 'wx' });
   const template = await fs.readFile('crates/flyw8t-server/src/enroll-windows.ps1', 'utf8');
   const expected = lines(template.replaceAll('__VERSION__', version).replaceAll('__SERVER_URL__', "'" + origin + "'"));
+  const consoleId = consoleIdFor(origin);
+  const namedService = 'flyw8t-agent-' + consoleId;
+  const namedFolder = 'flyw8t-console-' + consoleId;
 
   function powershell(stage, script, env = {}) {
     // The single-use token is supplied only through the child environment. Capture all child
@@ -78,11 +96,30 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
     return child.stdout.trim();
   }
 
+  // Manual enrollment currently uses the legacy location. Packaged installs
+  // use the named instance. Never stop or remove an ambiguous registration.
+  const services = `$matchesForTrial = @(Get-CimInstance Win32_Service -Filter "Name = 'flyw8t-agent' OR Name = '${namedService}'")`;
   powershell('Confirm clean hosted runner', [
-    "if (Get-Service flyw8t-agent -ErrorAction SilentlyContinue) { throw 'Existing service' }",
-    "if ((Test-Path (Join-Path $env:ProgramData 'flyw8t')) -or (Test-Path (Join-Path $env:ProgramFiles 'flyw8t'))) { throw 'Existing installation' }",
+    services,
+    "if ($matchesForTrial.Count) { throw 'Existing service' }",
+    `foreach ($folder in @('flyw8t', '${namedFolder}')) {`,
+    "  if ((Test-Path (Join-Path $env:ProgramData $folder)) -or (Test-Path (Join-Path $env:ProgramFiles $folder))) { throw 'Existing installation' }",
+    "}",
     "if ($env:FLYW8T_AGENT_STATE_DIR -or $env:FLYW8T_ENROLL_TOKEN) { throw 'Existing agent configuration' }"
   ].join('\n'));
+
+  const identify = [
+    services,
+    "if ($matchesForTrial.Count -gt 1) { throw 'Ambiguous trial registration' }",
+    "if ($matchesForTrial.Count -eq 1) {",
+    "  $svc = $matchesForTrial[0]",
+    `  $folder = if ($svc.Name -eq '${namedService}') { '${namedFolder}' } else { 'flyw8t' }`,
+    '  $installed = Join-Path $env:ProgramFiles "$folder\\flyw8t-agent.exe"',
+    '  $state = Join-Path $env:ProgramData "$folder\\agent"',
+    '  if (!$svc.PathName.StartsWith((\'"\' + $installed + \'" \'), [StringComparison]::OrdinalIgnoreCase)) { throw \'Unexpected service executable\' }',
+    "  if ((Get-FileHash -LiteralPath $installed).Hash -ine '" + hash + "') { throw 'Different service binary' }",
+    "}"
+  ];
 
   await call('Page.navigate', { url: origin + '/devices' });
   const organizationPath = '/organizations/' + organization;
@@ -92,9 +129,11 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
   const form = '#windows-enrollment-form';
   await waitFor(() => evaluate('!!document.querySelector(' + JSON.stringify(form) + ')'), 'Organization enrollment form missing');
   await evaluate('(() => { const f=document.querySelector(' + JSON.stringify(form) + ');' +
-    'if (new URL(f.action).origin!==location.origin || f.method!=="post" || f.elements.max_uses.value!=="1") throw Error();' +
+    'if (f.action!==' + JSON.stringify(origin + organizationPath + '/enrollment-tokens') +
+    ' || f.method!=="post" || !f.elements.csrf?.value || f.elements.max_uses.value!=="1") throw Error();' +
     'f.elements.site.value=' + JSON.stringify(site) + '; if (!f.elements.site.value) throw Error();' +
-    'f.requestSubmit(); return true; })()');
+    'const b=f.querySelector(\'button[type="submit"]:not([name])\');' +
+    'if (b?.textContent.trim()!=="Create manual token") throw Error(); f.requestSubmit(b); return true; })()');
   await waitFor(() => evaluate('!!document.querySelector("#enrollment-commands")'), 'Enrollment setup commands missing');
   const text = await evaluate('document.querySelector("#enrollment-commands").value');
   assert.ok(typeof text === 'string' && lines(text) === expected, 'Displayed commands differ from the reviewed local template');
@@ -113,6 +152,8 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
   // into process memory separately, just as the person supplies it at the secure prompt.
   await call('Browser.grantPermissions', { origin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   await call('Page.bringToFront');
+  await evaluate('document.querySelector("#copy-commands").closest("details").open=true');
+  await waitFor(() => evaluate('!!document.querySelector("#copy-commands")?.getClientRects().length'), 'Copy setup commands control missing');
   await call('Runtime.evaluate', { expression: 'document.querySelector("#copy-commands").click()', userGesture: true });
   await waitFor(() => evaluate('document.querySelector("#commands-status")?.textContent === "Setup commands copied."'), 'Copy setup commands failed');
   const clipboard = await call('Runtime.evaluate', {
@@ -150,18 +191,28 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
       powershell('Run reviewed enrollment commands', [...prompt, copied, finish].join('\n'), input);
     }
 
-    assert.equal(powershell('Read service status', '(Get-Service flyw8t-agent).Status.ToString()'), 'Running');
-    const status = execFileSync(agent, ['status'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-    const id = /^device id:\s+([0-9a-f-]{36})\s*$/mi.exec(status)?.[1];
-    assert.ok(id, 'Installed agent must report its enrolled device ID');
+    const service = powershell('Identify running trial service', [...identify,
+      "if ($matchesForTrial.Count -ne 1 -or $svc.State -ne 'Running') { throw 'Missing trial service' }",
+      '$svc.Name'
+    ].join('\n'));
+    assert.ok(service === 'flyw8t-agent' || service === namedService);
+    const status = JSON.parse(execFileSync(agent, ['--console', origin, 'status', '--json'], {
+      encoding: 'utf8', windowsHide: true, timeout: 15000
+    }));
+    const id = status.device_id;
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.equal(status.server_url, origin);
+    assert.equal(status.agent_version, version);
+    assert.deepEqual(status.enrollment_scope, { organization_id: organization, site_id: site });
     // This server-rendered page disallows fetch in its CSP. Use normal browser navigation
     // for each fresh observation and read only the row for the identity reported by the agent.
     const selector = JSON.stringify('a[href="/devices/' + id + '"]');
+    const rowLink = JSON.stringify('td[data-label="Device"] a[href="/devices/' + id + '"]');
     let live = false;
     for (let attempt = 0; attempt < 20; attempt++) {
       await call('Page.navigate', { url: origin + '/devices' });
       await waitFor(() => evaluate('location.pathname === "/devices" && document.readyState === "complete"'), 'Devices page missing');
-      live = await evaluate('document.querySelector(' + selector + ')?.closest("tr")?.textContent.includes("Connected · live") === true');
+      live = await evaluate('document.querySelector(' + rowLink + ')?.closest("tr")?.querySelector(\'td[data-label="Connection"] .badge\')?.textContent === "Connected · live"');
       if (live) break;
       await delay(1500);
     }
@@ -169,7 +220,7 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
     const deviceUrl = origin + '/devices/' + id;
     const checkUrl = deviceUrl + '/physical-console/check';
     const checkForm = JSON.stringify('form[method="post"][action="/devices/' + id + '/physical-console/check"]');
-    await evaluate('document.querySelector(' + selector + ').click()');
+    await evaluate('document.querySelector(' + rowLink + ').click()');
     await waitFor(() => evaluate('location.href === ' + JSON.stringify(deviceUrl) +
       ' && document.readyState === "complete"'), 'Enrolled device page missing');
     await evaluate('(() => { const f = document.querySelector(' + checkForm + ');' +
@@ -216,29 +267,26 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
         'const f=b.form; if (f?.id!=="windows-enrollment-form" || f.action!==' +
         JSON.stringify(origin + organizationPath + '/enrollment-tokens') + ' || !f.elements.csrf?.value) throw Error();' +
         'f.elements.site.value=' + JSON.stringify(selectedSite) + '; if (!f.elements.site.value) throw Error();' +
-        'f.requestSubmit(b); return true; })()');
+        'b.closest("details").open=true; f.requestSubmit(b); return true; })()');
       await waitFor(async () => {
         try { await fs.access(detectorPath); return true; }
         catch (error) { if (error.code === 'ENOENT') return false; throw error; }
       }, 'Browser did not save the Intune detection script');
-      const expectedDetector = '\uFEFF' + lines(detectorTemplate
-        .replaceAll('__SERVER_URL__', "'" + origin + "'")
-        .replaceAll('__ORGANIZATION_ID__', "'" + organization + "'")
-        .replaceAll('__SITE_ID__', "'" + selectedSite + "'")
-        .replaceAll('__VERSION__', "'" + version + "'"));
+      const expectedDetector = detectorFor(detectorTemplate, origin, organization, selectedSite, version);
       assert.ok(lines(await fs.readFile(detectorPath, 'utf8')) === expectedDetector,
         'Downloaded detector differs from the reviewed site-specific template');
       assertDetection(selectedSite, expectedExit);
     }
     console.log('Verified the generated Intune detector against the installed signed agent for the matching and wrong site.');
 
-    const state = powershell('Locate the trial agent state directory',
-      "Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'flyw8t\\agent'");
+    const state = powershell('Locate the trial agent state directory', [...identify,
+      `if ($svc.Name -ne '${service}') { throw 'Trial registration changed' }`, '$state'
+    ].join('\n'));
     const configPath = path.join(state, 'agent.json');
     const keyPath = path.join(state, 'device.key');
     powershell('Stop the enrolled trial service', [
-      'Stop-Service flyw8t-agent',
-      "(Get-Service flyw8t-agent).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))"
+      `Stop-Service -Name '${service}'`,
+      `(Get-Service -Name '${service}').WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))`
     ].join('\n'));
     const legacy = JSON.parse(await fs.readFile(configPath, 'utf8'));
     assert.equal(legacy.device_id, id);
@@ -247,7 +295,7 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
     delete legacy.enrollment_scope;
     await fs.writeFile(configPath, JSON.stringify(legacy));
     assertDetection(site, 1);
-    powershell('Restart the enrolled trial service', 'Start-Service flyw8t-agent');
+    powershell('Restart the enrolled trial service', `Start-Service -Name '${service}'`);
     await waitFor(async () => {
       const current = JSON.parse(await fs.readFile(configPath, 'utf8'));
       return current.enrollment_scope?.organization_id === organization && current.enrollment_scope?.site_id === site;
@@ -263,15 +311,12 @@ export async function exerciseSignedTrial({ origin, binaries, shell, call, evalu
     // The preflight required an empty service, program and state location. Check the registered
     // executable and its digest again before uninstalling the service created by this trial.
     powershell('Remove only the trial service', [
-      '$svc = Get-CimInstance Win32_Service -Filter "Name = \'flyw8t-agent\'"',
-      'if ($svc) {',
-      "  $installed = Join-Path $env:ProgramFiles 'flyw8t\\flyw8t-agent.exe'",
-      '  if (!$svc.PathName.StartsWith((\'"\' + $installed + \'" \'), [StringComparison]::OrdinalIgnoreCase)) { throw \'Unexpected service executable\' }',
-      "  if ((Get-FileHash -LiteralPath $installed).Hash -ine '" + hash + "') { throw 'Different service binary' }",
-      '  & $installed service uninstall',
+      ...identify,
+      'if ($matchesForTrial.Count -eq 1) {',
+      '  & $installed --state-dir $state service uninstall',
       "  if ($LASTEXITCODE -ne 0) { throw 'Service removal failed' }",
-      "  for ($i=0; $i -lt 20 -and (Get-Service flyw8t-agent -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }",
-      "  if (Get-Service flyw8t-agent -ErrorAction SilentlyContinue) { throw 'Service still exists' }",
+      "  for ($i=0; $i -lt 20 -and (Get-Service -Name $svc.Name -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }",
+      "  if (Get-Service -Name $svc.Name -ErrorAction SilentlyContinue) { throw 'Service still exists' }",
       '}'
     ].join('\n'));
   }

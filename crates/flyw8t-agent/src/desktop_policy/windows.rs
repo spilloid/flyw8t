@@ -1,7 +1,6 @@
 use super::LocalOptIn;
-use crate::config::{default_state_dir, is_default_state_dir};
-use crate::winsec::{check_private_dir, check_private_file, publish_private_file_once};
-use crate::AgentConfig;
+use crate::service_instance::ServiceInstance;
+use crate::winsec::{check_private_file, publish_private_file_once};
 use anyhow::{ensure, Context, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
@@ -43,15 +42,9 @@ impl Enrollment {
 }
 
 fn protected_enrollment(state_dir: &Path) -> Result<(PathBuf, Enrollment)> {
-    ensure!(
-        is_default_state_dir(state_dir)?,
-        "desktop policy requires the default Windows agent state folder"
-    );
-    let state = default_state_dir()?;
-    check_private_dir(state.parent().context("missing state folder parent")?)?;
-    check_private_dir(&state)?;
-    check_private_file(&state.join("agent.json"))?;
-    let cfg = AgentConfig::load(&state)?;
+    let instance = ServiceInstance::from_state_dir(state_dir)?;
+    let cfg = instance.load_enrollment()?;
+    let state = instance.state_dir()?;
     let enrollment = Enrollment {
         organization_id: cfg
             .enrollment_scope
@@ -72,19 +65,35 @@ pub(crate) fn desktop_authority(state: &Path, org: Uuid, device: Uuid) -> super:
             enrollment.organization_id == org && enrollment.device_id == device,
             "enrollment changed"
         );
-        let path = dir.join("desktop-grant-v1.json");
-        if !checked_marker(&path)? {
-            return Ok(DesktopAuthority::LegacySignedIn);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
-        let mut bytes = Vec::new();
-        file.take(1025).read_to_end(&mut bytes)?;
-        DesktopAuthority::from_record(&bytes, org, device)
+        read_pin_at(&dir, org, device)
     };
     read().unwrap_or(DesktopAuthority::Unavailable)
+}
+
+fn read_pin_at(dir: &Path, org: Uuid, device: Uuid) -> Result<super::DesktopAuthority> {
+    use super::DesktopAuthority;
+    let path = dir.join("desktop-grant-v1.json");
+    if !checked_marker(&path)? {
+        return Ok(DesktopAuthority::LegacySignedIn);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.take(1025).read_to_end(&mut bytes)?;
+    DesktopAuthority::from_record(&bytes, org, device)
+}
+
+pub fn desktop_signing_status(state: &Path) -> Result<Option<String>> {
+    let (_, enrollment) = protected_enrollment(state)?;
+    match desktop_authority(state, enrollment.organization_id, enrollment.device_id) {
+        super::DesktopAuthority::Pinned(key) => {
+            Ok(Some(flyw8t_protocol::desktop::signer_capability(&key)))
+        }
+        super::DesktopAuthority::LegacySignedIn => Ok(None),
+        super::DesktopAuthority::Unavailable => anyhow::bail!("desktop signing key unavailable"),
+    }
 }
 
 fn checked_marker(path: &Path) -> Result<bool> {
@@ -180,6 +189,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an elevated Windows x64 test account and NTFS"]
+    fn private_pin_is_enrollment_bound_and_never_enables_consent() {
+        use crate::winsec::{create_dir, Created, PRIVATE};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("private");
+        assert_eq!(create_dir(&state, PRIVATE).unwrap(), Created::New);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32])
+            .verifying_key()
+            .to_bytes();
+        let path = state.join("desktop-grant-v1.json");
+        let e = enrollment();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "organization_id": e.organization_id,
+            "device_id": e.device_id,
+            "public_key": STANDARD.encode(key),
+        }))
+        .unwrap();
+        assert!(publish_private_file_once(&path, &bytes).unwrap());
+        check_private_file(&path).unwrap();
+        assert!(
+            read_pin_at(&state, e.organization_id, e.device_id).unwrap()
+                == super::super::DesktopAuthority::Pinned(key)
+        );
+        assert!(read_pin_at(&state, e.organization_id, Uuid::new_v4()).is_err());
+        assert!(read_pin_at(&state, Uuid::new_v4(), e.device_id).is_err());
+        fs::write(&path, b"invalid").unwrap();
+        assert!(read_pin_at(&state, e.organization_id, e.device_id).is_err());
+        assert_eq!(read_at(&state, e).unwrap(), LocalOptIn::Disabled);
+    }
+
+    #[test]
     fn enrollment_and_generation_are_validated_in_the_record() {
         let enrolled = enrollment();
         let generation = Uuid::from_u128(3);
@@ -203,7 +244,7 @@ mod tests {
     #[test]
     #[ignore = "requires an elevated Windows x64 test account and NTFS"]
     fn opt_in_is_private_enrollment_scoped_persistent_and_revocable() {
-        use crate::winsec::{create_dir, Created, PRIVATE};
+        use crate::winsec::{check_private_dir, create_dir, Created, PRIVATE};
 
         let temp = tempfile::tempdir().unwrap();
         let state = temp.path().join("private");
@@ -223,8 +264,12 @@ mod tests {
             ..enrolled
         };
         assert_eq!(read_at(&state, other).unwrap(), LocalOptIn::Disabled);
+        configure_at(&state, other, true).unwrap();
+        let other_opt_in = read_at(&state, other).unwrap();
+        assert!(other_opt_in.is_enabled());
         configure_at(&state, enrolled, false).unwrap();
         assert_eq!(read_at(&state, enrolled).unwrap(), LocalOptIn::Disabled);
+        assert_eq!(read_at(&state, other).unwrap(), other_opt_in);
         configure_at(&state, enrolled, true).unwrap();
         assert_ne!(read_at(&state, enrolled).unwrap(), original);
 

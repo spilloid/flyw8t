@@ -27,17 +27,15 @@ For a private CA, give agents the CA certificate at enrollment (`--ca-cert ca.pe
 
 ### Attended screen sharing across networks
 
-HTTPS and the tunnel carry the support page and WebSocket signaling. The browsers
-make a separate WebRTC media connection. To use a relay, run a TURN service
-reachable by both browsers and set `FLYW8T_ICE_SERVERS` in `deploy/compose/.env`.
-An example with STUN, TURN over UDP, and TURN over TLS appears in
-[`.env.example`](../deploy/compose/.env.example). Configure the relay to listen on
-the protocols and ports you advertise. Recreate the server after changing the value.
+HTTPS carries the support page and signaling. Screens travel over a separate
+WebRTC connection. For different networks, follow [the TURN installation and
+validation guide](turn.md). The server can issue temporary credentials using
+self-hosted coturn or Cloudflare Realtime. Normal ICE prefers direct media
+and can use the relay when a direct path is unavailable.
 
-Both participants receive the configured ICE URLs and relay client credentials.
-Use credentials intended for relay clients. Keep the TURN shared secret that
-mints client credentials on the issuing service. This setting supplies one
-static list to participants, so expiring client credentials require rotation.
+The legacy static list in [the Compose example](../deploy/compose/.env.example)
+is sent to clients. Keep signing secrets and provider tokens out of it.
+Use STUN-only entries or an empty list with a dynamic provider.
 
 ### The published image
 
@@ -65,8 +63,10 @@ Everything else is the console and may sit behind the proxy. Keep `/metrics` off
 |---|---|---|---|
 | `FLYW8T_DATABASE_URL` (or `DATABASE_URL`) | yes | — | PostgreSQL URL |
 | `FLYW8T_PUBLIC_URL` | yes | — | URL technicians and agents use; `https://` unless loopback. Use a **host name**, not an IP address (`http://localhost:8080` locally): browsers refuse passkeys for an IP address, and sudo mode (field definitions, users, API tokens) needs one. It must also be the address people actually open, since passkeys are bound to it |
+| `FLYW8T_ENVIRONMENT` | no | (none) | Set to `alpha` to show an ALPHA marker at sign-in and in the console header |
 | `FLYW8T_BIND` | no | `127.0.0.1:8080` (image: `0.0.0.0:8080`) | listen address |
-| `FLYW8T_ICE_SERVERS` | no | `[]` | JSON array of STUN/TURN servers sent to the browsers for attended screen sharing. An empty array uses local ICE candidates. |
+| `FLYW8T_ICE_SERVERS` | no | `[]` | JSON array of STUN/TURN servers sent to the browsers for attended screen sharing. With a provider, use STUN-only entries or an empty list. |
+| `FLYW8T_TURN_PROVIDER` | no | `none` | `coturn` or `cloudflare` for temporary relay credentials. See [provider variables](turn.md). |
 | `FLYW8T_TLS_CERT`, `FLYW8T_TLS_KEY` | together | — | PEM chain and key for native TLS |
 | `FLYW8T_BOOTSTRAP_ADMIN_EMAIL`, `…_PASSWORD` | together | — | first administrator, created only while no users exist; password ≥ 12 characters |
 | `FLYW8T_REQUIRE_MFA` | no | `true` | every console user sets up two-step verification (TOTP) before reaching the console; `false` makes it optional per user |
@@ -101,7 +101,9 @@ Run the downloaded package from a process that already has Windows administrator
 Flyw8t-Setup-x64.exe --quiet
 ```
 
-`/quiet` is equivalent. Setup enrolls the device, copies the original agent executable to Program Files, and starts the `flyw8t-agent` service. Quiet setup runs without dialogs, an elevation prompt, or a restart. It writes status to stdout and errors to stderr and waits for Windows to report that the service is running. Confirm check-in in the console. Retrying with the same package preserves the existing device identity and site. Setup can resume a stopped or missing service without consuming another enrollment use.
+`/quiet` is equivalent. Setup enrolls the device, copies the original agent executable to Program Files, and starts the console's Windows service. Quiet setup runs without dialogs, an elevation prompt, or a restart. It writes status to stdout and errors to stderr and waits for Windows to report that the service is running. Confirm check-in in the console. Retrying with the same package preserves the existing device identity and site. Setup can resume a stopped or missing service without consuming another enrollment use.
+
+Installers from distinct console hostnames can run side by side on one PC. A new installation uses `flyw8t-agent-<id>` in Windows Services and `flyw8t-console-<id>` under Program Files and ProgramData. Each installation has its own device identity, journal, local policy, and update files. Setup reuses a valid legacy `flyw8t-agent` enrollment for its original console. A managed installation already bound to that hostname rejects a package with a different port or base path. Both services run as LocalSystem and share access to the Windows host, so enroll only in consoles you trust to administer that PC.
 
 If quiet setup finds a running service already enrolled with the same console, it returns success with the installed executable still in place. Apply the signed agent upgrade to an existing installation before relying on the new bundle's minimum version. On the upgraded agent's first authenticated check-in with a 0.3.0 or newer console, the console can supply the scope of the original enrollment token. Verify the recovered scope with `flyw8t-agent status --json`, then confirm the result in Intune. If the console no longer has that token record, the scope stays unknown and Intune leaves the device undetected.
 
@@ -112,7 +114,7 @@ If quiet setup finds a running service already enrolled with the same console, i
 | `87` | The executable is missing a usable enrollment package. |
 | `740` | Setup needs a process that already has administrator rights. |
 
-- For **Intune**, select the site, validity, and device count, then choose **Download Intune bundle**. Extract the ZIP, upload **Flyw8t-Setup-x64.intunewin** as a Windows app (Win32), and use the commands and settings in **README.txt**. Use the included **Detect-Flyw8t.ps1** as the custom detection rule and run it in the 64-bit context. The script verifies the standard LocalSystem service registration, timestamped agent signature, minimum version, and the enrollment scope selected for the package. It can detect a stopped service with a valid local installation. Uninstall removes the service and retains the endpoint identity for recovery. Treat the bundle as an enrollment credential. Download a fresh bundle when enrolling new devices after the token expires or runs out of uses. [Microsoft Intune Win32 apps](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
+- For **Intune**, select the site, validity, and device count, then choose **Download Intune bundle**. Extract the ZIP, upload **Flyw8t-Setup-x64.intunewin** as a Windows app (Win32), and use the commands and settings in **README.txt**. Use the included **Detect-Flyw8t.ps1** as the custom detection rule and run it in the 64-bit context. The script verifies the console's LocalSystem service registration, timestamped agent signature, minimum version, and the enrollment scope selected for the package. It can detect a stopped service with a valid local installation. The bundle's uninstall command unregisters the service for its console and retains that endpoint identity for recovery. Treat the bundle as an enrollment credential. Download a fresh bundle when enrolling new devices after the token expires or runs out of uses. [Microsoft Intune Win32 apps](https://learn.microsoft.com/en-us/intune/app-management/deployment/add-win32)
 - For **Group Policy**, run the EXE and its quiet argument from a computer startup script with access to the package. Capture its exit code in the deployment log.
 
 The site-specific download is an unsigned package containing the original signed agent and the enrollment credential. Use the copy issued by your console. If endpoint policy requires a signed installer, use the signed agent with the separate enrollment commands below.
@@ -147,13 +149,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Service installation failed.' }
 
 `service install` copies the agent to `flyw8t\flyw8t-agent.exe` under Program Files, and the service runs that copy, never the file you ran. A download folder is usually writable by other accounts, and whatever sits there would run as SYSTEM. The program folder is created owned by Administrators: everyone may read and run it, and only SYSTEM and Administrators may change it. An existing program folder must already be like that and hold nothing but the agent. Install also refuses if the service is already installed, or if the state folders are not as `enroll` made them. Both locations come from Windows itself, not from `%ProgramFiles%` or `%ProgramData%`.
 
-The service uses only the default state folder. `--state-dir` is for running the agent in the foreground (`flyw8t-agent run`); such a folder is left with its usual permissions, so its key is not protected.
+The service uses a protected managed state folder. To target a named installation for local status or maintenance, pass `--console <URL>` or its exact `--state-dir` from Windows Services. Arbitrary state paths are for running in the foreground (`flyw8t-agent run`) and keep their existing permissions.
 
 The agent never loads `VCRUNTIME140.dll` (the VC runtime is linked in), and it loads its other DLLs from System32 only, so a DLL planted next to it in a download folder is ignored. Until release binaries are signed and `install` checks its own signature, run `install` from a folder only administrators can write to, such as the one the release was unpacked into as Administrator: nothing yet proves that the file being copied is the one Windows started.
 
 The service's log is `logs\agent.log` in the state folder; it grows to 10 MiB, then rotates to `agent.log.1`. If the log cannot be opened, the service says so in the Application event log (source `flyw8t-agent`) and runs without one. A crash shows in the System event log (Service Control Manager, event 7031), and Windows restarts the service after 10 s, then 60 s (checked: a killed agent was back and connected within about 12 s). Restarting after the service stops itself with an error (a revoked credential, say) is configured too, but Windows applies that setting only from its next restart, and it has not been tested.
 
-To upgrade: `flyw8t-agent service uninstall`, then `service install` from the new file. To remove: `flyw8t-agent service uninstall`, delete `%ProgramFiles%\flyw8t` and `%ProgramData%\flyw8t`, then retire the device in the console.
+For a legacy service, use `flyw8t-agent service uninstall` and then `service install` from the new file to replace the service while keeping enrollment. To remove an installation, use its scoped `service uninstall` or run its console's setup package with `--uninstall`. The endpoint identity is kept on disk for recovery. For permanent removal, verify the selected installation's Program Files and ProgramData folders, remove only those folders, and retire its device in the matching console.
 
 > Run for real on Windows 11 (2026-11-07, dev-process row 36): install, refusals, uninstall, restart after a kill, owners and permissions, the log, and a DLL-planting test. A reboot was not checked.
 

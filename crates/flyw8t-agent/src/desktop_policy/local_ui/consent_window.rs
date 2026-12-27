@@ -1,5 +1,6 @@
 use super::{Observation, Offer};
-use crate::terminal::windows_identity::{require_unlocked_console, Identity};
+use crate::desktop_media::DesktopPermit;
+use crate::terminal::windows_identity::require_unlocked_console;
 use anyhow::{ensure, Result};
 use flyw8t_protocol::desktop::{Capability, ConsentMode};
 use std::cell::Cell;
@@ -36,7 +37,7 @@ const WINDOW_EX_STYLE: u32 = WS_EX_TOPMOST;
 const PROMPT_LIFETIME: Duration = Duration::from_secs(55);
 
 struct Window {
-    session: u32,
+    desktop: DesktopPermit,
     events: mpsc::Sender<Observation>,
     connected: Cell<bool>,
     prompted: Cell<Option<Instant>>,
@@ -49,13 +50,10 @@ struct Window {
 
 pub(super) fn show(
     offer: Offer,
-    identity: Identity,
+    desktop: DesktopPermit,
     events: mpsc::Sender<Observation>,
 ) -> Result<()> {
-    ensure!(
-        ordinary_desktop(identity.session),
-        "the Windows desktop is unavailable"
-    );
+    desktop.check()?;
     let requested_by = offer.technician.replace('&', "&&");
     let capability = match offer.capability {
         Capability::ViewScreen => "view your screen",
@@ -73,7 +71,7 @@ pub(super) fn show(
         connected_text.clone()
     };
     let state = Window {
-        session: identity.session,
+        desktop,
         events,
         connected: Cell::new(false),
         prompted: Cell::new(None),
@@ -364,10 +362,7 @@ unsafe fn button(
 }
 
 unsafe fn show_stop(window: HWND, state: &Window) -> Result<()> {
-    ensure!(
-        ordinary_desktop(state.session),
-        "the Windows desktop changed"
-    );
+    state.desktop.check()?;
     // SAFETY: the controls belong to the specified window, and text is NUL-terminated.
     unsafe {
         ensure!(
@@ -391,6 +386,26 @@ unsafe fn show_stop(window: HWND, state: &Window) -> Result<()> {
     Ok(())
 }
 
+// DestroyWindow dispatches nested teardown messages synchronously. A latched
+// transition must not turn those messages into a second destroy request.
+fn transition_check(message: u32, wparam: WPARAM) -> bool {
+    message == WM_WTSSESSION_CHANGE || (message == WM_TIMER && wparam == DESKTOP_CHECK)
+}
+
+#[test]
+fn a_latched_transition_cannot_reenter_window_destruction() {
+    assert!(transition_check(WM_WTSSESSION_CHANGE, 0));
+    assert!(transition_check(WM_TIMER, DESKTOP_CHECK));
+    for message in [
+        WM_WINDOWPOSCHANGING,
+        WM_SHOWWINDOW,
+        WM_DESTROY,
+        WM_NCDESTROY,
+    ] {
+        assert!(!transition_check(message, DESKTOP_CHECK));
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -404,34 +419,29 @@ unsafe extern "system" fn window_proc(
             let create = &*(lparam as *const CREATESTRUCTW);
             SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
         }
+        let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Window;
         if message == WM_DESTROY {
+            if let Some(state) = state.as_ref() {
+                state.desktop.stop();
+            }
             KillTimer(window, DESKTOP_CHECK);
             WTSUnRegisterSessionNotification(window);
             PostQuitMessage(0);
             return 0;
         }
-        let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Window;
         if let Some(state) = state.as_ref() {
-            if message == WM_TIMER
-                && wparam == DESKTOP_CHECK
-                && state.connected.get()
-                && (!notice_visible(window, state) || IsWindowVisible(state.stop.get()) == 0)
-            {
-                DestroyWindow(window);
-                return 0;
+            if message == WM_WTSSESSION_CHANGE {
+                state.desktop.mark_changed();
             }
-            let desktop_changed = (message == WM_WTSSESSION_CHANGE
-                && matches!(
-                    wparam as u32,
-                    WTS_CONSOLE_DISCONNECT
-                        | WTS_REMOTE_DISCONNECT
-                        | WTS_SESSION_LOGOFF
-                        | WTS_SESSION_LOCK
-                        | WTS_SESSION_TERMINATE
-                ))
-                || (message == WM_TIMER
-                    && wparam == DESKTOP_CHECK
-                    && !ordinary_desktop(state.session));
+            if message == WM_TIMER && wparam == DESKTOP_CHECK {
+                let _ = state.desktop.check();
+                if state.connected.get()
+                    && (!notice_visible(window, state) || IsWindowVisible(state.stop.get()) == 0)
+                {
+                    DestroyWindow(window);
+                    return 0;
+                }
+            }
             let command = if message == WM_COMMAND && (wparam >> 16) == BN_CLICKED as usize {
                 wparam & 0xffff
             } else {
@@ -453,7 +463,7 @@ unsafe extern "system" fn window_proc(
                 DestroyWindow(window);
                 return 0;
             }
-            let close = if desktop_changed {
+            let close = if transition_check(message, wparam) && state.desktop.changed() {
                 Some(Observation::DesktopChanged)
             } else if message == WM_TIMER
                 && wparam == DESKTOP_CHECK
@@ -467,7 +477,7 @@ unsafe extern "system" fn window_proc(
             } else if command == DENY && prompt.is_some() && lparam as HWND == state.deny.get() {
                 // Recheck the active input desktop at the click, including
                 // a UAC switch between timer ticks.
-                if ordinary_desktop(state.session) {
+                if state.desktop.check().is_ok() {
                     Some(Observation::Declined)
                 } else {
                     Some(Observation::DesktopChanged)
@@ -476,12 +486,15 @@ unsafe extern "system" fn window_proc(
                 None
             };
             if let Some(reason) = close {
+                if reason == Observation::Stopped {
+                    state.desktop.stop_locally();
+                }
                 let _ = state.events.try_send(reason);
                 DestroyWindow(window);
                 return 0;
             }
             if command == ALLOW && prompt.is_some() && lparam as HWND == state.allow.get() {
-                if !ordinary_desktop(state.session) || show_stop(window, state).is_err() {
+                if show_stop(window, state).is_err() {
                     DestroyWindow(window);
                 }
                 return 0;

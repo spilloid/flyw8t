@@ -56,29 +56,51 @@ fn valid_identification(line: &[u8]) -> bool {
 
 #[cfg(windows)]
 mod policy {
-    use crate::config::{default_state_dir, is_default_state_dir};
-    use crate::winsec::{check_private_dir, check_private_file, create_dir, Created, PRIVATE};
+    use crate::service_instance::ServiceInstance;
+    use crate::winsec::{
+        check_private_dir, check_private_file, create_dir, publish_private_file_once, Created,
+        PRIVATE,
+    };
     use anyhow::{ensure, Context, Result};
     use flyw8t_protocol::messages::BackgroundTerminalPolicy;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
     fn protected_state(state_dir: &Path) -> Result<PathBuf> {
-        ensure!(
-            is_default_state_dir(state_dir)?,
-            "background terminal policy requires the default Windows agent state folder"
-        );
-        let state = default_state_dir()?;
-        check_private_dir(state.parent().context("missing state folder parent")?)?;
-        check_private_dir(&state)?;
-        Ok(state)
+        let instance = ServiceInstance::from_state_dir(state_dir)?;
+        instance.check_state_dirs()?;
+        instance.state_dir()
     }
 
-    fn marker(state: &Path, device: Uuid) -> PathBuf {
-        state.join(format!("background-terminal.{device}.enabled"))
+    struct Markers {
+        old_allow: PathBuf,
+        deny: PathBuf,
+        lock: PathBuf,
     }
 
-    fn enabled(marker: &Path) -> Result<bool> {
+    impl Markers {
+        fn new(state: &Path, device: Uuid) -> Self {
+            Self {
+                old_allow: state.join(format!("background-terminal.{device}.enabled")),
+                deny: state.join(format!("background-terminal.{device}.disabled")),
+                lock: state.join(format!("background-terminal.{device}.lock")),
+            }
+        }
+
+        fn enabled(&self) -> Result<bool> {
+            if present(&self.deny)? {
+                return Ok(false);
+            }
+            // Validate any legacy marker and preserve fail-closed handling of bad state.
+            present(&self.old_allow)?;
+            Ok(true)
+        }
+    }
+
+    fn present(marker: &Path) -> Result<bool> {
         match std::fs::symlink_metadata(marker) {
             Ok(_) => {
                 check_private_dir(marker)?;
@@ -90,7 +112,7 @@ mod policy {
     }
 
     pub fn read(state_dir: &Path, device: Uuid) -> BackgroundTerminalPolicy {
-        match protected_state(state_dir).and_then(|state| enabled(&marker(&state, device))) {
+        match protected_state(state_dir).and_then(|state| Markers::new(&state, device).enabled()) {
             Ok(true) => BackgroundTerminalPolicy::Enabled,
             Ok(false) => BackgroundTerminalPolicy::Disabled,
             Err(error) => {
@@ -100,30 +122,58 @@ mod policy {
         }
     }
 
-    fn enrolled_marker(state_dir: &Path) -> Result<PathBuf> {
-        let state = protected_state(state_dir)?;
-        check_private_file(&state.join("agent.json"))?;
-        let device = crate::AgentConfig::load(&state)?
+    fn enrolled_markers(state_dir: &Path) -> Result<Markers> {
+        let instance = ServiceInstance::from_state_dir(state_dir)?;
+        let device = instance
+            .load_enrollment()?
             .device_id
             .context("the agent is not enrolled")?;
-        Ok(marker(&state, device))
+        Ok(Markers::new(&instance.state_dir()?, device))
     }
 
     pub fn status(state_dir: &Path) -> Result<bool> {
-        enabled(&enrolled_marker(state_dir)?)
+        enrolled_markers(state_dir)?.enabled()
     }
 
     pub fn configure(state_dir: &Path, allow: bool) -> Result<()> {
-        let path = enrolled_marker(state_dir)?;
-        if allow {
-            ensure!(
-                create_dir(&path, PRIVATE)? != Created::NotElevated,
-                "run the command as Administrator"
-            );
-            check_private_dir(&path)?;
-        } else if enabled(&path)? {
-            std::fs::remove_dir(&path).with_context(|| format!("removing {}", path.display()))?;
+        let markers = enrolled_markers(state_dir)?;
+        if !markers.lock.try_exists()? {
+            publish_private_file_once(&markers.lock, b"")?;
         }
+        check_private_file(&markers.lock)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&markers.lock)?;
+        lock.try_lock()
+            .context("another terminal policy change is in progress")?;
+
+        let (set, clear) = if allow {
+            (&markers.old_allow, &markers.deny)
+        } else {
+            (&markers.deny, &markers.old_allow)
+        };
+        ensure!(
+            create_dir(set, PRIVATE)? != Created::NotElevated,
+            "run the command as Administrator"
+        );
+        check_private_dir(set)?;
+        // Leave the old format consistent if a legacy installation is downgraded.
+        if present(clear)? {
+            std::fs::remove_dir(clear).with_context(|| format!("removing {}", clear.display()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fresh_enrollments_are_on_and_bad_policy_state_fails_closed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let marks = Markers::new(directory.path(), Uuid::new_v4());
+        assert!(marks.enabled()?);
+        std::fs::write(&marks.deny, b"not a protected marker")?;
+        assert!(marks.enabled().is_err());
         Ok(())
     }
 }

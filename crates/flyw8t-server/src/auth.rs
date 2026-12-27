@@ -105,6 +105,7 @@ pub struct Principal {
     pub session_token: Option<Vec<u8>>,
     /// The session confirmed a passkey within the last few minutes (ADR-0014 sudo mode). Never true for tokens.
     pub sudo: bool,
+    pub(crate) is_alpha: bool,
 }
 
 impl Principal {
@@ -228,6 +229,7 @@ fn principal(
         session_id,
         session_token: None,
         sudo: false,
+        is_alpha: false,
     })
 }
 
@@ -322,6 +324,7 @@ pub async fn session_principal(
     )?;
     p.session_token = Some(digest(raw));
     p.sudo = sudo;
+    p.is_alpha = state.config.is_alpha;
     if p.role == Role::HostedViewer {
         p.hosted_owner_orgs =
             crate::hosted::owner_organizations(&mut *state.db.acquire().await?, uid).await?;
@@ -809,6 +812,7 @@ mod tests {
             session_id: None,
             session_token: None,
             sudo: false,
+            is_alpha: false,
         }
     }
 

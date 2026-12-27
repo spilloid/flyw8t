@@ -1,0 +1,48 @@
+name: Android participant qualification
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: production
+            host: flyw8t.spillerstech.us
+          - channel: alpha
+            host: flywat.spillerstech.us
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned Android builder
+        run: |
+          set -euo pipefail
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://services.gradle.org/distributions/gradle-9.6.1-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          echo "9c0f7faeeb306cb14e4279a3e084ca6b596894089a0638e68a07c945a32c9e14  $RUNNER_TEMP/gradle.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-9.6.1/bin" >> "$GITHUB_PATH"
+      - name: Test and validate unsigned Android candidate
+        env:
+          CHANNEL: ${{ matrix.channel }}
+          SUPPORT_HOST: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon -PsupportHost="$SUPPORT_HOST" -PsupportChannel="$CHANNEL" \
+            :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease
+          python3 verify-apk.py --channel "$CHANNEL" --candidate app/build/outputs/apk/release/app-release-unsigned.apk

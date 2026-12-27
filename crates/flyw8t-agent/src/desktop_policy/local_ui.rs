@@ -1,6 +1,6 @@
 //! A same-image participant for approval and a visible Stop control on the user desktop.
 
-use crate::desktop_media::{GrantDeadline, Media};
+use crate::desktop_media::{DesktopPermit, GrantDeadline, Media};
 use crate::terminal::attended::{
     connect_participant, installed_participant_available, launch_participant, recv, runtime, send,
     service_pipe, verify_pipe_client, ParticipantKind, ParticipantStage,
@@ -13,9 +13,9 @@ use anyhow::{ensure, Result};
 use flyw8t_domain::desktop::EndReason;
 use flyw8t_protocol::desktop::{Capability, ConsentMode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::os::windows::io::OwnedHandle;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
@@ -56,57 +56,103 @@ const UI_CHECK: Duration = Duration::from_millis(100);
 const PIPE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PROMPT: Duration = Duration::from_secs(60);
 
-static SESSION_CHANGES: LazyLock<Mutex<HashMap<u32, u64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SESSION_CHANGES: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn note_session_change(session: u32) {
-    if session != 0 && session != u32::MAX {
-        let mut sessions = SESSION_CHANGES.lock().unwrap();
-        let version = sessions.entry(session).or_default();
-        *version += 1;
+pub(crate) fn note_session_change(_session: u32) {
+    // A handoff can be reported for the replacement session while the old
+    // console is still returned by WTS. Invalidate on either session's event.
+    SESSION_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
+
+struct ConsoleFence {
+    generation: u64,
+    invalidated: AtomicBool,
+}
+
+impl ConsoleFence {
+    fn new(epoch: &AtomicU64) -> Self {
+        Self {
+            generation: epoch.load(Ordering::Acquire),
+            invalidated: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self, epoch: &AtomicU64) -> bool {
+        self.generation == epoch.load(Ordering::Acquire)
+            && !self.invalidated.load(Ordering::Acquire)
+    }
+
+    fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    fn verify<T>(&self, epoch: &AtomicU64, observe: impl FnOnce() -> Option<T>) -> Option<T> {
+        let observed = self.current(epoch).then(observe).flatten();
+        if observed.is_none() || !self.current(epoch) {
+            self.invalidate();
+            return None;
+        }
+        observed
     }
 }
 
-fn session_version(session: u32) -> u64 {
-    SESSION_CHANGES
-        .lock()
-        .unwrap()
-        .get(&session)
-        .copied()
-        .unwrap_or_default()
+#[cfg(test)]
+mod console_fence_tests {
+    use super::*;
+
+    #[test]
+    fn failed_observation_retires_the_target_even_if_the_same_logon_returns() {
+        let epoch = AtomicU64::new(0);
+        let advertised = Arc::new(ConsoleFence::new(&epoch));
+        let participant = Arc::clone(&advertised);
+        assert_eq!(advertised.verify(&epoch, || Some(7)), Some(7));
+        assert_eq!(participant.verify::<u32>(&epoch, || None), None);
+        assert_eq!(advertised.verify(&epoch, || Some(7)), None);
+        assert_eq!(
+            ConsoleFence::new(&epoch).verify(&epoch, || Some(7)),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn a_session_notification_during_a_console_query_invalidates_its_result() {
+        let epoch = AtomicU64::new(0);
+        let fence = ConsoleFence::new(&epoch);
+        let observed = fence.verify(&epoch, || {
+            epoch.fetch_add(1, Ordering::AcqRel);
+            Some(7)
+        });
+        assert_eq!(observed, None);
+        assert_eq!(fence.verify(&epoch, || Some(7)), None);
+    }
 }
 
 /// Identifies the current unlocked physical Windows console logon. The Windows
 /// identity and session generation stay within the endpoint.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SignedInConsole {
     identity: Identity,
-    version: u64,
+    fence: Arc<ConsoleFence>,
 }
 
 impl SignedInConsole {
     pub fn observe() -> Result<Self> {
+        let fence = Arc::new(ConsoleFence::new(&SESSION_CHANGES));
         let (_, identity) = active_console()?;
-        let console = Self {
-            version: session_version(identity.session),
-            identity,
-        };
+        let console = Self { identity, fence };
         ensure!(console.is_current(), "the Windows console changed");
         Ok(console)
     }
 
-    pub fn session_id(&self) -> u32 {
-        self.identity.session
-    }
-
     pub fn is_current(&self) -> bool {
-        self.same_generation()
-            && active_console().is_ok_and(|(_, identity)| identity == self.identity)
-            && self.same_generation()
+        self.token().is_some()
     }
 
-    fn same_generation(&self) -> bool {
-        session_version(self.identity.session) == self.version
+    fn token(&self) -> Option<OwnedHandle> {
+        self.fence.verify(&SESSION_CHANGES, || {
+            let (token, identity) = active_console().ok()?;
+            (identity == self.identity).then_some(token)
+        })
     }
 }
 
@@ -249,7 +295,7 @@ impl LocalConsentUi {
     pub fn is_open(&self) -> bool {
         !self.cancel.is_cancelled()
             && self.open.load(Ordering::Acquire)
-            && self.console.same_generation()
+            && self.console.fence.current(&SESSION_CHANGES)
     }
 
     pub(crate) fn keep_alive(&self) {
@@ -298,10 +344,9 @@ async fn serve(
     mut link: Link,
 ) -> Result<LocalUiEvent> {
     let grant_deadline = GrantDeadline::new(offer.active_until)?;
-    let (token, current) = active_console()?;
-    if console.identity != current || !console.same_generation() {
+    let Some(token) = console.token() else {
         return Ok(LocalUiEvent::Ended(EndReason::DesktopChanged));
-    }
+    };
     let channel = Uuid::new_v4();
     let kind = ParticipantKind::Desktop;
     let pipe = service_pipe(kind, channel, &console.identity)?;
@@ -322,6 +367,9 @@ async fn serve(
         result = tokio_time::timeout(PIPE_TIMEOUT, pipe.connect()) => result??,
     }
     verify_pipe_client(&pipe, &child, &console.identity)?;
+    if !console.is_current() {
+        return Ok(LocalUiEvent::Ended(EndReason::DesktopChanged));
+    }
     let mut pipe = frame(pipe);
     send(&mut pipe, &offer).await?;
     let mut timer = tokio_time::interval(UI_CHECK);
@@ -346,7 +394,8 @@ async fn serve(
                     ready=true; open.store(true,Ordering::Release);
                     events.try_send(LocalUiEvent::Ready).map_err(|_|anyhow::anyhow!("desktop receiver unavailable"))?;
                 }
-                Observation::Frame(bytes) if active && console.is_current()=>{
+                Observation::Frame(bytes) if active=>{
+                    if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
                     if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                     if events.try_send(LocalUiEvent::Frame(bytes)).is_err(){break LocalUiEvent::Ended(EndReason::TransportLost)}
                 }
@@ -358,7 +407,10 @@ async fn serve(
                 Observation::Declined if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::Declined,
                 Observation::TimedOut if !ready && offer.mode==ConsentMode::AskFirst && console.is_current()=>break LocalUiEvent::TimedOut,
                 Observation::Stopped if ready=>break LocalUiEvent::Ended(EndReason::LocalStop),
-                Observation::DesktopChanged=>break LocalUiEvent::Ended(EndReason::DesktopChanged),
+                Observation::DesktopChanged=>{
+                    console.fence.invalidate();
+                    break LocalUiEvent::Ended(EndReason::DesktopChanged)
+                }
                 _=>break LocalUiEvent::Ended(EndReason::WorkerExited),
             },
             instruction=link.input.recv(),if ready=>{
@@ -380,6 +432,9 @@ async fn serve(
         let _ = tokio_time::timeout(Duration::from_millis(800), async {
             let _ = send(&mut pipe, &Instruction::Stop).await;
             while let Ok(reply) = recv::<_, Observation>(&mut pipe).await {
+                if reply == Observation::DesktopChanged {
+                    console.fence.invalidate();
+                }
                 if reply == Observation::Released {
                     let _ = link.cleaned.send(());
                     break;
@@ -415,12 +470,13 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
     );
     let grant_deadline = GrantDeadline::new(offer.active_until)?;
     let capability = offer.capability;
-    let session = identity.session;
+    let desktop = DesktopPermit::new(identity.session);
+    let window_desktop = desktop.clone();
     let (post, mut events) = mpsc::channel(2);
     std::thread::Builder::new()
         .name("flyw8t-desktop-window".into())
         .spawn(move || {
-            let _ = consent_window::show(offer, identity, post);
+            let _ = consent_window::show(offer, window_desktop, post);
         })?;
     let mut media: Option<Media> = None;
     let mut ready = false;
@@ -431,6 +487,8 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
             next=events.recv()=>{
                 let Some(next)=next else{break};
                 if grant_deadline.check().is_err(){break}
+                // The window latches both conditions before notifying this loop.
+                if matches!(next, Observation::Stopped | Observation::DesktopChanged){break}
                 send(&mut pipe,&next).await?;
                 if next!=Observation::Ready{break}
                 ready=true;
@@ -438,10 +496,10 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
             instruction=recv::<_,Instruction>(&mut pipe)=>{
                 if grant_deadline.check().is_err(){break}
                 match instruction?{
-                    Instruction::Start if ready && media.is_none() && consent_window::ordinary_desktop(session)=>{
-                        media=Some(Media::start(capability,session,grant_deadline)?);
+                    Instruction::Start if ready && media.is_none() && desktop.check().is_ok()=>{
+                        media=Some(Media::start(capability,desktop.clone(),grant_deadline)?);
                     }
-                    Instruction::Input(input) if capability==Capability::ControlInput && consent_window::ordinary_desktop(session)=>{
+                    Instruction::Input(input) if capability==Capability::ControlInput && desktop.check().is_ok()=>{
                         let Some(worker)=media.as_ref() else{break};
                         if worker.input(input).is_err(){break}
                     }
@@ -450,14 +508,21 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
             },
             bytes=async{media.as_mut().unwrap().next().await},if media.is_some()=>{
                 let Some(bytes)=bytes else{break};
-                if !consent_window::ordinary_desktop(session){break}
                 use base64::Engine;
                 let event=Observation::Frame(base64::engine::general_purpose::STANDARD.encode(bytes));
                 let payload=serde_json::to_vec(&event)?;
-                if grant_deadline.check().is_err(){break}
+                if grant_deadline.check().is_err() || desktop.check().is_err(){break}
                 tokio_time::timeout(Duration::from_millis(500),pipe.send(payload.as_slice())).await??;
             }
         }
+    }
+    desktop.stop();
+    // Check the shared state even when the media receiver closed before the
+    // window's event arrived. Stop and desktop loss must reach the service.
+    if desktop.changed() {
+        send(&mut pipe, &Observation::DesktopChanged).await?;
+    } else if desktop.stopped_locally() {
+        send(&mut pipe, &Observation::Stopped).await?;
     }
     if let Some(worker) = media {
         if worker.stop() {

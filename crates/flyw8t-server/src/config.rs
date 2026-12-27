@@ -7,7 +7,7 @@ use std::time::Duration;
 
 pub use flyw8t_web::model::FamilyLink;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     /// Service credential for the registry on a dedicated hosted instance.
     pub hosted_provisioning: Option<crate::hosted::ProvisioningCredential>,
@@ -19,6 +19,11 @@ pub struct Config {
     pub bind: SocketAddr,
     /// The URL technicians and agents use to reach this server.
     pub public_url: String,
+    /// Visually identify an alpha deployment in the browser.
+    pub is_alpha: bool,
+    pub mobile_support: bool,
+    /// HTTPS base URL of the operator-managed Guacamole gateway.
+    pub guacamole_url: Option<String>,
     /// Native TLS (PEM chain, PEM key). Omit when a reverse proxy terminates TLS.
     pub tls: Option<(PathBuf, PathBuf)>,
     /// Dedicated to native desktop authorization. Never a TLS or update key.
@@ -38,6 +43,9 @@ pub struct Config {
     /// WebRTC ICE servers for attended support, as a JSON array of RTCIceServer objects.
     /// Empty by default: LAN only, and no third party is contacted.
     pub ice_servers: String,
+    /// Optional, startup-validated relay provider. Disabled by default.
+    pub turn: crate::support::turn::TurnConfig,
+    pub mobile_ice_servers: Option<String>,
     pub session_ttl: Duration,
     /// Every console user must set up a second factor before reaching the console.
     pub require_mfa: bool,
@@ -62,8 +70,18 @@ pub struct Config {
     pub approved_agent_release: Option<crate::agent_update_release::ApprovedRelease>,
 }
 
+// Configuration can contain provider keys, ICE credentials and database URLs.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("is_alpha", &self.is_alpha)
+            .finish_non_exhaustive()
+    }
+}
+
 /// `host`, `host:port` or `[v6]:port`, with no user name: what may follow `https://` in a family link.
-fn authority_ok(authority: &str) -> bool {
+pub(crate) fn authority_ok(authority: &str) -> bool {
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let Some((v6, after)) = rest.split_once(']') else {
             return false;
@@ -144,6 +162,10 @@ pub fn parse_family_links(raw: &str) -> Result<Vec<FamilyLink>> {
 }
 
 impl Config {
+    pub fn mobile_enabled(&self) -> bool {
+        self.is_alpha || self.mobile_support
+    }
+
     pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let database_url = var("FLYW8T_DATABASE_URL")
@@ -198,11 +220,21 @@ impl Config {
             database_url,
             bind,
             public_url: public_url.trim_end_matches('/').to_string(),
+            mobile_support: match var("FLYW8T_MOBILE_SUPPORT").as_deref() {
+                None | Some("false") => false,
+                Some("true") => true,
+                _ => bail!("FLYW8T_MOBILE_SUPPORT must be true or false"),
+            },
+            is_alpha: var("FLYW8T_ENVIRONMENT").as_deref() == Some("alpha"),
             tls,
-            desktop_signer: std::env::var_os("FLYW8T_DESKTOP_GRANT_KEY")
-                .map(|path| DesktopSigner::load(std::path::Path::new(&path)))
-                .transpose()?,
+            desktop_signer: DesktopSigner::configured(
+                std::env::var_os("FLYW8T_DESKTOP_GRANT_KEY").map(PathBuf::from),
+                std::env::var_os("FLYW8T_DESKTOP_GRANT_DEVICE"),
+                std::env::var_os("FLYW8T_DESKTOP_GRANT_KEYPAIR"),
+            )?,
             bootstrap_admin,
+            turn: crate::support::turn::TurnConfig::from_settings(var)?,
+            mobile_ice_servers: var("FLYW8T_MOBILE_ICE_SERVERS"),
             ice_servers: var("FLYW8T_ICE_SERVERS").unwrap_or_else(|| "[]".into()),
             helper_path: var("FLYW8T_HELPER_PATH").map(PathBuf::from),
             field_key: match var("FLYW8T_FIELD_KEY") {
@@ -248,6 +280,7 @@ impl Config {
                 Some("false") => false,
                 Some(other) => bail!("FLYW8T_REQUIRE_MFA must be true or false, not {other:?}"),
             },
+            guacamole_url: var("FLYW8T_GUACAMOLE_URL"),
             family_links: match var("FLYW8T_FAMILY_LINKS") {
                 None => Vec::new(),
                 Some(v) => parse_family_links(&v)?,
@@ -267,6 +300,9 @@ impl Config {
             database_url: String::new(),
             bind: "127.0.0.1:0".parse().unwrap(),
             public_url: "http://127.0.0.1".into(),
+            is_alpha: false,
+            mobile_support: false,
+            guacamole_url: None,
             tls: None,
             desktop_signer: None,
             bootstrap_admin: None,
@@ -277,6 +313,8 @@ impl Config {
             redelivery_after: Duration::from_secs(60),
             support_invite_ttl: Duration::from_secs(10 * 60),
             ice_servers: "[]".into(),
+            mobile_ice_servers: None,
+            turn: Default::default(),
             session_ttl: Duration::from_secs(12 * 60 * 60),
             require_mfa: true,
             helper_path: None,
@@ -307,6 +345,9 @@ impl Config {
                 .issuer;
             crate::oidc::validate_discovery_url(issuer, url)?;
         }
+        if let Some(url) = self.guacamole_url.as_deref() {
+            crate::browser_rdp::gateway_url(url)?;
+        }
         if let Some(oidc) = &self.oidc {
             oidc.validate()?;
         }
@@ -316,6 +357,10 @@ impl Config {
             ice.is_array(),
             "FLYW8T_ICE_SERVERS must be a JSON array of RTCIceServer objects"
         );
+        self.turn.validate(self.is_alpha, &self.ice_servers)?;
+        if let Some(mobile) = self.mobile_ice_servers.as_deref() {
+            self.turn.validate(self.is_alpha, mobile)?;
+        }
         let (scheme, rest) = self
             .public_url
             .split_once("://")
@@ -345,7 +390,11 @@ impl Config {
 }
 
 #[derive(Clone)]
-pub struct DesktopSigner(std::sync::Arc<ring::signature::Ed25519KeyPair>);
+pub struct DesktopSigner {
+    device: Option<uuid::Uuid>,
+    // Missing scoped secret is a hard desktop denial, never an unsigned fallback.
+    key: Option<std::sync::Arc<ring::signature::Ed25519KeyPair>>,
+}
 
 impl std::fmt::Debug for DesktopSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -354,6 +403,40 @@ impl std::fmt::Debug for DesktopSigner {
 }
 
 impl DesktopSigner {
+    fn configured(
+        path: Option<PathBuf>,
+        device: Option<std::ffi::OsString>,
+        pair: Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let Some(device) = device else {
+            anyhow::ensure!(pair.is_none(), "a desktop keypair requires a device scope");
+            return path.as_deref().map(Self::load).transpose();
+        };
+        anyhow::ensure!(path.is_none(), "conflicting desktop key sources");
+        let device = device
+            .to_str()
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            .filter(|id| !id.is_nil())
+            .context("invalid desktop signing device")?;
+        let key = pair.as_deref().and_then(|value| {
+            let bytes: [u8; 64] = STANDARD.decode(value.to_str()?).ok()?.try_into().ok()?;
+            ring::signature::Ed25519KeyPair::from_seed_and_public_key(&bytes[..32], &bytes[32..])
+                .ok()
+        });
+        if key.is_none() {
+            tracing::error!("scoped desktop key missing or invalid, denying desktop requests");
+        }
+        Ok(Some(Self {
+            device: Some(device),
+            key: key.map(std::sync::Arc::new),
+        }))
+    }
+
+    pub(crate) fn applies_to(&self, device: uuid::Uuid) -> bool {
+        self.device.is_none_or(|id| id == device)
+    }
+
     /// A local service secret in PKCS#8 v2 DER, including the public key.
     pub fn load(path: &std::path::Path) -> Result<Self> {
         use std::io::Read;
@@ -375,22 +458,29 @@ impl DesktopSigner {
         file.take(513).read_to_end(&mut bytes)?;
         let key = ring::signature::Ed25519KeyPair::from_pkcs8(&bytes)
             .map_err(|_| anyhow::anyhow!("invalid desktop grant key"))?;
-        Ok(Self(std::sync::Arc::new(key)))
+        Ok(Self {
+            device: None,
+            key: Some(std::sync::Arc::new(key)),
+        })
     }
 
-    pub(crate) fn capability(&self) -> String {
+    pub(crate) fn capability(&self) -> Option<String> {
         use ring::signature::KeyPair;
-        flyw8t_protocol::desktop::signer_capability(self.0.public_key().as_ref())
+        Some(flyw8t_protocol::desktop::signer_capability(
+            self.key.as_ref()?.public_key().as_ref(),
+        ))
     }
 
     pub(crate) fn sign(
         &self,
         grant: &flyw8t_protocol::desktop::ConsentGrant,
         technician: &str,
-    ) -> serde_json::Result<String> {
+    ) -> Result<String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
+        anyhow::ensure!(self.applies_to(grant.device_id), "wrong signing device");
+        let key = self.key.as_ref().context("missing desktop signing key")?;
         let message = flyw8t_protocol::desktop::grant_message(grant, technician)?;
-        Ok(STANDARD.encode(self.0.sign(&message).as_ref()))
+        Ok(STANDARD.encode(key.sign(&message).as_ref()))
     }
 }
 
@@ -410,11 +500,43 @@ mod tests {
         file.write_all(key.as_ref()).unwrap();
         let signer = DesktopSigner::load(file.path()).unwrap();
         assert_eq!(format!("{signer:?}"), "DesktopSigner(redacted)");
-        assert!(signer.capability().len() <= 64);
+        assert!(signer.capability().unwrap().len() <= 64);
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o640))
             .unwrap();
         assert!(DesktopSigner::load(file.path()).is_err());
+    }
+
+    #[test]
+    fn scoped_signer_denies_unavailable_or_substituted_keys() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let device = uuid::Uuid::new_v4();
+        let scope = Some(device.to_string().into());
+        let seed = [19u8; 32];
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let public = key.public_key().as_ref();
+        let pair = STANDARD.encode([&seed[..], public].concat());
+        let configured = |value| {
+            DesktopSigner::configured(None, scope.clone(), value)
+                .unwrap()
+                .unwrap()
+        };
+        let signer = configured(Some(pair.clone().into()));
+        assert!(signer.applies_to(device));
+        assert!(!signer.applies_to(uuid::Uuid::new_v4()));
+        assert_eq!(
+            signer.capability(),
+            Some(flyw8t_protocol::desktop::signer_capability(public))
+        );
+        assert_eq!(format!("{signer:?}"), "DesktopSigner(redacted)");
+        for value in [None, Some("".into()), Some(STANDARD.encode([0; 64]).into())] {
+            let deny = configured(value);
+            assert!(deny.applies_to(device));
+            assert!(deny.capability().is_none());
+        }
+        assert!(DesktopSigner::configured(None, None, Some(pair.into())).is_err());
+        assert!(DesktopSigner::configured(Some("key".into()), scope, None).is_err());
     }
 
     fn with_url(u: &str) -> Config {

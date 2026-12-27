@@ -805,6 +805,13 @@ async fn a_cross_site_browser_sign_in_commits_strict_cookie_and_directory_pages_
         cdp.call(command, json!({})).await;
     }
     let base = &server.state.config.public_url;
+    // The responsive rail hides the profile below 1001px. Start with the
+    // desktop sidebar visible, then exercise the narrow layouts below.
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":1280,"height":860,"deviceScaleFactor":1,"mobile":false}),
+    )
+    .await;
     // localhost console and 127.0.0.1 provider are different sites, not merely different ports.
     cdp.call("Page.navigate", json!({"url":format!("{base}/login/oidc")}))
         .await;
@@ -826,7 +833,7 @@ async fn a_cross_site_browser_sign_in_commits_strict_cookie_and_directory_pages_
         .await;
     browser_wait(
         &mut cdp,
-        "document.body.innerText.includes('Directory Person') && location.pathname === '/'",
+        "location.pathname === '/' && document.body.hasAttribute('data-console-ready') && document.querySelector('.console-profile-name strong')?.textContent === 'Directory Person' && document.body.innerText.includes('Directory Person')",
     )
     .await;
     assert_eq!(cdp.eval("document.referrer").await, "");
@@ -983,10 +990,8 @@ async fn browser_wait(cdp: &mut Cdp, expression: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!(
-        "Browser never reached {expression}: {}",
-        cdp.eval("document.body.innerText").await
-    );
+    // The directory page may carry a one-time credential.
+    panic!("Browser never reached {expression}");
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL"]

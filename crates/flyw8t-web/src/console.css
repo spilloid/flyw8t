@@ -305,3 +305,7 @@ a.console-parent:hover { color: var(--text); }
 body.console-shell .console-brand { padding: 0 23px; font-size: 1.56rem; }
 body.console-shell[data-console-folded] .console-brand { padding-inline: 0; }
 .top.console-bar { flex-wrap: nowrap; }
+body.console-shell .console-brand:has(.alpha-marker) { padding-inline: 16px; gap: 6px; }
+@media (min-width: 1001px) {
+  body.console-shell[data-console-folded] .console-brand .alpha-marker { display: none; }
+}
