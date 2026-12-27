@@ -131,10 +131,37 @@ pub(crate) async fn redeem(
         (None, Some(s)) if s.len() == 9 && s.bytes().all(|b| b.is_ascii_digit()) => (Via::Code, s),
         _ => return StatusCode::UNPROCESSABLE_ENTITY.into_response(),
     };
-    spend(&state, via, &value, ip, &headers, true).await
+    spend(&state, via, &value, ip, &headers, Join::Native).await
 }
 
-pub(super) async fn credentials(state: &Shared, id: Uuid, token: String) -> Response {
+const JOIN_COOKIE: &str = "__Host-flywat_join";
+
+// A computer may explicitly review the same invitation. The fragment stays
+// client-side until that click. Native participants never use this form.
+pub(crate) async fn browser_join(
+    State(state): State<Shared>,
+    crate::client_ip::ClientIp(ip): crate::client_ip::ClientIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.config.is_alpha || !same_origin(&state, &headers) || is_phone(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let form = Form::parse(&body);
+    let token = form.get("invite").unwrap_or("");
+    let code = normalize_code(form.get("code").unwrap_or(""));
+    let (via, value) = if token.len() == 43 && code.is_empty()
+        && token.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        (Via::Link, token)
+    } else if token.is_empty() && code.len() == 9 {
+        (Via::Code, code.as_str())
+    } else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    spend(&state, via, value, ip, &headers, Join::Browser).await
+}
+
+pub(super) async fn credentials(state: &Shared, id: Uuid, token: String, browser: bool) -> Response {
     let result: Result<(String, String, String), _> = sqlx::query_as(
         "SELECT u.display_name, u.email, o.name FROM support_sessions s
          JOIN users u ON u.id = s.created_by JOIN organizations o ON o.id = s.organization_id
@@ -146,6 +173,16 @@ pub(super) async fn credentials(state: &Shared, id: Uuid, token: String) -> Resp
     let Ok((name, email, org)) = result else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if browser {
+        let html = flyw8t_web::join_review(
+            id, &ice(state), &format!("{name} ({email})"), &org, &state.config.public_url,
+        );
+        let cookie = format!("{JOIN_COOKIE}={token}; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Strict");
+        return with_csp((
+            [(header::SET_COOKIE, cookie), (header::REFERRER_POLICY, "no-referrer".to_owned())],
+            Html(html),
+        ).into_response());
+    }
     Json(json!({"session":id,"token":token,"technician":format!("{name} ({email})"),
         "organization":org,"ice_servers":serde_json::from_str::<Vec<Value>>(&ice(state)).unwrap_or_default()})).into_response()
 }
@@ -156,15 +193,20 @@ pub(crate) async fn socket(
     crate::client_ip::ClientIp(ip): crate::client_ip::ClientIp,
     headers: HeaderMap,
 ) -> Response {
-    if !state.config.is_alpha || headers.contains_key(header::ORIGIN) {
+    if !state.config.is_alpha {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(secret) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .filter(|s| s.len() == 43)
-    else {
+    let (mode, token) = if headers.contains_key(header::ORIGIN) {
+        if !same_origin(&state, &headers) || headers.contains_key(header::AUTHORIZATION) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        (Join::Browser, cookie(&headers, JOIN_COOKIE))
+    } else {
+        (Join::Native, headers.get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer ")))
+    };
+    let Some(secret) = token.filter(|s| s.len() == 43) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     // The credential is consumed by this upgrade. A second socket cannot
@@ -174,7 +216,7 @@ pub(crate) async fn socket(
          AND state = 'authorizing' AND bound_at + interval '5 minutes' > clock_timestamp()
          AND capabilities = ARRAY['view_screen']::text[] AND linked_device_id IS NULL
          AND EXISTS (SELECT 1 FROM support_events WHERE session_id = support_sessions.id AND kind = 'mobile_invited')
-         RETURNING id").bind(auth::digest(secret)).fetch_optional(&state.db).await;
+         RETURNING id").bind(participant_digest(mode, secret)).fetch_optional(&state.db).await;
     let Ok(Some(id)) = id else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -332,28 +374,60 @@ pub(crate) async fn association(State(state): State<Shared>) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-async fn page(state: &Shared, headers: &HeaderMap, join: bool) -> Response {
-    if !state.config.is_alpha {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+fn apple_mobile(headers: &HeaderMap) -> bool {
     // Presentation only. Never use a browser hint to authorize or redeem.
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let apple_mobile = ["iPhone", "iPad", "iPod"]
+    ["iPhone", "iPad", "iPod"]
         .iter()
         .any(|device| ua.contains(*device))
-        || (ua.contains("Macintosh") && ua.contains("Mobile/"));
-    let available = !apple_mobile && release().await.is_some();
-    (
+        || (ua.contains("Macintosh") && ua.contains("Mobile/"))
+}
+
+fn is_phone(headers: &HeaderMap) -> bool {
+    apple_mobile(headers) || headers.get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.contains("Android"))
+}
+
+// Existing computer-specific links do not consume a code on a phone.
+pub(super) fn computer_on_phone(state: &Shared, headers: &HeaderMap) -> Option<Response> {
+    (state.config.is_alpha && is_phone(headers)).then(|| {
+        (
+            [
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::VARY, "User-Agent"),
+            ],
+            Html(flyw8t_web::computer_invite_on_phone(apple_mobile(headers))),
+        ).into_response()
+    })
+}
+
+async fn page(state: &Shared, headers: &HeaderMap, join: bool) -> Response {
+    if !state.config.is_alpha {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let apple_mobile = apple_mobile(headers);
+    let computer = join && !is_phone(headers);
+    let available = !computer && !apple_mobile && release().await.is_some();
+    let html = if computer {
+        flyw8t_web::join_computer()
+    } else {
+        flyw8t_web::mobile_page(join, available, apple_mobile)
+    };
+    // Same-origin forms need an Origin header. The fragment is never
+    // part of an HTTP Referer, and no external destination receives one.
+    let policy = if computer { "same-origin" } else { "no-referrer" };
+    with_csp((
         [
-            (header::REFERRER_POLICY, "no-referrer"),
+            (header::REFERRER_POLICY, policy),
             (header::VARY, "User-Agent"),
         ],
-        Html(flyw8t_web::mobile_page(join, available, apple_mobile)),
+        Html(html),
     )
-        .into_response()
+        .into_response())
 }
 pub(crate) async fn setup(State(state): State<Shared>, headers: HeaderMap) -> Response {
     page(&state, &headers, false).await

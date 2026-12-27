@@ -900,15 +900,30 @@ enum Via {
     Link,
 }
 
-/// Spend an invitation (code or link) and bind the session to this browser.
-/// Returns the session id and the participant credential to set as a cookie.
+/// Only an explicit redemption binds the invitation to a participant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    Legacy,
+    Native,
+    Browser,
+}
+
+/// A browser cookie cannot be replayed as a native bearer token or vice versa.
+fn participant_digest(mode: Join, raw: &str) -> Vec<u8> {
+    if mode == Join::Browser {
+        auth::digest(&format!("browser-join:{raw}"))
+    } else {
+        auth::digest(raw)
+    }
+}
+
 async fn bind(
     state: &Shared,
     via: Via,
     digest: &[u8],
     ip: &str,
     user_agent: &str,
-    mobile: bool,
+    mode: Join,
 ) -> anyhow::Result<Option<(Uuid, String)>> {
     let participant = auth::random_secret(32);
     let column = match via {
@@ -923,7 +938,7 @@ async fn bind(
           FOR UPDATE"
     ))
     .bind(digest)
-    .bind(mobile)
+    .bind(mode != Join::Legacy)
     .fetch_optional(&mut *tx)
     .await?;
     let Some((id, org)) = row else {
@@ -935,7 +950,7 @@ async fn bind(
                 participant_ip = $3, participant_user_agent = $4, bound_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(auth::digest(&participant))
+    .bind(participant_digest(mode, &participant))
     .bind(ip)
     .bind(user_agent.chars().take(300).collect::<String>())
     .execute(&mut *tx)
@@ -1340,7 +1355,10 @@ fn participant_error(status: StatusCode, msg: &str) -> Response {
         .into_response()
 }
 
-pub async fn entry_page() -> Response {
+pub async fn entry_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     Html(flyw8t_web::support_entry_page(None)).into_response()
 }
 
@@ -1350,7 +1368,7 @@ async fn spend(
     credential: &str,
     ip: String,
     headers: &HeaderMap,
-    mobile: bool,
+    mode: Join,
 ) -> Response {
     if !state
         .limiter
@@ -1401,13 +1419,13 @@ async fn spend(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    match bind(state, via, &digest, &ip, ua, mobile).await {
+    match bind(state, via, &digest, &ip, ua, mode).await {
         Ok(Some((id, participant))) => {
             if let Some(r) = reservation {
                 state.limiter.refund(r);
             }
-            if mobile {
-                return mobile::credentials(state, id, participant).await;
+            if mode != Join::Legacy {
+                return mobile::credentials(state, id, participant, mode == Join::Browser).await;
             }
             let cookie = participant_cookie(state, &participant, 4 * 3600);
             ([(header::SET_COOKIE, cookie)], Redirect::to("/s/session")).into_response()
@@ -1432,6 +1450,9 @@ pub async fn enter_code(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     let form = Form::parse(&body);
     let code = normalize_code(form.get("code").unwrap_or(""));
     if code.len() != 9 {
@@ -1440,7 +1461,7 @@ pub async fn enter_code(
             "Enter the 9-digit code you were given.",
         );
     }
-    spend(&state, Via::Code, &code, ip, &headers, false).await
+    spend(&state, Via::Code, &code, ip, &headers, Join::Legacy).await
 }
 
 /// `GET /s/{invite}`: a page with a Continue button. Opening the link spends nothing, so a
@@ -1452,6 +1473,9 @@ pub async fn open_invite(
 ) -> Response {
     if invite == "session" {
         return consent_page(&state, &headers).await;
+    }
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
     }
     if invite.len() > 100
         || !invite
@@ -1470,10 +1494,13 @@ pub async fn spend_invite(
     headers: HeaderMap,
     Path(invite): Path<String>,
 ) -> Response {
+    if let Some(page) = mobile::computer_on_phone(&state, &headers) {
+        return page;
+    }
     if invite.len() > 100 {
         return participant_error(StatusCode::NOT_FOUND, "That link is not valid.");
     }
-    spend(&state, Via::Link, &invite, ip, &headers, false).await
+    spend(&state, Via::Link, &invite, ip, &headers, Join::Legacy).await
 }
 
 async fn consent_page(state: &Shared, headers: &HeaderMap) -> Response {

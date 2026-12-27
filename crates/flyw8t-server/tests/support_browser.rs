@@ -285,7 +285,7 @@ async fn mobile_invitation_and_signed_out_setup() {
     cdp.wait_for(
         &tech,
         "phone invitation form",
-        "document.querySelector('#mobile-create button')?.innerText === 'Create phone invitation'",
+        "document.querySelector('#mobile-create button')?.innerText === 'Create invitation'",
         WAIT,
     )
     .await;
@@ -301,7 +301,7 @@ async fn mobile_invitation_and_signed_out_setup() {
             link?.value.startsWith(location.origin + '/mobile/join#') &&
             new URL(link.value).hash.length === 44 &&
             /^\d{3} \d{3} \d{3}$/.test(document.querySelector('#mobile-code').innerText) &&
-            document.querySelector('#state').innerText.includes('Waiting for the phone'));
+            document.querySelector('#state').innerText.includes('Waiting for them to join'));
     })()"#;
     cdp.wait_for(&tech, "one-time link and QR", issued, WAIT)
         .await;
@@ -325,8 +325,9 @@ async fn mobile_invitation_and_signed_out_setup() {
         &phone,
         "signed-out app fallback without onward secrets",
         "location.pathname === '/mobile/join' &&
-         document.querySelector('.phone-reopen')?.innerText.includes('9-digit join code') &&
-         !document.querySelector('script,form,video') &&
+         document.querySelector('#join-request')?.hidden === false &&
+         document.querySelector('#manual-code')?.hidden === true &&
+         !document.querySelector('video') &&
          [...document.links].every(a => !a.hash && !a.search && a.origin === location.origin)",
         WAIT,
     )
@@ -365,7 +366,49 @@ async fn mobile_invitation_and_signed_out_setup() {
     .await
     .unwrap();
     assert!(invalidated);
+    let next = cdp.eval(&tech, "document.querySelector('#mobile-link').value").await;
+    // A new fragment on the same path may not cause a browser reload.
+    cdp.call(Some(&phone), "Page.navigate", json!({"url":next})).await;
+    cdp.wait_for(&phone, "review button", "document.querySelector('#join-request')?.hidden === false", WAIT).await;
+    press(&mut cdp, &phone, "#join-request button").await;
+    cdp.wait_for(&phone, "verified browser review",
+        "document.querySelector('#support')?.dataset.state === 'authorizing' &&
+         document.querySelector('#allow')?.disabled === false &&
+         !document.querySelector('#screenshot-panel') && !location.hash", WAIT).await;
+    cdp.wait_for(&tech, "invitation spent on review only",
+        "document.querySelector('#support').dataset.state==='authorizing' && !document.querySelector('#mobile-invite')", WAIT).await;
+    // Isolated browser regression only. Neither the device picker nor
+    // any real display is accessed. Physical acceptance is a separate test.
+    cdp.eval(&phone, r#"(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 180;
+        const ctx = canvas.getContext('2d');
+        navigator.mediaDevices.getDisplayMedia = async () => {
+            window.testStream = canvas.captureStream(10);
+            let i = 0;
+            window.testClock = setInterval(() => {
+                ctx.fillStyle = ++i % 2 ? 'orange' : 'cyan';
+                ctx.fillRect(0,0,320,180);
+            }, 150);
+            return window.testStream;
+        };
+        return true;
+    })()"#).await;
+    press(&mut cdp, &phone, "#allow").await;
+    cdp.wait_for(&tech, "verified playback",
+        "document.querySelector('#support').dataset.state === 'connected' &&
+         document.querySelector('#remote').videoWidth > 0 && !document.querySelector('#remote').paused",
+        WAIT).await;
+    let comparison = "document.querySelector('#sas').innerText";
+    let digits = cdp.eval(&tech, comparison).await;
+    assert!(digits.as_str().is_some_and(|s| s.len()==7));
+    assert!(digits == cdp.eval(&phone,comparison).await);
     press(&mut cdp, &tech, "#end-live").await;
+    cdp.wait_for(&phone, "participant capture stopped",
+        "document.querySelector('#support').dataset.state === 'ended' &&
+         window.testStream.getVideoTracks()[0].readyState==='ended'", WAIT).await;
+    cdp.eval(&phone,"clearInterval(window.testClock); true").await;
     cdp.wait_for(
         &tech,
         "local invitation removal",

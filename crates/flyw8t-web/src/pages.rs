@@ -3335,24 +3335,35 @@ pub fn support_list_page(
         }
     });
     let no_orgs = orgs.is_empty().then(|| view! { <p class="flash bad">"You are not assigned to any organization, so you cannot start a session. Ask an administrator."</p> });
-    let phone = (ctx.is_alpha && device.is_none() && !orgs.is_empty()).then(|| {
-        let choices = orgs
-            .iter()
-            .map(|o| view! { <option value=o.id.to_string()>{o.name.clone()}</option> })
-            .collect_view();
+    let unified = ctx.is_alpha && device.is_none() && !orgs.is_empty();
+    let phone = unified.then(|| {
+        let organization = if orgs.len() == 1 {
+            view! {
+                <input type="hidden" name="organization" value=orgs[0].id.to_string()/>
+                <span class="muted">{orgs[0].name.clone()}</span>
+            }.into_any()
+        } else {
+            let choices = orgs.iter()
+                .map(|o| view! { <option value=o.id.to_string()>{o.name.clone()}</option> })
+                .collect_view();
+            view! { <label>"Organization"<select name="organization" required=true>{choices}</select></label> }.into_any()
+        };
         view! {
             <section class="card phone-setup">
-                <h2>"Share a phone screen"</h2>
-                <p>"Android only for now. The iPhone app is unavailable. View only, for up to 2 hours. Stay on your call for audio."</p>
-                <p><a href="/mobile">"Android setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download Android setup QR"</a>
-                    <span class="muted">" · This QR only helps install the app. Create a separate invitation during the call."</span>
-                </p>
+                <h2>"Help someone"</h2>
+                <p>"Send one invitation. They choose what to share and can stop at any time."</p>
                 <form id="mobile-create" method="post" action="/support" class="inline-form">
                     <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                     <input type="hidden" name="capability" value="mobile"/>
-                    <label>"Phone support organization"<select name="organization" required=true>{choices}</select></label>
-                    <button type="submit">"Create phone invitation"</button>
+                    {organization}
+                    <button type="submit">"Create invitation"</button>
                 </form>
+                <p class="muted">"View only for up to 2 hours · Stay on your call for audio"</p>
+                <details class="setup-options">
+                    <summary>"Set up a phone ahead of time"</summary>
+                    <p>"The invitation includes setup. To install early, send this link or show the setup QR. Neither starts a session."</p>
+                    <a href="/mobile">"Phone setup"</a>" · "<a href="/mobile/setup.png" download="flywat-setup.png">"Download setup QR"</a>
+                </details>
             </section>
         }
     });
@@ -3372,7 +3383,7 @@ pub fn support_list_page(
             </form>
         }.into_any(),
         None => view! {
-            <p>"The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. Either person can end the session."</p>
+            <p>{if unified { "For a computer support request with a note or additional permissions." } else { "The person you are helping opens a link in their browser and chooses a tab, a window, or their screen to show you. Either person can end the session." }}</p>
             {control_explanation}
             <form method="post" action="/support" class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
@@ -3382,7 +3393,7 @@ pub fn support_list_page(
                     <label class="inline"><input type="radio" name="capability" value="view" checked=true/>" View screen"</label>
                     {control_choice}
                 </fieldset>
-                <button type="submit">"Create invitation"</button>
+                <button type="submit">{if unified { "Create separate request" } else { "Create invitation" }}</button>
             </form>
         }.into_any(),
     };
@@ -3395,10 +3406,16 @@ pub fn support_list_page(
         {no_orgs}
         {invite}
         {phone}
-        <section class="card">
-            <h2>"Start an attended session"</h2>
-            {request}
-        </section>
+        {if unified {
+            view! {
+                <details class="advanced-support">
+                    <summary>"Advanced support options"</summary>
+                    {request}
+                </details>
+            }.into_any()
+        } else {
+            view! { <section class="card"><h2>"Start an attended session"</h2>{request}</section> }.into_any()
+        }}
         {(!scoped || has_sessions).then(|| view! {
             <section>
                 <h2>"Recent sessions"</h2>
@@ -3422,7 +3439,7 @@ pub fn support_session_page_with_invite(
     invite: Option<SupportInvite>,
 ) -> String {
     let title = if s.mobile {
-        "Share a phone screen".to_string()
+        "Help someone".to_string()
     } else {
         format!("Support session {}", fmt::short_id(s.id))
     };
@@ -3432,22 +3449,21 @@ pub fn support_session_page_with_invite(
             i.session_id == s.id && s.mobile && !s.observer && !s.terminal && s.state == "waiting"
         })
         .map(|i| {
-            let qr = qr_svg(&i.link, "Scan to open this single-use phone invitation");
+            let qr = qr_svg(&i.link, "Scan to review the invitation");
             view! {
                 <section id="mobile-invite" class="card">
                     {qr}
                     <div>
-                        <h2>"Scan to join on Android"</h2>
-                        <p>"Keep this page open. Scan with the Android camera or text the link. In Flywat Support, tap Review request. Sharing from an iPhone is unavailable."</p>
-                        <label>"Single-use invitation link"
-                            <input type="text" readonly=true autocomplete="off" spellcheck="false" id="mobile-link" value=i.link/>
-                        </label>
+                        <h2>"Scan or send the link"</h2>
+                        <p>"Keep this page open while they join."</p>
+                        <input type="text" aria-label="Single-use invitation link" readonly=true autocomplete="off" spellcheck="false" id="mobile-link" value=i.link hidden=true/>
                         <div class="copy-controls">
                             <button id="copy-mobile-link" type="button">"Copy link"</button>
                             <span id="mobile-copy-status" role="status"></span>
                         </div>
-                        <p>"Or enter this 9-digit join code in Flywat Support"</p>
+                        <p>"Or read them this 9-digit join code"</p>
                         <p id="mobile-code" class="code-big">{i.code}</p>
+                        <p class="muted">"Enter it in Flywat Support or at "<span class="mono">{format!("{}/join", i.entry_url)}</span></p>
                         <p class="muted">"Expires in "<span id="invite-remaining">{i.minutes}" minutes"</span>" or when used."</p>
                     </div>
                 </section>
@@ -3471,7 +3487,7 @@ pub fn support_session_page_with_invite(
             <form method="post" action=end_url class="inline-form">
                 <input type="hidden" name="csrf" value=ctx.csrf.clone()/>
                 <button type="submit" class="bad" id="end-live">"End session"</button>
-                <span class="muted">"Ending is immediate and the invitation can never be used again."</span>
+                {(!s.mobile).then(|| view! { <span class="muted">"Ending is immediate and the invitation can never be used again."</span> })}
             </form>
         }
     });
@@ -3601,73 +3617,127 @@ pub fn mobile_page(join: bool, apk_available: bool, apple_mobile: bool) -> Strin
             view! {
                 <div class="phone-install">
                     <p class="muted">"Flywat alpha · "{purpose}</p>
-                    <h1>"Screen sharing isn’t available on iPhone or iPad yet"</h1>
-                    <p>"Nothing is being shared. Flywat needs an iOS app to show your screen while you switch apps. This pilot currently supports Android."</p>
+                    <h1>"Screen sharing on iPhone or iPad"</h1>
                     {if join {
                         view! {
-                            <p class="phone-reopen">"Opening this page didn’t use the invitation. To share an Android screen, scan the invitation with that phone or tap the original link there before it expires."</p>
+                            <p>"If Flywat Support is installed, open it and enter the 9-digit join code from the person helping you."</p>
+                            <p>"Tap Review invitation. Check the name before choosing Share screen and Start Broadcast."</p>
+                            <p class="muted">"Opening this page didn’t use the invitation."</p>
                         }.into_any()
                     } else {
-                        view! { <p>"This QR is for setup only. There’s nothing to install on this device."</p> }.into_any()
+                        view! { <p>"This QR is for setup only. Nothing is being shared."</p> }.into_any()
                     }}
-                    <p>"If you need help with this device, stay on the call and talk through the steps together."</p>
+                    <p>"The iPhone app needs a private installation. If you don’t have it, stay on the call and tell the person helping you."</p>
                 </div>
             },
         );
     }
-    let title = if join {
-        "Join a phone session"
-    } else {
-        "Set up Flywat Support"
-    };
+    let title = if join { "Join your support call" } else { "Set up Flywat Support" };
     let download = if apk_available {
         view! {
             <p><a class="button" href="/mobile/android.apk" download="Flywat-Support.apk">"Download for Android"</a></p>
-            <p class="muted">"Open the signed APK from Downloads. If installation is blocked, leave your security settings on and tell your technician."</p>
+            <p>"Open the download and tap Install. If your phone blocks it, leave your protections on and tell the person helping you."</p>
         }.into_any()
     } else {
-        view! { <p class="flash">"The Android download is unavailable. If you already installed Flywat Support, you can still use it."</p> }.into_any()
+        view! { <p>"The download is unavailable. You can still use Flywat Support if it’s installed."</p> }.into_any()
     };
-    let reopen = join.then(|| view! {
-        <section class="phone-reopen">
-            <h2>"Open Flywat Support on Android"</h2>
-            <p>"Enter the 9-digit join code from your technician and tap Review request. Or reopen the original invitation in your message or camera."</p>
-            <p>"Opening this page didn’t use the invitation."</p>
-        </section>
-    });
     participant_shell(
         title,
         false,
         view! {
             <div class="phone-install">
-                <p class="muted">"Flywat alpha · Android"</p>
+                <p class="muted">"Flywat Support"</p>
                 <h1>{title}</h1>
-                <p>"Installing or opening this page shares nothing. You choose when to start and can stop at any time."</p>
-                {reopen}
                 {if join {
                     view! {
-                        <details>
-                            <summary>"Need to install Flywat Support on Android?"</summary>
-                            {download}
-                            <p>"After installing, reopen the original invitation or use your join code."</p>
-                        </details>
+                        <p>"Nothing is shared yet. Your invitation stays open until it expires."</p>
+                        <h2>"First time?"</h2>
+                        {download}
+                        <p><strong>"After installing, tap the same link in your message or scan the same QR again."</strong></p>
+                        <div class="phone-reopen">
+                            <h2>"Already installed?"</h2>
+                            <p>"If the link brings you back here, open Flywat Support and enter the 9-digit join code from the person helping you."</p>
+                        </div>
+                        <p>"Tap Review request. Check the name before you tap Share screen. Choose Entire screen if you need to switch apps."</p>
                     }.into_any()
                 } else {
                     view! {
-                        <p>"This QR is for setup only. Ask for a new invitation during your call."</p>
+                        <p>"This QR is for setup only. Installing the app shares nothing."</p>
                         {download}
+                        <p>"On the call, tap the invitation you receive and choose Review request."</p>
                     }.into_any()
                 }}
-                <p class="muted">"The iPhone app is unavailable in this pilot."</p>
-                <h2>"When you’re on the call"</h2>
-                <ol class="steps">
-                    <li>"Tap the fresh invitation link or scan its QR code. Tap Review request in Flywat Support."</li>
-                    <li>"Check who is asking. Close private screens and hide sensitive notifications."</li>
-                    <li>"Tap Share screen. To show more than one app, choose Entire screen if offered. Confirm in Android."</li>
-                    <li>"Compare the 6-digit security code aloud. Stop if the codes differ."</li>
-                </ol>
-                <p><strong>"Tap Stop in the app or sharing notification before locking your phone. Locking alone may leave sharing active."</strong></p>
-                <p>"Only your screen is shared, for up to 2 hours. Protected screens may look blank. If the devices can’t connect across networks, stop and stay on your call."</p>
+                <p class="muted">"View only for up to 2 hours. Compare the six security digits aloud. Tap Stop if they differ or when you finish. Locking alone may leave sharing active."</p>
+            </div>
+        },
+    )
+}
+
+pub fn join_computer() -> String {
+    participant_shell(
+        "Join support", true,
+        view! {
+            <div class="phone-install" id="join-screen">
+                <p class="muted">"Flywat Support"</p>
+                <h1>"Get help with this screen"</h1>
+                <p id="join-hint">"Check who’s asking before you decide. Nothing is shared yet."</p>
+                <form method="post" action="/mobile/join" id="join-request" class="stack" autocomplete="off" hidden=true>
+                    <label id="manual-code">"9-digit join code"
+                        <input name="code" type="text" inputmode="numeric" autocomplete="off" required=true maxlength="11" placeholder="123 456 789"/>
+                    </label>
+                    <button type="submit">"Review request"</button>
+                </form>
+                <noscript>"Open your invitation in a browser with JavaScript enabled."</noscript>
+            </div>
+        },
+    )
+}
+
+pub fn join_review(id: uuid::Uuid, ice: &str, technician: &str, organization: &str, origin: &str) -> String {
+    participant_shell(
+        "Review request", true,
+        view! {
+            <div id="support" data-role="participant" data-session=id.to_string() data-control="0" data-mobile="1" data-ice=ice.to_string() data-state="authorizing">
+                <h1 id="participant-heading" data-live="Screen sharing">"Review request"</h1>
+                <p><strong>{technician.to_string()}</strong>" wants to see your screen."</p>
+                <p class="muted">{organization.to_string()}" · "{origin.to_string()}</p>
+                <p id="state" aria-live="polite">"Connecting…"</p>
+                <p id="peer" hidden=true></p>
+                <p id="error" class="flash bad" role="alert"></p>
+                <div id="screen-permissions">
+                    <p>"You choose a tab, window or screen. View only, for up to 2 hours. No sound or control."</p>
+                    <p>"Close private information first. Notifications may be visible and protected screens may look blank."</p>
+                </div>
+                <div id="decide" class="stack">
+                    <button type="button" id="allow" disabled=true>"Share screen"</button>
+                    <button type="button" id="decline" class="secondary">"Decline"</button>
+                </div>
+                <button type="button" id="end" class="bad" hidden=true>"Stop sharing"</button>
+                <p id="phone-remaining" aria-live="off"></p>
+                <div id="sas-box" class="sas" hidden=true>
+                    <strong>"Security code "</strong><span id="sas" class="mono"></span>
+                    <p>"Compare these six digits aloud. Stop immediately if they differ."</p>
+                </div>
+            </div>
+        },
+    )
+}
+
+pub fn computer_invite_on_phone(apple: bool) -> String {
+    participant_shell(
+        "Computer invitation",
+        false,
+        view! {
+            <div class="phone-install">
+                <p class="muted">"Flywat Support"</p>
+                <h1>"This invitation is for a computer"</h1>
+                <p>"Nothing was shared. Open the link or enter the code on the computer you want to show."</p>
+                <h2>"Need help with this phone?"</h2>
+                <p>{if apple {
+                    "Ask for a new invitation from Help someone. If you have Flywat Support installed, open the app and enter the new code."
+                } else {
+                    "Ask the person helping you to send a new invitation from Help someone. Open it in Flywat Support."
+                }}</p>
             </div>
         },
     )
@@ -5164,7 +5234,7 @@ mod tests {
                     assert!(!apple.contains(unexpected));
                 }
                 let html = mobile_page(join, available, false);
-                assert_eq!(html.contains("Need to install"), join);
+                assert_eq!(html.contains("First time?"), join);
                 assert_eq!(html.contains("/mobile/android.apk"), available);
                 assert_eq!(html.contains("9-digit join code"), join);
                 assert!(!html.contains("<form"));
@@ -5190,8 +5260,10 @@ mod tests {
         let stable = ctx();
         let start = |ctx: &PageCtx, orgs| support_list_page(ctx, vec![], orgs, None, None, true);
         let form = start(&context, orgs.clone());
-        assert!(form.contains("Share a phone screen"));
-        assert!(form.contains("Create phone invitation"));
+        assert!(form.contains("Help someone"));
+        assert_eq!(form.matches("Create invitation").count(), 1);
+        assert!(form.contains("Advanced support options"));
+        assert!(!form.contains("support-kind"));
         assert!(form.contains("up to 2 hours"));
         assert!(form.contains("/mobile/setup.png"));
         assert!(!start(&stable, orgs).contains("mobile-create"));

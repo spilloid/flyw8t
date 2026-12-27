@@ -279,3 +279,49 @@ async fn mobile_expired_denied_and_disconnected_sessions_cannot_resume() {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn one_invitation_explicit_review_is_bound_to_one_device() {
+    let (server, admin, org) = pilot().await;
+    let inv = issue(&server, &admin, org).await;
+    let origin = origin(&server).unwrap();
+    let body = form(&[("code", &inv.code)]);
+    for (ua, site) in [("Android", origin.as_str()), ("iPhone", origin.as_str()), ("Desktop", "https://elsewhere.invalid")] {
+        let response = server.request(Request::post("/mobile/join")
+        .header(header::HOST, server.addr.to_string())
+            .header(header::ORIGIN, site)
+            .header(header::USER_AGENT, ua)
+            .body(Body::from(body.clone())).unwrap()).await;
+        assert_eq!(response.status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(db_state(&server, inv.session).await, "waiting");
+    let response = server.request(Request::post("/mobile/join")
+        .header(header::HOST, server.addr.to_string())
+        .header(header::ORIGIN, origin.as_str())
+        .body(Body::from(body)).unwrap()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.body.contains("Share screen"));
+    assert!(!response.body.contains("screenshot-panel"));
+    let cookie = response.cookie().unwrap();
+    let raw = cookie.split_once('=').unwrap().1;
+    assert!(!response.body.contains(raw));
+    assert!(phone(&server,raw).await.is_none());
+    assert!(ws(&server, "/api/support/mobile/ws", &cookie, Some("https://elsewhere.invalid".into())).await.is_err());
+    let mut part = ws(&server, "/api/support/mobile/ws", &cookie, Some(origin.clone())).await.unwrap();
+    until_state(&mut part, "authorizing").await;
+    assert!(ws(&server, "/api/support/mobile/ws", &cookie, Some(origin)).await.is_err());
+    assert_eq!(redeem(&server,json!({"invite":inv.link_token})).await.status, StatusCode::NOT_FOUND);
+    send(&mut part,json!({"type":"decline"})).await;
+    assert_eq!(recv_kind(&mut part,"ended").await["state"],"rejected");
+    let computer = create_invite_in(&server,&admin,org).await;
+    for path in ["/s".to_string(), format!("/s/{}",computer.link_token)] {
+        let r = server.request(Request::get(&path).header(header::USER_AGENT,"iPhone")
+            .body(Body::empty()).unwrap()).await;
+        assert!(r.body.contains("invitation is for a computer"));
+        assert!(!r.body.contains(&computer.link_token));
+        assert!(!r.body.contains("<form"));
+    }
+    assert_eq!(db_state(&server,computer.session).await,"waiting");
+    server.stop().await;
+}

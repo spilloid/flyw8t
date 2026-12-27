@@ -14,12 +14,43 @@
 (() => {
   'use strict';
   const root = document.getElementById('support');
-  if (!root) return;
+  if (!root) {
+    const form = document.getElementById('join-request');
+    if (!form) return;
+    const hint = document.getElementById('join-hint');
+    const invite = location.hash.slice(1);
+    window.addEventListener('hashchange', () => { if (!location.hash || !invite) location.reload(); });
+    if (typeof navigator.mediaDevices?.getDisplayMedia !== 'function'
+        || typeof window.RTCPeerConnection?.generateCertificate !== 'function'
+        || typeof window.RTCDtlsTransport?.prototype?.getRemoteCertificates !== 'function') {
+      hint.textContent = 'This browser cannot share a verified screen. Open the same invitation in Chrome on your computer. Nothing was shared.';
+      return;
+    }
+    if (invite) {
+      if (!/^[A-Za-z0-9_-]{43}$/.test(invite)) {
+        hint.textContent = 'This link is incomplete. Ask for the original link or a new invitation.';
+        return;
+      }
+      const code = form.elements.namedItem('code');
+      code.disabled = true;
+      document.getElementById('manual-code').hidden = true;
+      // No network request, external URL, storage or hidden credential
+      // until the participant explicitly submits the review form.
+      form.addEventListener('formdata', event => {
+        const current = location.hash.slice(1);
+        if (/^[A-Za-z0-9_-]{43}$/.test(current)) event.formData.set('invite', current);
+      });
+    }
+    form.hidden = false;
+    return;
+  }
   const role = root.dataset.role;
   // A control session: the native helper captures and takes input (ADR-0012); this page only
   // consents, shows status, offers the helper and can end it.
   const control = root.dataset.control === '1';
-  const mobile = role === 'technician' && root.dataset.mobile === '1';
+  const mobile = root.dataset.mobile === '1';
+  const browserJoin = mobile && role === 'participant';
+  const noPicker = role === 'participant' && !control && typeof navigator.mediaDevices?.getDisplayMedia !== 'function';
   const sessionId = root.dataset.session || '';
   const ice = JSON.parse(root.dataset.ice || '[]');
   const $ = (id) => document.getElementById(id);
@@ -27,7 +58,7 @@
   const show = (id, on) => { const el = $(id); if (el) el.hidden = !on; };
   const path = role === 'technician'
     ? `/api/support/${sessionId}/ws`
-    : '/api/support/participant/ws';
+    : browserJoin ? '/api/support/mobile/ws' : '/api/support/participant/ws';
 
   let ws = null;
   let pc = null;
@@ -47,6 +78,7 @@
   let sessionLabel = $('state').textContent;
   let peerPresent = false;
   let frameReady = false;
+  let verifiedSender;
   let hint = '';
   let hintTimer;
   const routeDetails = role === 'technician' && $('connection-details');
@@ -123,6 +155,7 @@
         await navigator.clipboard.writeText(link.value);
         setText('mobile-copy-status', 'Link copied. Send it privately.');
       } catch (_) {
+        link.hidden = false;
         link.focus();
         link.select();
         setText('mobile-copy-status', 'Link selected. Use Copy on your device.');
@@ -178,7 +211,7 @@
 
   function contextHint(state) {
     if (mobile && state === 'waiting') return $('mobile-invite') ? '' : 'Choose New invitation to replace a lost link or code.';
-    if (mobile && state === 'authorizing') return 'Ask them to review the request, tap Share screen and choose Entire screen for help across apps.';
+    if (mobile && state === 'authorizing') return 'Ask them to check your name and choose Share screen.';
     if (state === 'interrupted') return 'The screen connection was interrupted. Check that both devices are still online.';
     if (role === 'technician') {
       if (state === 'created' || state === 'waiting') return 'Send the participant the invitation link or code.';
@@ -206,15 +239,18 @@
       state = 'connecting';
       label = 'Waiting for the screen';
     }
-    if (mobile) {
+    if (mobile && !browserJoin) {
       label = ({
-        waiting: 'Waiting for the phone to join',
-        authorizing: 'Waiting for approval on the phone',
-        connecting: 'Connecting to the phone…',
+        waiting: 'Waiting for them to join',
+        authorizing: 'Waiting for approval',
+        connecting: 'Connecting…',
         connected: 'Live · View only',
       })[state] || label;
       if (state !== 'waiting') clearInvite();
       show('mobile-replace', state === 'waiting');
+    }
+    if (role === 'participant' && state === 'authorizing') {
+      label = noPicker ? 'This browser cannot share a screen. Decline and ask for a new invitation on a supported device.' : 'Review the request, then allow or decline.';
     }
     root.dataset.state = state;
     setText('state', label);
@@ -223,7 +259,8 @@
     if (role === 'participant') {
       const heading = $('participant-heading');
       if (state !== 'authorizing' && heading?.dataset.live) setText('participant-heading', heading.dataset.live);
-      show('screen-permissions', state === 'authorizing');
+      if (browserJoin && state === 'authorizing') $('allow').disabled = !peerPresent || noPicker;
+      show('screen-permissions', state === 'authorizing' && !noPicker);
       show('decide', state === 'authorizing');
       show('helper-box', control && state === 'awaiting_helper');
       show('end', live);
@@ -371,7 +408,7 @@
       return true;
     }
     if (mobile && (!remote[0]?.byteLength || transport.state !== 'connected')) {
-      endHere('connection_failed', 'Stopped because the phone certificate could not be verified.');
+      endHere('connection_failed', 'Stopped because the peer certificate could not be verified.');
       return false;
     }
     const theirs = await sha256(remote[0]);
@@ -389,6 +426,12 @@
     const [tech, part] = role === 'technician' ? [mine, theirs] : [theirs, mine];
     const code = await securityCode(sessionId, tech, part);
     if (stale(conn, mine0)) return false;
+    if (browserJoin) {
+      // Only attach the human-selected track to a verified transport.
+      if (!verifiedSender || !checkPhone() || stale(conn, mine0)) return false;
+      await verifiedSender.replaceTrack(stream.getVideoTracks()[0]);
+      if (stale(conn, mine0)) return false;
+    }
     root.dataset.sas = 'shown';
     setText('sas', `${code.slice(0, 3)} ${code.slice(3)}`);
     show('sas-box', true);
@@ -433,7 +476,7 @@
     let reported = false;
     let securityCheckStarted = false;
     let securityReady = false;
-    let playing = !mobile;
+    let playing = !mobile || browserJoin;
     let frameGeneration = 0;
     // Once interrupted, an already decoded frame may still be visible in the element.
     // A fresh frame confirms recovery even if the server still has both original reports.
@@ -502,7 +545,7 @@
         void checkBeforeReporting();
       } else if (conn.connectionState === 'disconnected' || conn.connectionState === 'failed') {
         if (mobile) {
-          endHere('connection_failed', 'Phone connection lost. Sharing stopped.');
+          endHere('connection_failed', 'Connection lost. Sharing stopped.');
           return;
         }
         screenshots.clear(true);
@@ -519,14 +562,14 @@
       shown = true;
       if (video) {
         if (mobile) {
-          e.track.onended = () => endHere('closed', 'The phone stopped sharing.');
+          e.track.onended = () => endHere('closed', 'Sharing stopped.');
           video.muted = true;
           video.playsInline = true;
           video.srcObject = new MediaStream([e.track]);
           // A paused element can still report decoded frames. Require actual
           // playback before allowing this viewer to report a live session.
           const playbackFailed = () => {
-            if (!stale(conn, mine)) endHere('connection_failed', 'Phone video stopped playing. Start a new invitation in Chrome.');
+            if (!stale(conn, mine)) endHere('connection_failed', 'Video stopped playing. Start a new invitation in Chrome.');
           };
           video.onpause = playbackFailed;
           video.play().then(() => {
@@ -547,7 +590,7 @@
 
   async function onSignal(data) {
     if (ended) return;
-    if (mobile && (!committed || !['connecting', 'connected'].includes(sessionState))) {
+    if (mobile && ((!browserJoin && !committed) || !['connecting', 'connected'].includes(sessionState))) {
       endHere('connection_failed', 'Stopped because signaling arrived before approval and verification.');
       return;
     }
@@ -594,7 +637,11 @@
     if (stale(undefined, mine) || pc || !stream) return;
     newPeerConnection();
     const conn = pc;
-    stream.getVideoTracks().slice(0, 1).forEach((track) => conn.addTrack(track, stream));
+    if (browserJoin) {
+      verifiedSender = conn.addTransceiver('video', { direction: 'sendonly' }).sender;
+    } else {
+      stream.getVideoTracks().slice(0, 1).forEach((track) => conn.addTrack(track, stream));
+    }
     const offer = await conn.createOffer();
     if (stale(conn, mine)) return;
     await conn.setLocalDescription(offer);
@@ -683,7 +730,7 @@
       }
     };
     ws.onmessage = mobile ? event => handleMessage(event).catch(() => {
-      endHere('connection_failed', 'Could not verify the phone connection. Sharing stopped.');
+      endHere('connection_failed', 'Could not verify the connection. Sharing stopped.');
     }) : handleMessage;
     // Without the server, nobody could end this session through it: end it here.
     const lost = () => finish('connection_failed', 'Disconnected from the server, so the session was stopped here. Reload the page to see its state.');
@@ -693,6 +740,7 @@
 
   if (role === 'participant') {
     const allow = $('allow');
+    if (noPicker) { allow.hidden = true; allow.disabled = true; }
     allow.addEventListener('click', async () => {
       if (ended || allow.disabled) return;
       if (control) {
@@ -722,7 +770,15 @@
         return;
       }
       stream = chosen;
-      screenshots.watchSource(stream, stream.getVideoTracks()[0]);
+      if (browserJoin) {
+        if (stream.getTracks().length !== 1 || stream.getVideoTracks().length !== 1) {
+          refuseTopology();
+          return;
+        }
+        tightenDeadline(phoneLimitMs);
+        if (!checkPhone()) return;
+      }
+      screenshots?.watchSource(stream, stream.getVideoTracks()[0]);
       // The browser's own "Stop sharing" button ends the session.
       stream.getTracks().forEach((t) => { t.onended = () => endHere('closed', 'You stopped sharing. The session has ended.'); });
       send({ type: 'approve' });
@@ -735,6 +791,7 @@
     }
     $('decline').addEventListener('click', () => {
       send({ type: 'decline' });
+      if (browserJoin) ws?.close();
       finish('rejected', 'Declined');
     });
     $('end').addEventListener('click', () => endHere('closed', 'You ended the session.'));
@@ -756,7 +813,11 @@
   }
   window.addEventListener('pagehide', () => endHere('closed', 'Ended'));
   if (root.dataset.state !== 'ended') {
-    if (mobile) bindPhoneViewer();
+    if (browserJoin) {
+      document.addEventListener('visibilitychange', checkPhone);
+      phoneTimer = setInterval(checkPhone, 500);
+      checkPhone();
+    } else if (mobile) bindPhoneViewer();
     if (!ended) connect();
   }
 })();
