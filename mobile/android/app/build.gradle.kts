@@ -22,8 +22,8 @@ android {
         minSdk = 29
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = if (alpha) 2 else 5
-        versionName = if (alpha) "0.1.1" else "0.5.0"
+        versionCode = if (alpha) 3 else 5
+        versionName = if (alpha) "0.1.2" else "0.5.0"
         manifestPlaceholders["supportName"] = supportName
         buildConfigField("String", "ORIGIN", "\"https://$host\"")
         manifestPlaceholders["supportHost"] = host

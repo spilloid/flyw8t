@@ -23,7 +23,7 @@ def verify(args):
     product = "flywat" if alpha else "flyw8t"
     package = f"us.spillerstech.{product}.support"
     host = args.host or f"{product}.spillerstech.us"
-    version, code = ("0.1.1", 2) if alpha else ("0.5.0", 5)
+    version, code = ("0.1.2", 3) if alpha else ("0.5.0", 5)
     require(apk.is_file() and apk.stat().st_size <= 96 * 1024 * 1024, "Bad APK size")
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     if args.sha256:

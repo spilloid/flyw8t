@@ -9,7 +9,7 @@ Use an isolated Linux Android builder with JDK 17, Gradle 9.6.1, SDK platform 36
 | Channel | Public host | Application ID | Current source |
 | --- | --- | --- | --- |
 | Production | `flyw8t.spillerstech.us` | `us.spillerstech.flyw8t.support` | 0.5.0 (5) |
-| Alpha | `flywat.spillerstech.us` | `us.spillerstech.flywat.support` | 0.1.1 (2) |
+| Alpha | `flywat.spillerstech.us` | `us.spillerstech.flywat.support` | 0.1.2 (3) |
 
 These packages can coexist on a device. Each accepts only HTTPS links for its compiled host under `/mobile/join`. For self-hosting, build with your own host and select the same channel as the server. The Kotlin namespace is shared between builds. The application ID controls installation and domain association.
 
