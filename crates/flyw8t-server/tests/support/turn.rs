@@ -149,3 +149,36 @@ async fn verify_invitation(alpha: bool) {
     }
     server.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn missing_cloudflare_permit_preserves_direct_support() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(&fresh_database().await);
+    cfg.mobile_support = true;
+    cfg.mobile_ice_servers = Some(r#"[{"urls":"stun:direct.example:3478"}]"#.into());
+    cfg.turn = TurnConfig::from_settings(|k| match k {
+        "FLYW8T_TURN_PROVIDER" => Some("cloudflare".into()),
+        "FLYW8T_TURN_KEY_ID" => Some("a".repeat(32)),
+        "FLYW8T_TURN_API_TOKEN" => Some("b".repeat(64)),
+        "FLYW8T_TURN_PERMIT_FILE" => Some(root.path().join("missing").display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let server = start(cfg).await;
+    let admin = server.admin_sudo().await;
+    let org = admin.create_org(&server, "Direct").await.to_string();
+    let invite = admin
+        .post(
+            &server,
+            "/support",
+            &[("organization", &org), ("capability", "mobile")],
+        )
+        .await;
+    assert_eq!(invite.status, StatusCode::OK);
+    assert!(invite.body.contains("stun:direct.example:3478"));
+    assert!(!invite.body.contains("turn.cloudflare.com"));
+    assert!(!invite.body.contains("iceTransportPolicy"));
+    assert!(!invite.body.contains(&"b".repeat(64)));
+    server.stop().await;
+}

@@ -1,5 +1,7 @@
 //! Optional short-lived TURN credentials. Only the owning support viewer and
 //! explicitly bound participants reach this code. No public mint endpoint.
+mod budget;
+
 use super::{mobile, Side, AUTHORIZING_TIMEOUT_SECS, CONNECTING_TIMEOUT_SECS, SESSION_CAP_SECS};
 use crate::Shared;
 use anyhow::{ensure, Context, Result};
@@ -26,6 +28,7 @@ enum Provider {
     Cloudflare {
         id: String,
         token: String,
+        budget: Option<budget::Budget>,
     },
 }
 
@@ -47,7 +50,16 @@ impl TurnConfig {
         let secret = var("FLYW8T_TURN_SECRET");
         let id = var("FLYW8T_TURN_KEY_ID");
         let token = var("FLYW8T_TURN_API_TOKEN");
-        let provider = match var("FLYW8T_TURN_PROVIDER").as_deref() {
+        let selected = var("FLYW8T_TURN_PROVIDER");
+        let permit = var("FLYW8T_TURN_PERMIT_FILE");
+        if let Some(path) = &permit {
+            ensure!(
+                selected.as_deref() == Some("cloudflare")
+                    && std::path::Path::new(path).is_absolute(),
+                "FLYW8T_TURN_PERMIT_FILE requires Cloudflare and an absolute path"
+            );
+        }
+        let provider = match selected.as_deref() {
             None | Some("none") => {
                 ensure!(
                     !force_relay
@@ -108,7 +120,11 @@ impl TurnConfig {
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))),
                     "FLYW8T_TURN_API_TOKEN must be a Cloudflare Realtime TURN key secret"
                 );
-                Some(Provider::Cloudflare { id, token })
+                Some(Provider::Cloudflare {
+                    id,
+                    token,
+                    budget: permit.map(|path| budget::Budget::new(path.into())),
+                })
             }
             _ => anyhow::bail!("FLYW8T_TURN_PROVIDER must be none, coturn or cloudflare"),
         };
@@ -253,7 +269,9 @@ async fn cloudflare(id: &str, token: &str, ttl: u64) -> Option<Vec<Value>> {
         .post(endpoint)
         .bearer_auth(token)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(json!({"ttl":ttl}).to_string())
+        .body(
+            json!({"ttl":ttl, "customIdentifier":Uuid::new_v4().simple().to_string()}).to_string(),
+        )
         .send()
         .await
         .ok()?;
@@ -340,12 +358,30 @@ async fn servers(state: &Shared, id: Uuid, side: Side, unified: bool) -> Vec<Val
             let expires = time::OffsetDateTime::now_utc().unix_timestamp() + ttl as i64;
             base.push(coturn(urls, key, expires, Uuid::new_v4()));
         }
-        Provider::Cloudflare { id: key, token } => {
-            match cloudflare(key, token, ttl).await {
-                Some(extra) if eligible(state, id, side).await => base.extend(extra),
-                // Never log upstream errors, URLs, headers or response bodies.
-                None => tracing::warn!("attended TURN credentials unavailable"),
-                _ => {}
+        Provider::Cloudflare {
+            id: key,
+            token,
+            budget,
+        } => {
+            if let Some(guard) = budget {
+                if !guard.permitted().await {
+                    return base;
+                }
+            }
+            // Never log upstream errors, URLs, headers or response bodies.
+            let Some(extra) = cloudflare(key, token, ttl).await else {
+                tracing::warn!("attended TURN credentials unavailable");
+                return base;
+            };
+            // The permit or the invitation can expire while the issuer responds.
+            // Track issued credentials even if the session has just ended.
+            if let Some(guard) = budget {
+                if !guard.register(key, token, ttl, &extra).await {
+                    return base;
+                }
+            }
+            if eligible(state, id, side).await {
+                base.extend(extra);
             }
         }
     }

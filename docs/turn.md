@@ -217,6 +217,16 @@ missing series produces an error even on an unused account. If permissions,
 retention or query limits prevent the full check, investigate the missing
 coverage before activation. Do not treat these estimates as a spending cap.
 
+### Optional usage cutoff for Cloudflare
+
+Set `FLYW8T_TURN_PERMIT_FILE` to an absolute path on a read-only mount shared with an independent usage monitor. Configure this only for Cloudflare. Without that setting, provider configuration alone enables issuance, with no usage cutoff.
+
+The monitor writes a regular file by atomic replacement. Its entire contents are a Unix expiry time in decimal seconds followed by one newline. Refresh every minute, with expiry at most 180 seconds in the future. Remove the file when usage reaches the configured threshold or a measurement fails. Keep writing and reading permissions separate. On Kubernetes, use a memory-backed emptyDir, writable only by the monitor. The monitor needs access to account analytics. Keep the TURN key exclusively in the server.
+
+The server checks before requesting credentials and again before returning them. A missing, malformed or stale permit leaves direct connectivity available and stops new relay grants. The server requests [early revocation](https://developers.cloudflare.com/realtime/turn/generate-credentials/#revoke-credentials) of tracked grants. Revocation is best effort. Tracking is bounded, held in memory and lost after a restart. Provider outages, outstanding allocations and telemetry latency can delay the cutoff.
+
+For example, warn at 750 GB and stop issuance at 900 GB (900,000,000,000 bytes) across 32 UTC dates. Include SFU and adapter egress or independently confirm they are unused. The standalone check above covers TURN only and cannot grant permits. Compare both sides of each threshold with synthetic samples. Test a failed query, stale and missing files and direct playback with the cutoff active. Never test by consuming the allowance.
+
 ### coturn
 
 Keep the metrics listener private. Feed the monitor one aggregated line from
