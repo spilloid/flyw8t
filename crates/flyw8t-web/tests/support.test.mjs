@@ -345,6 +345,35 @@ test('phone Stop queues its cause after capture stops and before RTC closes, eve
   assert.equal(p.ws.readyState, 3);
 });
 
+for (const cause of ['button', 'track-ended', 'heartbeat-timeout']) {
+  test(`synchronous capture onended during stop preserves the first phone cause: ${cause}`, async () => {
+    const p = await mobileParticipant({ relay: false });
+    await p.recv(state('connected'));
+    const events = [];
+    p.track.stop = function () {
+      events.push('stop');
+      if (this.stopped) return;
+      this.stopped = true;
+      this.onended(); // A capture callback can run before stop() returns.
+    };
+    const send = p.ws.send.bind(p.ws);
+    p.ws.send = message => {
+      const report = JSON.parse(message);
+      if (report.type === 'end') events.push(p.peers[0].closed ? 'late' : report.cause);
+      send(message);
+    };
+    if (cause === 'button') p.el('end').click();
+    if (cause === 'track-ended') p.track.onended();
+    if (cause === 'heartbeat-timeout') p.advance(15000);
+    assert.deepEqual(events, ['stop', cause]);
+    assert.ok(p.track.stopped && p.peers[0].closed && p.ws.readyState === 3);
+    p.track.onended();
+    p.windowHandlers.pagehide();
+    assert.deepEqual(p.sent('end'), [{ type: 'end', cause }]);
+    assert.equal(p.sas(), '');
+  });
+}
+
 test('automatic viewer and phone termination never report a manual button', async () => {
   const t = await livePhone();
   t.track.onended();
