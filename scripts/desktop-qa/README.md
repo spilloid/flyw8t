@@ -20,7 +20,7 @@ The enrolled browser case provisions a disposable grant signer, verifies the sig
 
 ## Signed-out Windows VM
 
-Use an isolated, disposable FLYW8T-LAB VM 104 with RDP disabled and a private test network. Build the installed Windows x64 agent with `--features sign-in-console`. Keep the isolated database, browser profile and TLS handoff private. The test never enters a Windows credential or approves an attended request.
+Use an isolated, disposable Windows test VM with RDP disabled and a private test network. Build the installed Windows x64 agent with `--features sign-in-console`. Keep the isolated database, browser profile and TLS handoff private. The test never enters a Windows credential or approves an attended request.
 
 ```sh
 FLYW8T_INSTALLED_WINDOWS_VM=104 FLYW8T_TEST_COLD_BOOT=1 \

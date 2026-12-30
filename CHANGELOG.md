@@ -2,6 +2,13 @@
 
 All notable changes to flyw8t. Dates are UTC.
 
+## Unreleased
+
+- Bring the Lookout to sign-in, the console, installation icons and the production Android artwork. Keep Flywat’s separate Android identity. Respect reduced motion.
+- Explore a synthetic fleet and job history on the product site without an account.
+- Report desktop policy and attempt outcomes through scoped MCP reads. Improve stale-session rejection, video pacing and Stop handling.
+- Keep experimental Windows sign-in support disabled by default. Issue #57 remains open for end-to-end Windows authentication and physical acceptance.
+
 ## 0.5.0 — 2026-12-27
 
 - Share a screen with an explicit invitation and permission in compatible browsers, including Safari on iOS 27. Verify the six digits before sharing content. Stop on either device. Phone sharing ends automatically after two hours.

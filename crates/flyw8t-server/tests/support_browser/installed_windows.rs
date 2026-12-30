@@ -10,7 +10,7 @@
 //! Manual confirmation requires typing-confirmed <attempt UUID> after inspecting Notepad.
 //! For the independent test page use FLYW8T_TEST_TYPING=1. See scripts/desktop-qa/README.md.
 //! FLYW8T_TEST_CONSENT_MATRIX=1 on VM 107 starts in Ask first. See docs/desktop-acceptance.md.
-//! FLYW8T_TEST_COLD_BOOT=1 tests signed-out VM 104 only. Additionally set
+//! FLYW8T_TEST_COLD_BOOT=1 tests only the isolated signed-out fixture. Additionally set
 //! FLYW8T_TEST_POWER_CYCLE=1 to pause after policy confirmation for an independently
 //! observed guest shutdown and cold start. A changed connection alone proves no reboot.
 //! FLYW8T_TEST_STOP_SHORTCUT=1 adds an independent console Stop on view and

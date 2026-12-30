@@ -33,6 +33,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          PROPTEST_CASES: "5000"
       - name: Build the Windows client and console for desktop integration testing
         run: cargo build --locked -p flyw8t-agent -p flyw8t-technician -p flyw8t-server --target x86_64-pc-windows-msvc
       - name: Build the attended viewing helper on Windows
@@ -68,6 +70,13 @@ jobs:
           cargo test --locked --target x86_64-pc-windows-msvc -p flyw8t-server --test windows_installer -- --ignored
       - name: Check the Windows release key pin on NTFS
         run: cargo test --locked --target x86_64-pc-windows-msvc -p flyw8t-agent --lib update_verify::key_pin::tests::first_pin_wins_and_insecure_or_damaged_files_fail_closed -- --exact --ignored
+      # Keep this last and separate from the default installed-agent exercises.
+      # No ignored pilot tests, artifact upload, signing or enrollment.
+      - name: Test the experimental Windows console build in isolation
+        run: |
+          cargo build --locked -p flyw8t-agent --features sign-in-console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p flyw8t-agent --features sign-in-console --lib
       - name: Diagnose cold Windows PowerShell startup (observations only)
         if: always()
         run: ./scripts/diagnose-powershell-startup.ps1
@@ -95,6 +104,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+      - name: Verify the product site before publication
+        run: dbus-run-session -- node scripts/check-product-site.mjs
       - name: Exercise phone, terminal and usage safeguards
         run: |
           node --test crates/flyw8t-web/tests/*.test.mjs

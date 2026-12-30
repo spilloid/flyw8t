@@ -1,5 +1,20 @@
 # Development process log
 
+## 2026-12-30 · #57 and Lookout integration
+
+Reviewed the branch against `0cb8350`. The agent advertises the experimental
+surface only with a feature build and pinned authority. A state observation
+alone cannot authorize access. Admission must match the requested desktop,
+current policy and signed grant. Keep the build separate from installed-agent
+checks and leave physical sign-in acceptance open. The MCP check uses the
+pre-change inventory and compares scoped desktop observations with the test
+server. Interactive console automation remains outside the proven read paths.
+
+The model test previously replaced the environment case count with 400.
+Honor higher counts so the Windows CI run can request 5,000 cases. The product
+site check runs before merge as well as during Pages publication. This is a
+source review and automated qualification, with independent review outstanding.
+
 ## 2026-12-26 · #57 Flywat deployment
 
 Ported the scoped desktop commits to the existing alpha lineage. A fleet regression exposed a missing alpha enrollment command. Corrected it and checked all 18 fleet cases with fresh sources and the enrolled Chromium scenario again. The alpha workspace and Windows agent passed strict Clippy. The [deployment record](desktop-acceptance.md#hosted-flywat-alpha--2026-12-26-utc) includes hosted CI, provenance, the running digest and limits. No ARC listener was available. The assigned hosted jobs ran on GitHub. The [architecture review](research/windows-console-continuity.md) covers the five lifetimes and the ordered gaps. Implementation and review were same-family.
