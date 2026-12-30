@@ -44,16 +44,72 @@ pub async fn devices(
     Ok(Json(queries::devices(&state, &p, &filter).await?))
 }
 
+#[derive(Serialize)]
+pub struct DeviceResponse {
+    #[serde(flatten)]
+    device: DeviceDetail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<DesktopObservation>,
+}
+
+/// Only scoped status, never desktop targets, tickets or browser authority.
+#[derive(Serialize)]
+struct DesktopObservation {
+    #[serde(flatten)]
+    policy: flyw8t_web::model::DesktopPolicyView,
+    console: Option<flyw8t_protocol::desktop::ConsoleState>,
+    target_reported: bool,
+    /// Preflight only. Browser admission still checks the real session and passkey.
+    surface: Option<flyw8t_domain::desktop::PhysicalDesktop>,
+    signer_matched: bool,
+}
+
 pub async fn device(
     State(state): State<Shared>,
     ApiUser(p): ApiUser,
     Path(id): Path<Uuid>,
-) -> AppResult<Json<DeviceDetail>> {
+) -> AppResult<Json<DeviceResponse>> {
     p.require(Permission::ViewDevices)?;
-    queries::device(&state, &p, id)
+    let device = queries::device(&state, &p, id)
         .await?
-        .map(Json)
-        .ok_or(AppError::NotFound)
+        .ok_or(AppError::NotFound)?;
+    let desktop = crate::desktop_policy::effective(&state.db, device.row.organization.id, id)
+        .await?
+        .map(|policy| {
+            let connection = state.registry.current_conn(id);
+            let status = state.registry.desktop_status(id);
+            let signer_matched = connection.is_some_and(|conn| {
+                state.registry.has_capability(
+                    id,
+                    conn,
+                    flyw8t_protocol::desktop::CAP_SIGNED_DESKTOP,
+                ) && crate::desktop_admission::check_signer(&state, id, conn).is_ok()
+            });
+            let status = status
+                .as_ref()
+                .filter(|_| connection.is_some() && state.registry.current_conn(id) == connection);
+            let surface = connection.and_then(|conn| {
+                use flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS;
+                if !crate::desktop_receipts::api_permitted(&p)
+                    || !state
+                        .registry
+                        .has_capability(id, conn, CAP_DESKTOP_RECEIPTS)
+                    || crate::desktop_admission::check_signer(&state, id, conn).is_err()
+                {
+                    return None;
+                }
+                let (surface, _) = crate::desktop_admission::resolve(&p, policy, status?).ok()?;
+                (state.registry.current_conn(id) == Some(conn)).then_some(surface)
+            });
+            DesktopObservation {
+                surface,
+                policy: policy.observation(status, false),
+                console: status.and_then(|s| s.console),
+                target_reported: status.is_some_and(|s| !s.targets.is_empty()),
+                signer_matched: signer_matched && status.is_some(),
+            }
+        });
+    Ok(Json(DeviceResponse { device, desktop }))
 }
 
 #[derive(Deserialize)]

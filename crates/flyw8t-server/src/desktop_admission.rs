@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use flyw8t_domain::{Permission, Role};
 use flyw8t_protocol::desktop::{
-    AppliedPolicy, ConsentMode, ConsoleState, DesktopStatus, CAP_DESKTOP_RECEIPTS,
+    AppliedPolicy, ConsentMode, ConsoleState, DesktopStatus, PhysicalDesktop, CAP_DESKTOP_RECEIPTS,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -30,6 +30,7 @@ pub(crate) struct Request {
     pub control: bool,
     pub policy: EffectivePolicy,
     pub target: Uuid,
+    pub desktop: PhysicalDesktop,
     pub consent: ConsentMode,
     pub session: Uuid,
     user: Uuid,
@@ -199,7 +200,7 @@ pub(crate) fn resolve(
     p: &Principal,
     policy: EffectivePolicy,
     s: &DesktopStatus,
-) -> Result<ConsentMode, &'static str> {
+) -> Result<(PhysicalDesktop, ConsentMode), &'static str> {
     if s.policy != policy.applied() {
         return Err("The Windows agent has not applied this policy yet.");
     }
@@ -215,11 +216,19 @@ pub(crate) fn resolve(
             (None, _) => "This agent requires an unlocked Windows desktop. Sign in or unlock Windows locally, then refresh.",
         });
     }
-    Ok(if unattended {
-        ConsentMode::NotifyWithStop
-    } else {
-        ConsentMode::AskFirst
-    })
+    match (s.console, unattended) {
+        (Some(ConsoleState::SignedOut), true) => {
+            Ok((PhysicalDesktop::SignIn, ConsentMode::NotifyWithStop))
+        }
+        (Some(ConsoleState::SignedOut), false) => {
+            Err("Windows sign-in requires authorized unattended access and endpoint opt-in.")
+        }
+        (Some(ConsoleState::Locked | ConsoleState::Unavailable), _) => {
+            Err("Windows console unavailable.")
+        }
+        (_, true) => Ok((PhysicalDesktop::SignedIn, ConsentMode::NotifyWithStop)),
+        (_, false) => Ok((PhysicalDesktop::SignedIn, ConsentMode::AskFirst)),
+    }
 }
 
 /// Require agreement in both directions. A server with a key never falls back
@@ -289,7 +298,7 @@ async fn check(
     let lab = state.desktop_alpha.is_armed_for(device);
     #[cfg(not(feature = "desktop-pilot"))]
     let lab = false;
-    let (choices, consent) = if lab {
+    let (choices, desktop, consent) = if lab {
         #[cfg(feature = "desktop-pilot")]
         if p.role != Role::Admin
             || policy.source == flyw8t_web::model::DesktopPolicySource::Company
@@ -298,14 +307,19 @@ async fn check(
         {
             return Err(AppError::Forbidden);
         }
-        (vec![connection], ConsentMode::AskFirst)
+        (
+            vec![connection],
+            PhysicalDesktop::SignedIn,
+            ConsentMode::AskFirst,
+        )
     } else {
         let status = state
             .registry
             .desktop_status(device)
             .ok_or_else(|| AppError::Conflict(WAITING.into()))?;
         check_signer(state, device, connection).map_err(|msg| AppError::Conflict(msg.into()))?;
-        let consent = resolve(p, policy, &status).map_err(|msg| AppError::Conflict(msg.into()))?;
+        let (desktop, consent) =
+            resolve(p, policy, &status).map_err(|msg| AppError::Conflict(msg.into()))?;
         if !state
             .registry
             .has_capability(device, connection, CAP_DESKTOP_RECEIPTS)
@@ -314,7 +328,7 @@ async fn check(
                 "Agent session receipts unavailable.".into(),
             ));
         }
-        (status.targets, consent)
+        (status.targets, desktop, consent)
     };
     let target = match target {
         Some(id) if choices.contains(&id) => id,
@@ -330,6 +344,7 @@ async fn check(
             control,
             policy,
             target,
+            desktop,
             consent,
             session,
             user: p.user_id,
@@ -375,6 +390,8 @@ pub(crate) struct Start {
     resume: Option<Uuid>,
     #[serde(default)]
     unattended: bool,
+    #[serde(default)]
+    sign_in: bool,
 }
 
 pub(crate) async fn admit(
@@ -396,6 +413,15 @@ pub(crate) async fn admit(
         state.desktop_requests.discard_return(&p, start.resume);
         return Err(AppError::Conflict(
             "Desktop consent changed. Refresh the device page before connecting.".into(),
+        ));
+    }
+    // A page for an unlocked user must never start a sign-in session or
+    // vice versa, even before the first ticket binds the opaque target.
+    if start.sign_in != (c.request.desktop == PhysicalDesktop::SignIn) {
+        state.desktop_requests.discard_return(&p, start.resume);
+        return Err(AppError::Conflict(
+            "The Windows session changed. Refresh the device page and choose the current desktop."
+                .into(),
         ));
     }
     if c.request.target.is_nil() {
@@ -498,6 +524,7 @@ mod tests {
                 source: flyw8t_web::model::DesktopPolicySource::Company,
             },
             target: Uuid::new_v4(),
+            desktop: PhysicalDesktop::SignedIn,
             consent: ConsentMode::AskFirst,
             session: Uuid::new_v4(),
             user: Uuid::new_v4(),

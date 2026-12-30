@@ -25,7 +25,9 @@ pub const STYLESHEET: &str = concat!(
     "\n",
     include_str!("device.css"),
     "\n",
-    include_str!("palette.css")
+    include_str!("palette.css"),
+    "\n",
+    include_str!("brand.css")
 );
 
 pub const CONSOLE_JS: &str = concat!(
@@ -62,6 +64,16 @@ pub const CONSOLE_ASSETS: &[(&str, &str, &[u8])] = &[
         "mark.svg",
         "image/svg+xml",
         include_bytes!("vendor/console/mark.svg"),
+    ),
+    (
+        "wordmark.svg",
+        "image/svg+xml",
+        include_bytes!("vendor/console/wordmark.svg"),
+    ),
+    (
+        "wordmark-ink.svg",
+        "image/svg+xml",
+        include_bytes!("vendor/console/wordmark-ink.svg"),
     ),
     (
         "inter-license.txt",
@@ -114,6 +126,7 @@ pub const MANIFEST: &str = include_str!("manifest.webmanifest");
 
 /// Home-screen icons, served at `/static/icons/<name>`.
 pub const APP_ICONS: &[(&str, &str, &[u8])] = &[
+    ("app.svg", "image/svg+xml", include_bytes!("icons/app.svg")),
     (
         "icon-192.png",
         "image/png",

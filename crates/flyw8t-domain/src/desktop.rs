@@ -66,6 +66,16 @@ pub enum State {
     OutcomeUnknown,
 }
 
+/// Stored evidence for the initiating operator. This projection deliberately
+/// carries no workstation, viewer or connection credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptStatus {
+    pub device_id: Uuid,
+    pub attempt_id: Uuid,
+    pub state: State,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditKind {
     Started,

@@ -1,8 +1,7 @@
-//! Runs only in the interactive user's participant after local authorization.
-//! Bound to the ordinary, unlocked physical desktop. Never switches desktops.
+//! Runs inside one authorized participant. Never switches desktops.
 use crate::desktop_policy::ordinary_desktop;
 use anyhow::{ensure, Result};
-use flyw8t_protocol::desktop::{Capability, DesktopInput};
+use flyw8t_protocol::desktop::{Capability, DesktopInput, PhysicalDesktop};
 use std::{
     collections::BTreeSet,
     mem::size_of,
@@ -27,6 +26,7 @@ pub(crate) const MAX_GRANT_LIFETIME: Duration = Duration::from_secs(305);
 #[derive(Clone)]
 pub(crate) struct DesktopPermit {
     session: u32,
+    surface: PhysicalDesktop,
     state: Arc<DesktopState>,
 }
 
@@ -41,7 +41,15 @@ impl DesktopPermit {
     pub(crate) fn new(session: u32) -> Self {
         Self {
             session,
+            surface: PhysicalDesktop::SignedIn,
             state: Arc::new(DesktopState::default()),
+        }
+    }
+
+    pub(crate) fn sign_in(session: u32) -> Self {
+        Self {
+            surface: PhysicalDesktop::SignIn,
+            ..Self::new(session)
         }
     }
 
@@ -77,7 +85,13 @@ impl DesktopPermit {
     }
 
     fn current(&self) -> bool {
-        self.verify_desktop(|| ordinary_desktop(self.session))
+        self.verify_desktop(|| {
+            if self.surface == PhysicalDesktop::SignIn {
+                crate::desktop_policy::sign_in_desktop(self.session)
+            } else {
+                ordinary_desktop(self.session)
+            }
+        })
     }
 
     fn verify_desktop(&self, observed: impl FnOnce() -> bool) -> bool {
@@ -138,7 +152,17 @@ impl GrantDeadline {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) enum MediaFailure {
+    Display,
+    Encoder(Option<i32>),
+    Capture,
+    Encode(Option<i32>),
+    Transport,
+}
+
 pub(crate) struct Media {
+    failure: Arc<std::sync::OnceLock<MediaFailure>>,
     commands: mpsc::SyncSender<DesktopInput>,
     pictures: async_queue::Receiver<Vec<u8>>,
     worker: Option<std::thread::JoinHandle<bool>>,
@@ -153,20 +177,34 @@ impl Media {
     ) -> Result<Self> {
         let (commands, rx) = mpsc::sync_channel(INPUT_BUFFER);
         let (tx, pictures) = async_queue::channel(2);
+        let failure = Arc::new(std::sync::OnceLock::new());
+        let report = failure.clone();
         let worker_desktop = desktop.clone();
         let worker = std::thread::Builder::new()
             .name("flyw8t-user-display".into())
             .spawn(move || {
                 let mut held = Held::default();
-                let _ = run(&worker_desktop, capability, rx, tx, &mut held, deadline);
+                let _ = run(
+                    &worker_desktop,
+                    capability,
+                    rx,
+                    tx,
+                    &mut held,
+                    deadline,
+                    &report,
+                );
                 held.release(&worker_desktop)
             })?;
         Ok(Self {
+            failure,
             commands,
             pictures,
             worker: Some(worker),
             desktop,
         })
+    }
+    pub fn failure(&self) -> Option<MediaFailure> {
+        self.failure.get().copied()
     }
     pub async fn next(&mut self) -> Option<Vec<u8>> {
         self.pictures.recv().await
@@ -201,26 +239,47 @@ fn run(
     pictures: async_queue::Sender<Vec<u8>>,
     held: &mut Held,
     deadline: GrantDeadline,
+    failure: &std::sync::OnceLock<MediaFailure>,
 ) -> Result<()> {
+    let failed = |stage| {
+        let _ = failure.set(stage);
+    };
     desktop.check()?;
     deadline.check()?;
     // SAFETY: only changes DPI awareness of this short-lived worker thread.
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let mut screen = Display::new()?;
-    let mut encoder = flyw8t_helper::H264::new(screen.width as u32, screen.height as u32)?;
+    let mut screen = Display::new().inspect_err(|_| failed(MediaFailure::Display))?;
+    // Keep the privileged sign-in participant on the fixed system encoder.
+    let encoder = if desktop.surface == PhysicalDesktop::SignIn {
+        flyw8t_helper::H264::new
+    } else {
+        flyw8t_helper::H264::interactive
+    };
+    let mut encoder = encoder(screen.width as u32, screen.height as u32).inspect_err(|error| {
+        failed(MediaFailure::Encoder(flyw8t_helper::H264::error_code(
+            error,
+        )))
+    })?;
     let mut first = true;
-    let mut next = Instant::now();
+    let epoch = Instant::now();
+    let mut pace = crate::desktop_pacing::Pacer::default();
     while !pictures.is_closed() {
         deadline.check()?;
-        if Instant::now() >= next {
+        let start = epoch.elapsed();
+        if pace.wait(start).is_zero() && pictures.capacity() == 0 {
+            pace.congested(start);
+        } else if pace.wait(start).is_zero() {
             desktop.check()?;
-            next = Instant::now() + Duration::from_millis(125);
             deadline.check()?;
-            let pixels = screen.read()?;
+            let pixels = screen
+                .read()
+                .inspect_err(|_| failed(MediaFailure::Capture))?;
             desktop.check()?;
-            for (keyframe, unit) in encoder.encode(pixels)? {
+            for (keyframe, unit) in encoder.encode(pixels).inspect_err(|error| {
+                failed(MediaFailure::Encode(flyw8t_helper::H264::error_code(error)))
+            })? {
                 ensure!(
                     !first || keyframe,
                     "first frame not independently decodable"
@@ -230,12 +289,12 @@ fn run(
                 deadline.check()?;
                 pictures
                     .try_send(unit)
+                    .inspect_err(|_| failed(MediaFailure::Transport))
                     .map_err(|_| anyhow::anyhow!("desktop receiver is too slow"))?;
             }
+            pace.captured(start, epoch.elapsed());
         }
-        let wait = next
-            .saturating_duration_since(Instant::now())
-            .min(deadline.remaining());
+        let wait = pace.wait(epoch.elapsed()).min(deadline.remaining());
         match commands.recv_timeout(wait) {
             Ok(DesktopInput::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(input) => {
@@ -248,6 +307,7 @@ fn run(
                 );
                 desktop.check()?;
                 deadline.while_active(|| held.apply(input, &screen, desktop))?;
+                pace.input(epoch.elapsed());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -660,7 +720,7 @@ mod tests {
     #[test]
     #[ignore = "requires a signed-out physical Windows console on the lab VM"]
     fn signed_out_cannot_offer_the_interactive_participant() {
-        assert!(crate::desktop_policy::SignedInConsole::observe().is_err());
+        assert!(crate::desktop_policy::ConsoleTarget::observe(false).is_err());
         assert!(!ordinary_desktop(0));
         assert!(!ordinary_desktop(u32::MAX));
     }

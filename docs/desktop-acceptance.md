@@ -2,6 +2,18 @@
 
 [Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trials below used VM 104 and VM 107. No production endpoint received it.
 
+## Experimental signed-out console
+
+Default Windows builds require an unlocked user desktop. The separate x64
+`sign-in-console` build is for isolated testing only. The [test procedure](../scripts/desktop-qa/README.md#signed-out-windows-vm)
+covers a VM cold boot, sign-in video, limited control input reaching Stop,
+reconnect and denial checks. Keep raw observations in private test records.
+
+Windows authentication through the viewer, a fresh authorized transition to
+the intended desktop, Notepad continuity, and physical acceptance remain open
+under #57. A decoded picture cannot establish those outcomes. No performance
+claim about hardware encoding or direct transport follows from this trial.
+
 ## Lifecycle verification · 2026-12-26 UTC
 
 See the [pinned reference comparison and implementation order](research/windows-console-continuity.md). Issue #57 remains open. No reboot, policy or account change was needed for this round.
@@ -10,7 +22,7 @@ See the [pinned reference comparison and implementation order](research/windows-
 
 **Windows 11 Pro x64 build 26200.** The installed agent and QEMU guest agent were running automatically, RDP disabled and TermService stopped. Explorer and LogonUI coexisted in session 1. The unsigned GNU library test executable built with Rust 1.100.0 matched SHA-256 `9abfa1ed08cf84019a5c089bf84eb971513146bb5e145af429702b254542794e` on the worker, media and guest. Running `desktop_policy::` and `desktop_media::tests::queued_input_cannot_apply_after_the_monotonic_deadline` with default features, `--include-ignored --test-threads=1` produced 17 passes, no failures, no ignored cases and 87 filtered. This includes a temporary NTFS enrollment, GDI text measurement, signing, clock rollback and a queue callback. After the trial both temporary images and the private guest staging directory were removed. The virtual optical drive was empty, boot time and the installed service PID and binary hash were unchanged, and the final guest check confirmed RDP remained disabled. The earlier 1.101.0 executable faulted with 0xc0000005 before test entry from both optical and private disk staging. Source and toolchain changed between attempts, so the cause is unresolved.
 
-**Evidence limits.** A measured rectangle cannot prove the notice appeared on the interactive desktop. No actual participant, held input, new installed agent, human consent or Windows authentication was exercised here. The current provider still refuses a locked or signed-out console. The authorized alpha server deployment does not distribute an agent, provision a signer or enroll an endpoint.
+**Evidence limits.** A measured rectangle cannot prove the notice appeared on the interactive desktop. No actual participant, held input, new installed agent, human consent or Windows authentication was exercised here. The provider in that trial refused a locked or signed-out console. The authorized alpha server deployment does not distribute an agent, provision a signer or enroll an endpoint.
 
 ## Hosted Flywat alpha · 2026-12-26 UTC
 
@@ -20,7 +32,7 @@ The new pod recorded the existing canary agent reconnect. This verifies manageme
 
 ## Windows console feasibility and evidence
 
-**2026-12-26 UTC · #57 open.** The installed agent cannot complete the reboot-to-desktop story. The first missing capability is a supervised Windows participant that can present a trusted notice and a working local Stop at sign-in, provide continuous video and accept authorized control there. The installed service still refuses this desktop. No Windows security settings, guest accounts, enrolled services, RDP settings or hosted deployments changed in this round.
+**2026-12-26 UTC · #57 open.** The installed agent cannot complete the reboot-to-desktop story. The first missing capability at that revision was a supervised Windows participant that can present a trusted notice and a working local Stop at sign-in, provide continuous video and accept authorized control there. The installed service still refuses this desktop. No Windows security settings, guest accounts, enrolled services, RDP settings or hosted deployments changed in this round.
 
 ### Windows platform findings
 
@@ -76,10 +88,10 @@ The server requires `desktop.prompt_outcome.v1` on the authenticated connection,
 
 | Check | Current limit |
 | --- | --- |
-| Console state | The service can report a Windows observation independently of available targets. The Windows observer still needs a cold-boot run. A state report alone never grants access. |
+| Console state | The service can report a Windows observation independently of available targets. A state report alone never grants access. |
 | Consent | The device page shows the saved preference and the agent's confirmation separately. Missing local opt-in keeps the request attended. No eligible person means **Ask first** cannot proceed. |
-| Sign-in and lock | The installed participant requires an unlocked user desktop. It cannot provide sign-in or locked-screen video, input, a visible notice or local Stop. The server issues signed-in grants only. |
-| Trust and continuity | The optional pinned grant path has simulated verification only. The installed participant ends the old attempt on change. There is no verified handoff to the intended new desktop within the same viewer. |
+| Sign-in and lock | The default service requires an unlocked user desktop. The x64 sign-in feature adds a separate signed-out target under Notify with Stop. Locked desktops remain unavailable. |
+| Trust and continuity | Experimental sign-in requires pinned grants. A desktop change ends the old attempt and requires fresh admission. There is no verified handoff to the intended new desktop within the same viewer. |
 
 For a physical pass, record signed server and agent revisions, Windows build, browser, device and attempt references, connection times, receipt outcomes and an independent confirmation of the intended user session. Verify the local notice, local Stop, loss of technician access, removal of opt-in, policy tightening and release of held input across transitions. Test lock, user switch, Ask first, view-only and reconnect separately. Keep credentials, screen content and typed input out of the record. A disabled button on a signed-out device is a reproducible failure of the unattended milestone.
 
@@ -165,7 +177,7 @@ The first fixture expired before a viewer opened. A fresh fixture received the f
 | Windows sign-in | After the operator signed out, LogonUI was present and the installed service was running in session 0. On refresh the header control was disabled. Requesting it again created no socket, attempt or frame. | Native sign-in unavailable. |
 | Lifecycle and scope | Seven attempts, five visible sessions, zero invitations and no Support navigation. The operator-driven fixture finished with five first-frame observations. A denial or timeout can reach the viewer without a first-frame receipt. The receipt observer records loss of observation as unknown. | Preserve these unknowns until there is separate authenticated evidence for pre-start refusal and cleanup. |
 
-The current agent advertises a target only for an unlocked signed-in console. `desktop_live.rs` rejects other desktop types. The participant in `desktop_policy/local_ui/consent_window.rs` requires the Default input desktop on WinSta0. An inaccessible or changed desktop fails that check. A supported sign-in path needs its own authorization and lifecycle evidence. Keep Windows protections in place.
+The agent in this earlier trial advertised a target only for an unlocked signed-in console. `desktop_live.rs` rejects other desktop types. The participant in `desktop_policy/local_ui/consent_window.rs` requires the Default input desktop on WinSta0. An inaccessible or changed desktop fails that check. A supported sign-in path needs its own authorization and lifecycle evidence. Keep Windows protections in place.
 
 **Restoration.** The original 0.3.0 executable, configuration and enrollment key passed the in-place comparison before test-account removal. The service retained its automatic startup path. The original agent was not started against the shared LAN during cleanup. The test account, profile, staging files, password handoff, private TLS listener, database and disposable worker directory were removed. VM 104 returned to stopped with the operator’s added NIC and the pre-test recovery snapshot retained. The snapshot predates the NIC. A subsequent boot and original-service reconnect have not been tested.
 

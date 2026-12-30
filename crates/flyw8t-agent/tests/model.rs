@@ -505,7 +505,7 @@ impl Sim {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 400, max_shrink_iters: 2000, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases.max(400), max_shrink_iters: 2000, ..ProptestConfig::default() })]
 
     #[test]
     fn delivery_is_at_most_once_and_converges(ops in prop::collection::vec(op(), 1..80)) {

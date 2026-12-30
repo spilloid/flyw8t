@@ -9,11 +9,12 @@ use crate::terminal::participant_window::clean_label;
 use crate::terminal::windows_identity::{
     active_console, current_identity, require_unlocked_console, Identity,
 };
+use crate::terminal::{attended, windows_identity};
 use anyhow::{ensure, Result};
 use flyw8t_domain::desktop::EndReason;
+use flyw8t_protocol::desktop::PhysicalDesktop;
 use flyw8t_protocol::desktop::{Capability, ConsentMode};
 use serde::{Deserialize, Serialize};
-use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 mod consent_window;
-pub(crate) use consent_window::ordinary_desktop;
+pub(crate) use consent_window::{ordinary_desktop, sign_in_desktop};
 use flyw8t_protocol::desktop::DesktopInput;
 use futures_util::SinkExt;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -42,14 +43,113 @@ fn frame<T: AsyncRead + AsyncWrite>(pipe: T) -> Framed<T, LengthDelimitedCodec> 
 #[derive(Serialize, Deserialize)]
 enum Instruction {
     Start,
+    FrameConsumed,
     Input(DesktopInput),
     Stop,
+}
+
+// The first picture is permitted by Start. Each later picture requires
+// the service to consume its predecessor. A slow relay therefore backs up
+// capture, without stalling the control pipe or dropping H.264 references.
+#[derive(Default)]
+struct FrameFlow {
+    pending: bool,
+}
+
+impl FrameFlow {
+    fn can_send(&self) -> bool {
+        !self.pending
+    }
+
+    fn submitted(&mut self) -> Result<()> {
+        ensure!(self.can_send(), "unexpected desktop picture");
+        self.pending = true;
+        Ok(())
+    }
+
+    fn consumed(&mut self) -> Result<()> {
+        ensure!(self.pending, "unexpected desktop picture acknowledgment");
+        self.pending = false;
+        Ok(())
+    }
+}
+
+#[test]
+fn slow_service_leaves_room_for_stop_without_dropping_a_picture() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut flow = FrameFlow::default();
+    assert!(flow.consumed().is_err());
+    for _ in 0..100 {
+        if flow.can_send() {
+            flow.submitted().unwrap();
+            assert!(tx.try_send(LocalUiEvent::Frame(String::new())).is_ok());
+        }
+    }
+    assert!(flow.submitted().is_err());
+    assert!(tx
+        .try_send(LocalUiEvent::Ended(EndReason::LocalStop))
+        .is_ok());
+    assert!(matches!(rx.try_recv(), Ok(LocalUiEvent::Frame(_))));
+    flow.consumed().unwrap();
+    assert!(flow.can_send());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(LocalUiEvent::Ended(EndReason::LocalStop))
+    ));
+}
+
+/// Only a participant that sends Released can attest cleanup. Its Stop can
+/// race the last frame or key-up on the separate service event queue.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Release {
+    #[default]
+    Ordinary,
+    LocalStop,
+    DesktopChanged,
+}
+
+impl Release {
+    fn observe(&mut self, event: &Observation) -> bool {
+        match event {
+            Observation::DesktopChanged => *self = Self::DesktopChanged,
+            Observation::Stopped if *self == Self::Ordinary => *self = Self::LocalStop,
+            Observation::Released => return true,
+            _ => {}
+        }
+        false
+    }
+
+    fn reason(self, requested: EndReason) -> EndReason {
+        match self {
+            Self::Ordinary => requested,
+            Self::DesktopChanged => EndReason::DesktopChanged,
+            Self::LocalStop => EndReason::LocalStop,
+        }
+    }
+}
+
+#[test]
+fn closing_input_cannot_mask_a_confirmed_participant_stop() {
+    let mut release = Release::default();
+    assert!(!release.observe(&Observation::Stopped));
+    assert!(!release.observe(&Observation::Frame(String::new())));
+    assert!(release.observe(&Observation::Released));
+    assert_eq!(release.reason(EndReason::Revoked), EndReason::LocalStop);
+    assert_eq!(
+        Release::default().reason(EndReason::Revoked),
+        EndReason::Revoked
+    );
+    assert!(!release.observe(&Observation::DesktopChanged));
+    assert_eq!(
+        release.reason(EndReason::Revoked),
+        EndReason::DesktopChanged
+    );
 }
 
 struct Link {
     input: mpsc::Receiver<Instruction>,
     lease: Arc<Mutex<Instant>>,
-    cleaned: std::sync::mpsc::Sender<()>,
+    cleaned: std::sync::mpsc::Sender<Release>,
 }
 
 const UI_CHECK: Duration = Duration::from_millis(100);
@@ -127,32 +227,51 @@ mod console_fence_tests {
     }
 }
 
-/// Identifies the current unlocked physical Windows console logon. The Windows
-/// identity and session generation stay within the endpoint.
+/// The two surfaces have different principals and cannot share a fence.
 #[derive(Clone)]
-pub struct SignedInConsole {
-    identity: Identity,
+enum Principal {
+    User(Identity),
+    SignIn(u32),
+}
+
+#[derive(Clone)]
+pub struct ConsoleTarget {
+    principal: Principal,
     fence: Arc<ConsoleFence>,
 }
 
-impl SignedInConsole {
-    pub fn observe() -> Result<Self> {
+impl ConsoleTarget {
+    pub fn observe(sign_in: bool) -> Result<Self> {
         let fence = Arc::new(ConsoleFence::new(&SESSION_CHANGES));
-        let (_, identity) = active_console()?;
-        let console = Self { identity, fence };
+        let principal = match active_console() {
+            Ok((_, identity)) => Principal::User(identity),
+            Err(_) if sign_in && cfg!(feature = "sign-in-console") => Principal::SignIn(
+                windows_identity::signed_out_session()
+                    .ok_or_else(|| anyhow::anyhow!("sign-in console unavailable"))?,
+            ),
+            Err(error) => return Err(error),
+        };
+        let console = Self { principal, fence };
         ensure!(console.is_current(), "the Windows console changed");
         Ok(console)
     }
 
-    pub fn is_current(&self) -> bool {
-        self.token().is_some()
+    pub fn surface(&self) -> PhysicalDesktop {
+        match self.principal {
+            Principal::User(_) => PhysicalDesktop::SignedIn,
+            Principal::SignIn(_) => PhysicalDesktop::SignIn,
+        }
     }
 
-    fn token(&self) -> Option<OwnedHandle> {
-        self.fence.verify(&SESSION_CHANGES, || {
-            let (token, identity) = active_console().ok()?;
-            (identity == self.identity).then_some(token)
-        })
+    pub fn is_current(&self) -> bool {
+        self.fence
+            .verify(&SESSION_CHANGES, || match &self.principal {
+                Principal::SignIn(id) => {
+                    (windows_identity::signed_out_session() == Some(*id)).then_some(())
+                }
+                Principal::User(expected) => (active_console().ok()?.1 == *expected).then_some(()),
+            })
+            .is_some()
     }
 }
 
@@ -167,6 +286,7 @@ pub enum LocalUiEvent {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
+    surface: PhysicalDesktop,
     technician: String,
     capability: Capability,
     mode: ConsentMode,
@@ -178,6 +298,7 @@ struct Offer {
 #[serde(rename_all = "snake_case")]
 enum Observation {
     Frame(String),
+    MediaFailed(crate::desktop_media::MediaFailure),
     Released,
     Ready,
     Declined,
@@ -187,13 +308,13 @@ enum Observation {
 }
 
 pub struct LocalConsentUi {
-    console: SignedInConsole,
+    console: ConsoleTarget,
     events: mpsc::Receiver<LocalUiEvent>,
     open: Arc<AtomicBool>,
     cancel: CancellationToken,
     commands: mpsc::Sender<Instruction>,
     lease: Arc<Mutex<Instant>>,
-    released: std::sync::mpsc::Receiver<()>,
+    released: std::sync::mpsc::Receiver<Release>,
     started: bool,
 }
 
@@ -213,7 +334,7 @@ fn notice_must_preserve_the_exact_technician() {
 
 impl LocalConsentUi {
     pub fn launch(
-        console: &SignedInConsole,
+        console: &ConsoleTarget,
         technician: String,
         capability: Capability,
         mode: ConsentMode,
@@ -233,7 +354,12 @@ impl LocalConsentUi {
             !timeout.is_zero(),
             "the desktop consent request has expired"
         );
+        ensure!(
+            console.surface() == PhysicalDesktop::SignedIn || mode == ConsentMode::NotifyWithStop,
+            "sign-in requires a local notice"
+        );
         let offer = Offer {
+            surface: console.surface(),
             technician,
             capability,
             mode,
@@ -269,8 +395,19 @@ impl LocalConsentUi {
                     ))
                 });
                 worker_open.store(false, Ordering::Release);
-                let end = end.unwrap_or(LocalUiEvent::Ended(EndReason::WorkerExited));
-                let _ = send_events.try_send(end);
+                let end = end.unwrap_or_else(|error| {
+                    let os = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error());
+                    tracing::warn!(?os, "desktop participant unavailable");
+                    LocalUiEvent::Ended(EndReason::WorkerExited)
+                });
+                // The terminal event must survive a full picture queue. The
+                // receiver is dropped when the service cancels the attempt.
+                if let LocalUiEvent::Ended(reason) = &end {
+                    tracing::info!(?reason, "desktop participant finished");
+                }
+                let _ = send_events.blocking_send(end);
             })?;
         Ok(Self {
             console: console.clone(),
@@ -306,6 +443,11 @@ impl LocalConsentUi {
             .try_send(Instruction::Start)
             .map_err(|_| anyhow::anyhow!("desktop participant unavailable"))
     }
+    pub(crate) fn frame_consumed(&self) -> Result<()> {
+        self.commands
+            .try_send(Instruction::FrameConsumed)
+            .map_err(|_| anyhow::anyhow!("desktop participant unavailable"))
+    }
     pub(crate) fn input(&self, input: DesktopInput) -> Result<()> {
         self.commands
             .try_send(Instruction::Input(input))
@@ -317,10 +459,11 @@ impl LocalConsentUi {
     pub(crate) fn started(&self) -> bool {
         self.started
     }
-    pub(crate) fn cleaned(&self) -> bool {
+    pub(crate) fn confirmed_end(&self, reason: EndReason) -> Option<EndReason> {
         self.released
             .recv_timeout(Duration::from_millis(900))
-            .is_ok()
+            .ok()
+            .map(|release| release.reason(reason))
     }
 
     pub fn cancel(&self) {
@@ -335,7 +478,7 @@ impl Drop for LocalConsentUi {
 }
 
 async fn serve(
-    console: SignedInConsole,
+    console: ConsoleTarget,
     offer: Offer,
     deadline: Instant,
     events: &mpsc::Sender<LocalUiEvent>,
@@ -344,13 +487,28 @@ async fn serve(
     mut link: Link,
 ) -> Result<LocalUiEvent> {
     let grant_deadline = GrantDeadline::new(offer.active_until)?;
-    let Some(token) = console.token() else {
-        return Ok(LocalUiEvent::Ended(EndReason::DesktopChanged));
-    };
     let channel = Uuid::new_v4();
-    let kind = ParticipantKind::Desktop;
-    let pipe = service_pipe(kind, channel, &console.identity)?;
-    let child = launch_participant(kind, channel, &token)?;
+    let (pipe, child) = match &console.principal {
+        Principal::User(expected) => {
+            let (token, identity) = active_console()?;
+            ensure!(
+                identity == *expected && console.is_current(),
+                "Windows user changed"
+            );
+            let kind = ParticipantKind::Desktop;
+            let pipe = service_pipe(kind, channel, expected)?;
+            let child = launch_participant(kind, channel, &token)?;
+            (pipe, child)
+        }
+        Principal::SignIn(id) => {
+            ensure!(
+                console.is_current() && offer.mode == ConsentMode::NotifyWithStop,
+                "sign-in changed"
+            );
+            attended::launch_sign_in(channel, *id)
+                .inspect_err(|_| tracing::warn!("desktop sign-in participant launch failed"))?
+        }
+    };
     // Fence the open bit before waiting for child cleanup on every exit path.
     struct Fence<'a>(&'a AtomicBool);
     impl Drop for Fence<'_> {
@@ -359,14 +517,20 @@ async fn serve(
         }
     }
     let _fence = Fence(open);
-    drop(token);
+    let report_exit = || {
+        let exit = child.startup_exit();
+        tracing::warn!(?exit, stage=?exit.and_then(attended::participant_stage), "desktop participant link lost");
+    };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(LocalUiEvent::Ended(EndReason::Revoked)),
         _ = tokio_time::sleep_until(deadline) => return Ok(LocalUiEvent::Ended(EndReason::WorkerExited)),
-        result = tokio_time::timeout(PIPE_TIMEOUT, pipe.connect()) => result??,
+        result = tokio_time::timeout(PIPE_TIMEOUT, pipe.connect()) => result.inspect_err(|_| report_exit())?.inspect_err(|_| report_exit())?,
     }
-    verify_pipe_client(&pipe, &child, &console.identity)?;
+    match &console.principal {
+        Principal::User(identity) => verify_pipe_client(&pipe, &child, identity)?,
+        Principal::SignIn(id) => attended::verify_participant_pid(&pipe, &child, *id)?,
+    }
     if !console.is_current() {
         return Ok(LocalUiEvent::Ended(EndReason::DesktopChanged));
     }
@@ -376,6 +540,7 @@ async fn serve(
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ready = false;
     let mut active = false;
+    let mut flow = FrameFlow::default();
     let outcome = loop {
         tokio::select! {
             biased;
@@ -388,7 +553,7 @@ async fn serve(
                 if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
                 if link.lease.lock().unwrap().elapsed()>Duration::from_secs(4){break LocalUiEvent::Ended(EndReason::TransportLost)}
             }
-            result=recv::<_,Observation>(&mut pipe)=>match result? {
+            result=recv::<_,Observation>(&mut pipe)=>match result.inspect_err(|_|report_exit())? {
                 Observation::Ready if !ready && console.is_current() && !child.exited() && Instant::now()<deadline=>{
                     if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                     ready=true; open.store(true,Ordering::Release);
@@ -397,10 +562,15 @@ async fn serve(
                 Observation::Frame(bytes) if active=>{
                     if !console.is_current(){break LocalUiEvent::Ended(EndReason::DesktopChanged)}
                     if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
+                    flow.submitted()?;
                     if events.try_send(LocalUiEvent::Frame(bytes)).is_err(){break LocalUiEvent::Ended(EndReason::TransportLost)}
                 }
+                Observation::MediaFailed(stage) if active=>{
+                    tracing::warn!(?stage, "desktop media unavailable");
+                    break LocalUiEvent::Ended(EndReason::WorkerExited)
+                }
                 Observation::Released if active=>{
-                    let _=link.cleaned.send(());
+                    let _=link.cleaned.send(Release::Ordinary);
                     let reason=if grant_deadline.check().is_err(){EndReason::Revoked}else{EndReason::WorkerExited};
                     return Ok(LocalUiEvent::Ended(reason));
                 }
@@ -419,6 +589,7 @@ async fn serve(
                 if grant_deadline.check().is_err(){break LocalUiEvent::Ended(EndReason::Revoked)}
                 match command{
                     Instruction::Start if !active && Instant::now()<deadline=>active=true,
+                    Instruction::FrameConsumed if active=>flow.consumed()?,
                     Instruction::Input(_) if active && offer.capability==Capability::ControlInput=>{},
                     _=>break LocalUiEvent::Ended(EndReason::Revoked),
                 }
@@ -430,13 +601,18 @@ async fn serve(
     if active {
         // Do not attest cleanup from a lost pipe, process exit or timeout.
         let _ = tokio_time::timeout(Duration::from_millis(800), async {
+            let mut release = match &outcome {
+                LocalUiEvent::Ended(EndReason::LocalStop) => Release::LocalStop,
+                LocalUiEvent::Ended(EndReason::DesktopChanged) => Release::DesktopChanged,
+                _ => Release::Ordinary,
+            };
             let _ = send(&mut pipe, &Instruction::Stop).await;
             while let Ok(reply) = recv::<_, Observation>(&mut pipe).await {
                 if reply == Observation::DesktopChanged {
                     console.fence.invalidate();
                 }
-                if reply == Observation::Released {
-                    let _ = link.cleaned.send(());
+                if release.observe(&reply) {
+                    let _ = link.cleaned.send(release);
                     break;
                 }
             }
@@ -447,21 +623,33 @@ async fn serve(
 }
 
 pub fn run_desktop_participant(channel: Uuid, service_pid: u32) -> i32 {
-    match runtime().and_then(|runtime| runtime.block_on(participant(channel, service_pid))) {
+    let mut stage = ParticipantStage::Runtime;
+    match runtime()
+        .and_then(|runtime| runtime.block_on(participant(channel, service_pid, &mut stage)))
+    {
         Ok(()) => 0,
-        Err(_) => 1,
+        Err(error) => attended::participant_failure(stage, &error),
     }
 }
 
-async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
-    let identity = current_identity()?;
-    require_unlocked_console(identity.session)?;
-    let pipe = connect_participant(
-        ParticipantKind::Desktop,
-        channel,
-        service_pid,
-        &mut ParticipantStage::OpenPipe,
-    )?;
+async fn participant(channel: Uuid, service_pid: u32, stage: &mut ParticipantStage) -> Result<()> {
+    *stage = ParticipantStage::Desktop;
+    let system = crate::runner::current_windows_execution_account()
+        == Some(flyw8t_protocol::script::WindowsExecutionAccount::LocalSystem);
+    let session = if system {
+        let id = windows_identity::process_session(std::process::id())?;
+        ensure!(
+            cfg!(feature = "sign-in-console") && consent_window::sign_in_desktop(id),
+            "wrong sign-in desktop"
+        );
+        id
+    } else {
+        let identity = current_identity()?;
+        require_unlocked_console(identity.session)?;
+        identity.session
+    };
+    let pipe = connect_participant(ParticipantKind::Desktop, channel, service_pid, stage)?;
+    *stage = ParticipantStage::ReceiveOffer;
     let mut pipe = frame(pipe);
     let offer: Offer = tokio_time::timeout(PIPE_TIMEOUT, recv(&mut pipe)).await??;
     ensure!(
@@ -470,7 +658,14 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
     );
     let grant_deadline = GrantDeadline::new(offer.active_until)?;
     let capability = offer.capability;
-    let desktop = DesktopPermit::new(identity.session);
+    let desktop = match (system, offer.surface, offer.mode) {
+        (false, PhysicalDesktop::SignedIn, _) => DesktopPermit::new(session),
+        (true, PhysicalDesktop::SignIn, ConsentMode::NotifyWithStop) => {
+            DesktopPermit::sign_in(session)
+        }
+        _ => anyhow::bail!("participant does not match the authorized surface"),
+    };
+    *stage = ParticipantStage::LocalWindow;
     let window_desktop = desktop.clone();
     let (post, mut events) = mpsc::channel(2);
     std::thread::Builder::new()
@@ -479,13 +674,17 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
             let _ = consent_window::show(offer, window_desktop, post);
         })?;
     let mut media: Option<Media> = None;
+    let mut flow = FrameFlow::default();
     let mut ready = false;
     loop {
         tokio::select! {
             biased;
             _=tokio_time::sleep_until(grant_deadline.monotonic().into())=>break,
             next=events.recv()=>{
-                let Some(next)=next else{break};
+                let Some(next)=next else{
+                    ensure!(ready || desktop.changed() || desktop.stopped_locally(), "desktop notice unavailable");
+                    break
+                };
                 if grant_deadline.check().is_err(){break}
                 // The window latches both conditions before notifying this loop.
                 if matches!(next, Observation::Stopped | Observation::DesktopChanged){break}
@@ -497,8 +696,10 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
                 if grant_deadline.check().is_err(){break}
                 match instruction?{
                     Instruction::Start if ready && media.is_none() && desktop.check().is_ok()=>{
+                        *stage = ParticipantStage::Live;
                         media=Some(Media::start(capability,desktop.clone(),grant_deadline)?);
                     }
+                    Instruction::FrameConsumed if media.is_some()=>flow.consumed()?,
                     Instruction::Input(input) if capability==Capability::ControlInput && desktop.check().is_ok()=>{
                         let Some(worker)=media.as_ref() else{break};
                         if worker.input(input).is_err(){break}
@@ -506,12 +707,18 @@ async fn participant(channel: Uuid, service_pid: u32) -> Result<()> {
                     _=>break,
                 }
             },
-            bytes=async{media.as_mut().unwrap().next().await},if media.is_some()=>{
-                let Some(bytes)=bytes else{break};
+            bytes=async{media.as_mut().unwrap().next().await},if media.is_some() && flow.can_send()=>{
+                let Some(bytes)=bytes else{
+                    if let Some(stage) = media.as_ref().and_then(Media::failure) {
+                        send(&mut pipe, &Observation::MediaFailed(stage)).await?;
+                    }
+                    break
+                };
                 use base64::Engine;
                 let event=Observation::Frame(base64::engine::general_purpose::STANDARD.encode(bytes));
                 let payload=serde_json::to_vec(&event)?;
                 if grant_deadline.check().is_err() || desktop.check().is_err(){break}
+                flow.submitted()?;
                 tokio_time::timeout(Duration::from_millis(500),pipe.send(payload.as_slice())).await??;
             }
         }

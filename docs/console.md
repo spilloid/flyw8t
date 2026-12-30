@@ -16,7 +16,11 @@ Open **Devices** and choose a workstation. Its badge shows whether the agent is 
 
 **Manage → Remote desktop → Allow unattended access** saves the workstation preference. The text beside the checkbox shows whether the enrolled agent has confirmed the policy and local opt-in. A company requirement for approval takes precedence. Administrators with both settings confirmed can connect under **Notify with Stop**. Other eligible requests use **Ask first**. If the policy or Windows logon changes during confirmation, make a fresh selection on the device page.
 
-The installed participant serves the unlocked user desktop. The device page can show that an online Windows console is signed out or locked. [Desktop acceptance ledger](desktop-acceptance.md#native-cold-boot-acceptance-remains-open)
+When Windows connects before its policy report arrives, leave the device overview open. It checks for confirmation for about a minute. Refresh the page if you interacted with it while waiting. The standard Windows agent serves the unlocked desktop. The experimental x64 service built with `sign-in-console` also supports requests while Windows is signed out. It requires a [matching grant signer and endpoint pin](agent-protocol.md#signed-desktop-opens) and **Notify with Stop**. **Ask first** cannot start while nobody is signed in. A locked session remains unavailable.
+
+At Windows sign-in, use the **Stop** button to end access locally. If the notice shows **Ctrl + Shift + F11**, the shortcut also stops access while Windows has keyboard focus. Use Windows sign-in normally. When Windows changes sessions, the current connection closes. Use **Refresh Windows session** and choose **Request control** again after the workstation reports the new desktop. **Reconnect** applies to the same desktop only. The viewer shows the primary display. Clipboard sharing is off. The Flyw8t server relays screen and keyboard data. Only use sign-in through a trusted server and browser. Use the browser’s full-screen mode for a larger view. Press **Ctrl + Shift + Enter** to move focus to **Close session**.
+
+[Desktop acceptance ledger](desktop-acceptance.md#native-cold-boot-acceptance-remains-open)
 
 ## Keyboard and favorites
 

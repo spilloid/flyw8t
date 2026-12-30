@@ -88,11 +88,9 @@ body.console-shell {
   height: var(--bar);
   padding: 0 23px;
   gap: 8px;
-  font-size: 1.56rem;
-  font-weight: 740;
-  letter-spacing: -0.05em;
+  color: var(--text);
+  text-decoration: none;
 }
-.console-shell .console-brand img { width: 34px; height: 34px; margin-left: -3px; }
 .console-routes { flex: 1; overflow: auto; padding: 0 14px 16px; scrollbar-width: thin; }
 .console-nav-group { margin-top: 26px; }
 .console-nav-group:first-child { margin-top: 20px; }
@@ -272,13 +270,15 @@ a.console-parent:hover { color: var(--text); }
   outline-offset: 2px;
 }
 
+/* The home link touches two viewport edges. Keep its focus ring inside the rail. */
+.console-shell .console-brand:focus-visible { outline-offset: -4px; }
+
 @media (min-width: 1001px) {
   .console-shell[data-console-folded] { --sidebar: 72px; }
-  [data-console-folded] :is(.console-collapse, .console-nav-label, .console-pins) { display: none; }
+  [data-console-folded] :is(.console-collapse, .console-nav-label, .console-pins, .console-brand .alpha-marker) { display: none; }
   .console-shell[data-console-folded] .console-brand,
   [data-console-folded] .console-profile summary,
   [data-console-folded] .console-routes .side-item { justify-content: center; padding-inline: 0; }
-  [data-console-folded] .console-brand img { margin: 0; }
   [data-console-folded] .console-nav-group + .console-nav-group { border-top: 1px solid var(--line); margin-top: 17px; padding-top: 17px; }
 }
 @media (max-width: 1000px) {
@@ -302,10 +302,4 @@ a.console-parent:hover { color: var(--text); }
 @media (max-width: 374px) {
   body.console-shell { --gutter: 12px; }
 }
-body.console-shell .console-brand { padding: 0 23px; font-size: 1.56rem; }
-body.console-shell[data-console-folded] .console-brand { padding-inline: 0; }
 .top.console-bar { flex-wrap: nowrap; }
-body.console-shell .console-brand:has(.alpha-marker) { padding-inline: 16px; gap: 6px; }
-@media (min-width: 1001px) {
-  body.console-shell[data-console-folded] .console-brand .alpha-marker { display: none; }
-}

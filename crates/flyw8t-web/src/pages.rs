@@ -60,14 +60,14 @@ fn head(title: String, refresh: Option<u32>, script: Option<&'static str>) -> im
             <meta name="color-scheme" content="light dark"/>
             {refresh.map(|s| view! { <meta http-equiv="refresh" content=s.to_string()/> })}
             <title>{title}</title>
-            <link rel="icon" href="/static/icon.svg" type="image/svg+xml"/>
-            <link rel="manifest" href="/manifest.webmanifest"/>
-            <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png"/>
-            <meta name="theme-color" content="#2456c7"/>
+            <link rel="icon" href="/static/icon.svg?v=lookout-1" type="image/svg+xml"/>
+            <link rel="manifest" href="/manifest.webmanifest?v=lookout-1"/>
+            <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=lookout-1"/>
+            <meta name="theme-color" content="#121319"/>
             <meta name="mobile-web-app-capable" content="yes"/>
             <meta name="apple-mobile-web-app-title" content="flyw8t"/>
             {uses_terminal.then(|| view! { <link rel="stylesheet" href="/static/xterm.css"/> })}
-            <link rel="stylesheet" href="/static/app.css"/>
+            <link rel="stylesheet" href="/static/app.css?v=lookout-1"/>
             {uses_terminal.then(|| view! { <script src="/static/xterm.js" defer=true></script> })}
             {script.map(|src| view! { <script src=src defer=true></script> })}
         </head>
@@ -82,6 +82,27 @@ pub(crate) fn shell(
     body: impl IntoView + 'static,
 ) -> String {
     shell_with(title, ctx, active, refresh, None, body)
+}
+
+fn lookout_mark() -> impl IntoView {
+    view! {
+        <span class="fw-lookout" aria-hidden="true">
+            <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
+        </span>
+    }
+}
+
+fn login_brand(is_alpha: bool) -> impl IntoView {
+    view! {
+        <h1 class="fw-login-lockup">
+            {lookout_mark()}
+            <picture class="fw-word">
+                <source media="(prefers-color-scheme: dark)" srcset="/static/console/wordmark.svg"/>
+                <img src="/static/console/wordmark-ink.svg" width="117" height="35" alt="flyw8t"/>
+            </picture>
+            {is_alpha.then(alpha_marker)}
+        </h1>
+    }
 }
 
 fn alpha_marker() -> impl IntoView {
@@ -219,8 +240,10 @@ fn console_frame(
                 <a class="skip" href="#main">"Skip to content"</a>
                 <aside id="console-sidebar" class="console-sidebar" aria-label="Workspace">
                     <a class="brand console-brand" href="/" aria-label="flyw8t home">
-                        <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
-                        <span class="console-collapse">"flyw8t"</span>
+                        {lookout_mark()}
+                        <span class="fw-word console-collapse">
+                            <img src="/static/console/wordmark.svg" alt="" width="117" height="35"/>
+                        </span>
                         {ctx.is_alpha.then(alpha_marker)}
                     </a>
                     <nav class="console-routes" aria-label="Main">
@@ -478,7 +501,7 @@ pub fn login_page(
             {head("Sign in · flyw8t".into(), None, None)}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"{is_alpha.then(alpha_marker)}</h1>
+                    {login_brand(is_alpha)}
                     <p class="muted">"Lightweight agents. Heavyweight control."</p>
                     {note}
                     {err}
@@ -497,13 +520,17 @@ pub fn login_page(
 }
 
 /// Signing in with a passkey. `login_token` is the sign-in cookie's value; the ceremony form carries it as its CSRF token.
-pub fn passkey_sign_in_page(ceremony: WebAuthnCeremony, login_token: &str) -> String {
+pub fn passkey_sign_in_page(
+    ceremony: WebAuthnCeremony,
+    login_token: &str,
+    is_alpha: bool,
+) -> String {
     render(view! {
         <html lang="en">
             {head("Sign in with a passkey · flyw8t".into(), None, Some("/static/passkey.js"))}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"</h1>
+                    {login_brand(is_alpha)}
                     <p class="muted">"Your browser or security key shows the passkeys it holds for this console. Choose yours, then unlock it."</p>
                     {ceremony_form(ceremony, login_token.to_string(), (), "Sign in with a passkey")}
                     <p class="muted">"A security key added only for confirmations, without a passkey stored on it, cannot be offered here: sign in with your password."</p>
@@ -1094,7 +1121,7 @@ fn workstation_desktop_policy(
     let effective = if !policy.applied {
         "Waiting for the enrolled agent to confirm this policy and its local opt-in."
     } else if enabled && policy.endpoint_opted_in {
-        "Notify with Stop · Administrators may connect without approval on an unlocked Windows desktop. This agent cannot control sign-in or lock screens."
+        "Notify with Stop · Administrators may connect without approval. Windows sign-in requires a compatible agent and a signed grant. Locked sessions remain unavailable."
     } else if enabled {
         "Ask first · The workstation has not confirmed local opt-in. A signed-in user must approve each request."
     } else {
@@ -1809,13 +1836,14 @@ fn desktop_alpha_section(
     available: bool,
     allow_control: bool,
     unattended: bool,
+    sign_in: bool,
     refresh_pending: bool,
 ) -> impl IntoView {
     view! {
         <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title" hidden=true
             data-endpoint=format!("/api/devices/{device}/desktop") data-csrf=ctx.csrf.clone()
             data-device=device.to_string() data-available=available.to_string()
-            data-unattended=unattended.to_string()
+            data-unattended=unattended.to_string() data-sign-in=sign_in.to_string()
             data-can-control=allow_control.to_string() data-refresh-pending=refresh_pending.to_string()
             data-state="idle" data-control="false">
             <div class="desktop-alpha-header">
@@ -1834,6 +1862,7 @@ fn desktop_alpha_section(
                 <button id="desktop-alpha-close" class="device-button" type="button" hidden=true
                     aria-controls="desktop-alpha-frame">"Close session"</button>
             </div>
+            <p class="muted small" id="desktop-alpha-stats" hidden=true></p>
             <p id="desktop-alpha-input-hint" class="muted small" hidden=true>
                 "Focus the desktop to send input. Press Ctrl+Shift+Enter to release input and focus Close session."
             </p>
@@ -1933,6 +1962,7 @@ fn render_device_page(
     } else {
         desktop_pilot.as_ref().map(|_| "/static/desktop-pilot.js")
     };
+    let policy_pending = connected && d.desktop_policy.is_some_and(|policy| !policy.applied);
     let desktop_policy = d.desktop_policy.map_or_else(
         || "Desktop policy has not been confirmed by the agent.".to_string(),
         |policy| {
@@ -1956,10 +1986,13 @@ fn render_device_page(
             }
         },
     );
+    let sign_in = desktop_available && d.desktop_policy.is_some_and(|policy| policy.sign_in_target);
     let desktop_availability = if !connected {
         "Windows desktop is unavailable while this device is offline.".to_owned()
     } else if let Some(reason) = desktop_unavailable {
         reason.to_owned()
+    } else if sign_in {
+        "Windows is signed out. Connect to Windows sign-in, then request the desktop again after signing in.".to_owned()
     } else if !ctx.can_control {
         "View only is available. Control permission is required to request control.".to_owned()
     } else if !alpha_control {
@@ -2109,7 +2142,7 @@ fn render_device_page(
                     })}
                 </div>
                 {enrolled_desktop.then(|| view! {
-                    <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy">{icon("ShieldCheck")}{desktop_policy}</p>
+                    <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy" data-policy-pending=policy_pending.to_string()>{icon("ShieldCheck")}{desktop_policy}</p>
                     <p class="muted small desktop-header-note" id="desktop-availability">{desktop_availability}</p>
                     <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
                 })}
@@ -2130,7 +2163,7 @@ fn render_device_page(
                 {enrolled_desktop.then(|| desktop_alpha_section(
                     ctx, d.row.id, desktop_available, desktop_control,
                     d.desktop_policy.is_some_and(|p| p.applied && p.endpoint_opted_in && ctx.is_admin
-                        && p.source == DesktopPolicySource::Workstation), refreshing && connected,
+                        && p.source == DesktopPolicySource::Workstation), sign_in, refreshing && connected,
                 ))}
                 {desktop_pilot}
                 <div id="device-overview" data-device-panel="">
@@ -5459,6 +5492,38 @@ mod tests {
         session.observer = false;
         session.state = "authorizing";
         assert!(!render(session).contains(&invitation.code));
+    }
+
+    #[test]
+    fn lookout_brand_keeps_the_home_name_and_login_heading() {
+        let page = shell(
+            "Overview",
+            &ctx(),
+            Nav::Overview,
+            None,
+            view! { <p>"Fleet"</p> },
+        );
+        assert!(page.contains("aria-label=\"flyw8t home\""));
+        assert!(page.contains("/static/console/mark.svg"));
+        assert!(page.contains("/static/console/wordmark.svg"));
+        assert!(page.contains("fw-word console-collapse"));
+        for alpha in [false, true] {
+            let ceremony = WebAuthnCeremony {
+                action: "/login/passkey".into(),
+                options: "{}".into(),
+                error: None,
+            };
+            for login in [
+                login_page(None, false, "", false, alpha),
+                passkey_sign_in_page(ceremony, "", alpha),
+            ] {
+                assert_eq!(login.matches("<h1").count(), 1);
+                assert_eq!(login.matches("alt=\"flyw8t\"").count(), 1);
+                assert_eq!(login.contains("alpha-marker"), alpha);
+                assert!(login.contains("/static/console/wordmark-ink.svg"));
+                assert!(login.contains("/static/console/wordmark.svg"));
+            }
+        }
     }
 
     #[test]

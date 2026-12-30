@@ -1,0 +1,52 @@
+/* The Lookout. The lettering is artwork, independent of the interface fonts. */
+.fw-lookout {
+  display: block;
+  position: relative;
+  flex: none;
+  width: var(--fw-symbol, 34px);
+  height: var(--fw-symbol, 34px);
+  pointer-events: none;
+}
+.fw-lookout > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border-radius: 0;
+}
+.fw-word > img {
+  display: block;
+  width: var(--fw-lettering, 62.595px);
+  height: auto;
+  margin: 0;
+  border-radius: 0;
+}
+.fw-word { line-height: 0; flex: none; }
+.fw-login-lockup {
+  --fw-symbol: clamp(46px, 13vw, 64px);
+  --fw-lettering: calc(var(--fw-symbol) * 1.84103);
+  gap: 0.6rem calc(var(--fw-symbol) * 0.235294);
+}
+/* A pale highlight over the existing red light. The base artwork stays visible.
+   Top-left (339,2), width 46, height 44 in a 530-unit square. */
+@media screen and (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .fw-lookout::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    left: 63.962264%;
+    top: 0.377358%;
+    width: 8.679245%;
+    height: 8.301887%;
+    background: #fff1bd;
+    clip-path: polygon(32.61% 0,65.22% 0,65.22% 34.09%,100% 34.09%,
+      100% 68.18%,65.22% 68.18%,65.22% 100%,32.61% 100%,32.61% 68.18%,
+      0 68.18%,0 34.09%,32.61% 34.09%);
+    opacity: 0;
+    animation: fw8-lookout-pulse 3s ease-in-out infinite;
+  }
+}
+@keyframes fw8-lookout-pulse {
+  0%, 27%, 100% { opacity: 0; }
+  11% { opacity: 1; }
+}

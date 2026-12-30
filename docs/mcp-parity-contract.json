@@ -53,6 +53,8 @@
   },
   "profiles": {
     "admin": [
+      "device_desktop_check",
+      "device_desktop_status",
       "device_detail",
       "device_jobs",
       "device_list",
@@ -68,6 +70,8 @@
       "device_system_info"
     ],
     "read": [
+      "device_desktop_check",
+      "device_desktop_status",
       "device_detail",
       "device_jobs",
       "device_list",
@@ -89,6 +93,8 @@
       "support_session_status"
     ],
     "technician": [
+      "device_desktop_check",
+      "device_desktop_status",
       "device_detail",
       "device_jobs",
       "device_list",
@@ -102,6 +108,59 @@
     ]
   },
   "tools": {
+    "device_desktop_check": {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Check whether the current Windows target matches the selected surface before opening the browser. Use sign_in for Windows sign-in. This check grants no access.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sign_in": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device_id",
+          "sign_in"
+        ],
+        "type": "object"
+      },
+      "name": "device_desktop_check"
+    },
+    "device_desktop_status": {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "description": "Read stored endpoint evidence for one desktop attempt you initiated. Requires read scope and current technician access. A start receipt does not prove viewing or input delivery.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "attempt_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "device_id",
+          "attempt_id"
+        ],
+        "type": "object"
+      },
+      "name": "device_desktop_status"
+    },
     "device_detail": {
       "annotations": {
         "destructiveHint": false,

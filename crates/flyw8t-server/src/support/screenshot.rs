@@ -278,6 +278,7 @@ pub(crate) async fn capabilities(ApiUser(p): ApiUser) -> Json<Value> {
     Json(json!({
         "support_screenshot": allowed,
         "support_session_status": allowed,
+        "desktop_status": crate::desktop_receipts::api_permitted(&p),
         "background_terminal_status": crate::terminal_status::api_permitted(&p),
         "device_read": p.can(Permission::ViewDevices),
         "device_run_diagnostics": p.can(Permission::RunDiagnostics),

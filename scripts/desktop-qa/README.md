@@ -18,6 +18,22 @@ The enrolled test opens the real Flyw8t viewer against a simulated endpoint. One
 
 The enrolled browser case provisions a disposable grant signer, verifies the signed identity with the agent library and counts sockets and database attempts across a simulated Windows logon replacement. Expect the stale **Reconnect** to show a changed-request error with no additional socket or attempt. A fresh explicit selection must succeed. Run the PostgreSQL case `desktop_key_mismatch_never_creates_an_unsigned_fallback` in `--test desktop_admission` for an online device with missing or inconsistent key configuration. Keep the [signer](../../docs/agent-protocol.md#signed-desktop-opens) separate from local opt-in and test credentials.
 
+## Signed-out Windows VM
+
+Use an isolated, disposable Windows test VM with RDP disabled and a private test network. Build the installed Windows x64 agent with `--features sign-in-console`. Keep the isolated database, browser profile and TLS handoff private. The test never enters a Windows credential or approves an attended request.
+
+```sh
+FLYW8T_INSTALLED_WINDOWS_VM=104 FLYW8T_TEST_COLD_BOOT=1 \
+FLYW8T_TEST_POWER_CYCLE=1 FLYW8T_TEST_STOP_SHORTCUT=1 \
+cargo test --locked -p flyw8t-server --features desktop-pilot --test support_browser \
+  -- --ignored --exact desktop_admission::installed_windows::installed_windows_console --nocapture
+```
+
+1. Make the fixture’s loopback TLS listener reachable only by this guest. If needed, supply the private test IPv4 address as `FLYW8T_TEST_AGENT_TLS_IP`. On the installation cue, use the single-use enrollment and CA from `/check/private/enroll.json` for a separate test service instance. Independently verify its organization and device before installing the [public signer pin](../../docs/agent-protocol.md#signed-desktop-opens). Enable standing opt-in for this test enrollment only.
+2. After the fixture reports policy confirmation and requests a cold start, verify LogonUI, no active user, disabled RDP and the installed executable hash. Shut down gracefully, independently confirm the guest stopped, then start it. Compare boot time and hash. A new management connection by itself proves only a reconnect.
+3. On the view-only Stop cue, use **Ctrl + Shift + F11** at the guest console. The control case submits the same shortcut through Chromium. Each must clear the viewer and produce its own endpoint Stop receipt. The remaining case reconnects, closes from the viewer and restores Ask first. Without `FLYW8T_TEST_STOP_SHORTCUT` all three sessions close from the viewer. Without `FLYW8T_TEST_POWER_CYCLE` the test covers an already signed-out guest only. With `FLYW8T_TEST_SOAK=1` the Control sample lasts 45 seconds instead of four. The cold-start check waits on the same untouched device overview for the first policy report. A refresh must never open a desktop socket.
+4. Check for orphan participants, remove only the disposable enrollment and service, then restore the initial VM state. Record Windows login, typing into Notepad, physical Stop and hardware acceleration separately. A nonuniform decoded picture proves none of them.
+
 ## Lifecycle regression checks
 
 - Run `cargo test --locked -p flyw8t-agent --lib clock_rollback` for the replay cache and a live attempt.

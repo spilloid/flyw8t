@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application
         android:allowBackup="false" android:usesCleartextTraffic="false"
-        android:label="${supportName}" android:icon="@drawable/screen"
+        android:label="${supportName}" android:icon="${supportIcon}"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity android:name=".MainActivity" android:exported="true"
             android:excludeFromRecents="true" android:launchMode="singleTask"

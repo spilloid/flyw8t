@@ -9,6 +9,8 @@
 //! configuration, so they must not be published until captures use a synthetic device).
 
 mod common;
+#[path = "ui_capture/lookout.rs"]
+mod lookout;
 
 use base64::Engine;
 use common::*;
@@ -66,6 +68,32 @@ impl Cdp {
                 return v["result"].clone();
             }
         }
+    }
+
+    // A navigation acknowledgement can precede the new document. Repeated captures
+    // of the same URL must also wait for the new loader, even on a slow worker.
+    async fn navigate(&mut self, base: &str, path: &str) {
+        let nav = self
+            .call("Page.navigate", json!({"url": format!("{base}{path}")}))
+            .await;
+        let loader = nav["loaderId"].as_str().expect("document navigation");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let frame = self.call("Page.getFrameTree", json!({})).await;
+                if frame["frameTree"]["frame"]["loaderId"] == loader
+                    && self.eval("document.readyState === 'complete'").await == true
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("document did not load");
+        let actual = self
+            .eval("document.fonts.ready.then(() => location.pathname + location.search)")
+            .await;
+        assert_eq!(actual, path, "unexpected capture destination");
     }
 
     async fn eval(&mut self, expr: &str) -> Value {
@@ -511,9 +539,7 @@ async fn console_renders_cleanly_everywhere() {
                     json!({"features": [{"name": "prefers-color-scheme", "value": theme}]}),
                 )
                 .await;
-                cdp.call("Page.navigate", json!({"url": format!("{base}{path}")}))
-                    .await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                cdp.navigate(&base, path).await;
                 let overflow = cdp
                     .eval("document.documentElement.scrollWidth > window.innerWidth")
                     .await;
@@ -555,12 +581,8 @@ async fn console_renders_cleanly_everywhere() {
             ]}),
         )
         .await;
-        cdp.call(
-            "Page.navigate",
-            json!({"url": format!("{base}/devices/{windows_device}")}),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        cdp.navigate(&base, &format!("/devices/{windows_device}"))
+            .await;
         let fits = cdp.eval(r##"document.fonts.ready.then(() => {
             const tabs = document.querySelector(".device-tabs");
             const header = document.querySelector(".device-action-group");
@@ -615,6 +637,7 @@ async fn console_renders_cleanly_everywhere() {
             .await;
         assert_eq!(layout, true, "device sections at {width}px");
     }
+    lookout::verify(&mut cdp).await;
     let tested = cdp.eval(r##"(async () => {
         const wait = async fn => {
             for(let i=0; i<80; i++) {
@@ -656,9 +679,7 @@ async fn console_renders_cleanly_everywhere() {
         .await;
 
     // Follow the normal library entry point in the authenticated browser.
-    cdp.call("Page.navigate", json!({"url": format!("{base}/scripts")}))
-        .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    cdp.navigate(&base, "/scripts").await;
     for (selector, expected) in [
         (
             "a[href='/scripts/devices']".to_string(),
@@ -670,13 +691,18 @@ async fn console_renders_cleanly_everywhere() {
         ),
     ] {
         let clicked = cdp.eval(&format!("(() => {{ const a = document.querySelector({}); if (!a) return false; a.click(); return true; }})()", json!(selector))).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let path = cdp.eval("location.pathname").await;
-        if clicked != Value::Bool(true) || path != Value::String(expected.clone()) {
-            failures.push(format!(
-                "script entry navigation to {expected} failed: {path}"
-            ));
-        }
+        assert_eq!(clicked, true, "missing script entry to {expected}");
+        let ready = format!(
+            "location.pathname === {} && document.readyState === 'complete'",
+            json!(expected)
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while cdp.eval(&ready).await != true {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("script entry navigation");
     }
 
     // Chrome itself judges the console installable (ADR-0011): it parsed the manifest and
@@ -699,6 +725,14 @@ async fn console_renders_cleanly_everywhere() {
     }
 
     for (path, name) in &pages {
+        // A full sweep can outlast sudo. Confirm with the fixture's registered
+        // passkey so we capture registration itself, never its redirect to /sudo.
+        if *name == "passkey-new" {
+            let mut key = server.admin_key.lock().unwrap().take().unwrap();
+            let confirmation = admin.confirm_sudo(&server, &mut key, path).await;
+            assert_eq!(confirmation.location(), path.as_str());
+            *server.admin_key.lock().unwrap() = Some(key);
+        }
         for theme in THEMES {
             for (w, h, size) in SIZES {
                 cdp.call(
@@ -711,9 +745,7 @@ async fn console_renders_cleanly_everywhere() {
                     json!({"features": [{"name": "prefers-color-scheme", "value": theme}]}),
                 )
                 .await;
-                cdp.call("Page.navigate", json!({"url": format!("{base}{path}")}))
-                    .await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                cdp.navigate(&base, path).await;
                 // Set-up is a standalone card (it also serves sessions not yet in the console).
                 let marker = if *name == "mfa-setup" {
                     "#totp-key"
@@ -724,7 +756,7 @@ async fn console_renders_cleanly_everywhere() {
                     .eval(&format!("!!document.querySelector('{marker}')"))
                     .await;
                 if signed_in != Value::Bool(true) {
-                    failures.push(format!("{name}: rendered without {marker}"));
+                    failures.push(format!("{name}-{size}-{theme}: rendered without {marker}"));
                 }
                 let script_entry = match *name {
                     "windows-device" => {

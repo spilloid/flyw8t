@@ -26,6 +26,25 @@ impl EffectivePolicy {
         self.source == DesktopPolicySource::Workstation
     }
 
+    pub(crate) fn observation(
+        self,
+        status: Option<&flyw8t_protocol::desktop::DesktopStatus>,
+        can_edit: bool,
+    ) -> DesktopPolicyView {
+        let mut view = self.view(
+            status
+                .filter(|s| s.policy == self.applied())
+                .map(|s| s.policy.revision),
+            status.is_some_and(|s| s.opted_in),
+            can_edit,
+        );
+        view.sign_in_target = status.is_some_and(|s| {
+            s.console == Some(flyw8t_protocol::desktop::ConsoleState::SignedOut)
+                && s.targets.len() == 1
+        });
+        view
+    }
+
     pub(crate) fn view(
         self,
         applied_revision: Option<i64>,
@@ -37,6 +56,7 @@ impl EffectivePolicy {
             revision: self.revision,
             applied: applied_revision == Some(self.revision),
             endpoint_opted_in: unattended_opted_in,
+            sign_in_target: false,
             can_edit,
         }
     }
@@ -49,6 +69,41 @@ pub(crate) async fn effective<'e>(
     device: Uuid,
 ) -> AppResult<Option<EffectivePolicy>> {
     read(db, device, false, &[organization]).await
+}
+
+/// Deliver committed policy on the same authenticated connection. A busy
+/// queue or a concurrent reconnect is repaired by the next heartbeat. Only
+/// the agent's matching status, never delivery, counts as acknowledgement.
+pub(crate) async fn sync_agent(state: &Shared, device_id: Uuid, conn_id: Uuid) -> AppResult<()> {
+    use flyw8t_protocol::desktop::{CAP_CONSOLE_STATE, CAP_DESKTOP_LIVE};
+    if !state
+        .registry
+        .has_capability(device_id, conn_id, CAP_DESKTOP_LIVE)
+    {
+        return Ok(());
+    }
+    let organization_id: Uuid =
+        sqlx::query_scalar("SELECT organization_id FROM devices WHERE id=$1")
+            .bind(device_id)
+            .fetch_one(&state.db)
+            .await?;
+    if let Some(policy) = effective(&state.db, organization_id, device_id).await? {
+        state.registry.send_on(
+            device_id,
+            conn_id,
+            flyw8t_protocol::ServerMsg::DesktopPolicy {
+                organization_id,
+                device_id,
+                policy: policy.applied(),
+                report_console: state.registry.has_capability(
+                    device_id,
+                    conn_id,
+                    CAP_CONSOLE_STATE,
+                ),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Read policy for the workstation page, with the caller's usual device scope.
@@ -292,6 +347,13 @@ pub(crate) async fn device(
         }
         auth::recheck_session(&mut tx, &p, true).await?;
         tx.commit().await?;
+        if old != unattended {
+            if let Some(conn) = state.registry.current_conn(id) {
+                if sync_agent(&state, id, conn).await.is_err() {
+                    tracing::warn!(device_id=%id, "desktop policy delivery deferred to heartbeat");
+                }
+            }
+        }
         to(format!(
             "/devices/{id}?m=desktop-policy-saved#desktop-policy"
         ))

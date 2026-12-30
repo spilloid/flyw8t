@@ -780,8 +780,22 @@ pub struct H264(windows_encoder::Encoder);
 
 #[cfg(all(windows, feature = "h264"))]
 impl H264 {
+    /// Bounded diagnostic only. Never serialize driver messages or sample data.
+    pub fn error_code(error: &anyhow::Error) -> Option<i32> {
+        error
+            .downcast_ref::<windows::core::Error>()
+            .map(|e| e.code().0)
+    }
+
     pub fn new(width: u32, height: u32) -> Result<Self> {
         Ok(Self(windows_encoder::Encoder::new(
+            encoder_formats::Nv12Layout::new(width, height)?,
+        )?))
+    }
+    /// A higher peak rate for interactive desktops. Window sharing keeps its
+    /// original eight-frame cadence and bitrate.
+    pub fn interactive(width: u32, height: u32) -> Result<Self> {
+        Ok(Self(windows_encoder::Encoder::interactive(
             encoder_formats::Nv12Layout::new(width, height)?,
         )?))
     }

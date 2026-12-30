@@ -126,7 +126,7 @@ pub(crate) enum ParticipantStage {
     Live,
 }
 
-fn participant_stage(exit: u32) -> Option<&'static str> {
+pub(crate) fn participant_stage(exit: u32) -> Option<&'static str> {
     if exit & 0xff00_0000 != PARTICIPANT_FAILURE {
         return None;
     }
@@ -363,6 +363,8 @@ impl Drop for AttendedConsole {
 }
 
 pub(crate) struct Child {
+    // Closing the supervisor job terminates its one sign-in worker.
+    _job: Option<OwnedHandle>,
     handle: OwnedHandle,
     pid: u32,
 }
@@ -373,7 +375,7 @@ impl Child {
         unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
 
-    fn startup_exit(&self) -> Option<u32> {
+    pub(crate) fn startup_exit(&self) -> Option<u32> {
         let mut exit = 0;
         // SAFETY: wait on the already-owned process handle. The child can close its
         // pipe shortly before exiting, so allow a brief window to see its actual code.
@@ -442,7 +444,7 @@ pub(crate) fn installed_participant_available() -> bool {
         && installed_image().is_ok()
 }
 
-fn installed_image() -> Result<std::path::PathBuf> {
+pub(crate) fn installed_image() -> Result<std::path::PathBuf> {
     let legacy = crate::service_instance::ServiceInstance::legacy();
     let instance = crate::service::dispatcher_instance().unwrap_or(&legacy);
     let path = instance.install_path()?;
@@ -779,6 +781,36 @@ pub(crate) fn service_pipe(
         "O:SYD:P(A;;GA;;;SY)(A;;0x{access:08x};;;{})",
         identity.logon_sid
     ))?;
+    participant_pipe(kind, channel, sd)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn launch_sign_in(channel: Uuid, session: u32) -> Result<(NamedPipeServer, Child)> {
+    ensure!(
+        cfg!(feature = "sign-in-console"),
+        "sign-in provider unavailable"
+    );
+    let pipe = participant_pipe(
+        ParticipantKind::Desktop,
+        channel,
+        descriptor("O:SYD:P(A;;GA;;;SY)")?,
+    )?;
+    let (job, handle, pid) = crate::console_worker::start(session, channel)?;
+    Ok((
+        pipe,
+        Child {
+            handle,
+            pid,
+            _job: Some(job),
+        },
+    ))
+}
+
+fn participant_pipe(
+    kind: ParticipantKind,
+    channel: Uuid,
+    sd: LocalAllocation,
+) -> Result<NamedPipeServer> {
     let mut attrs = attributes(&sd);
     // SAFETY: create only reads the security descriptor while attrs and sd remain live.
     let pipe = unsafe {
@@ -792,6 +824,33 @@ pub(crate) fn service_pipe(
             )?
     };
     Ok(pipe)
+}
+
+/// A fresh Unicode block from Windows, never inherited from the service.
+/// Passing no token requests only system variables (including SystemRoot).
+pub(crate) struct ParticipantEnvironment(*mut c_void);
+impl ParticipantEnvironment {
+    pub(crate) fn new(token: Option<&OwnedHandle>) -> Result<Self> {
+        let mut environment = null_mut();
+        let handle = token.map_or(null_mut(), |t| t.as_raw_handle());
+        // SAFETY: the optional token and output pointer are live through the call.
+        if unsafe { CreateEnvironmentBlock(&mut environment, handle, 0) } == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("creating the participant environment");
+        }
+        ensure!(!environment.is_null(), "missing participant environment");
+        Ok(Self(environment))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const c_void {
+        self.0
+    }
+}
+impl Drop for ParticipantEnvironment {
+    fn drop(&mut self) {
+        // SAFETY: sole owner of the block returned by CreateEnvironmentBlock.
+        unsafe { DestroyEnvironmentBlock(self.0) };
+    }
 }
 
 pub(crate) fn launch_participant(
@@ -818,19 +877,7 @@ pub(crate) fn launch_participant(
         lpDesktop: desktop.as_mut_ptr(),
         ..Default::default()
     };
-    let mut environment = null_mut::<c_void>();
-    // SAFETY: this is the live primary user token, and the environment out pointer is writable.
-    if unsafe { CreateEnvironmentBlock(&mut environment, token.as_raw_handle(), 0) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("reading the user's environment");
-    }
-    struct Environment(*mut c_void);
-    impl Drop for Environment {
-        fn drop(&mut self) {
-            // SAFETY: CreateEnvironmentBlock allocated this environment.
-            unsafe { DestroyEnvironmentBlock(self.0) };
-        }
-    }
-    let environment = Environment(environment);
+    let environment = ParticipantEnvironment::new(Some(token))?;
     // Prevent ordinary user processes from altering the exact participant process object.
     let sd = descriptor("O:SYD:P(A;;GA;;;SY)")?;
     let process_security = attributes(&sd);
@@ -845,7 +892,7 @@ pub(crate) fn launch_participant(
             null(),
             0,
             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            environment.0,
+            environment.as_ptr(),
             cwd.as_ptr(),
             &startup,
             &mut info,
@@ -857,6 +904,7 @@ pub(crate) fn launch_participant(
     // SAFETY: the successful launch transfers both handles.
     unsafe { drop(OwnedHandle::from_raw_handle(info.hThread)) };
     Ok(Child {
+        _job: None,
         handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
         pid: info.dwProcessId,
     })
@@ -866,6 +914,19 @@ pub(crate) fn verify_pipe_client(
     pipe: &NamedPipeServer,
     child: &Child,
     expected: &Identity,
+) -> Result<()> {
+    verify_participant_pid(pipe, child, expected.session)?;
+    ensure!(
+        process_identity(child.handle.as_raw_handle())? == *expected && same_console(expected),
+        "the participant's desktop identity has changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn verify_participant_pid(
+    pipe: &NamedPipeServer,
+    child: &Child,
+    session: u32,
 ) -> Result<()> {
     let mut pid = 0;
     // SAFETY: valid connected pipe and a writable output slot.
@@ -877,9 +938,7 @@ pub(crate) fn verify_pipe_client(
     // SAFETY: the stored process handle is still owned here.
     ensure!(
         unsafe { WaitForSingleObject(child.handle.as_raw_handle(), 0) } == WAIT_TIMEOUT
-            && process_identity(child.handle.as_raw_handle())? == *expected
-            && windows_identity::process_session(pid)? == expected.session
-            && same_console(expected),
+            && windows_identity::process_session(pid)? == session,
         "the participant's desktop identity has changed"
     );
     Ok(())
@@ -992,17 +1051,19 @@ pub fn run_participant(channel: Uuid, service_pid: u32) -> i32 {
         .and_then(|runtime| runtime.block_on(participant(channel, service_pid, &mut stage)))
     {
         Ok(()) => 0,
-        Err(error) => {
-            // The process runs without a console. Give the exact service process a
-            // stable stage and a numeric OS error, with no actor, path or frame data.
-            let windows_error = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error())
-                .filter(|code| (1..=i32::from(u16::MAX)).contains(code))
-                .unwrap_or(0) as u32;
-            (PARTICIPANT_FAILURE | ((stage as u32) << 16) | windows_error) as i32
-        }
+        Err(error) => participant_failure(stage, &error),
     }
+}
+
+pub(crate) fn participant_failure(stage: ParticipantStage, error: &anyhow::Error) -> i32 {
+    // The process runs without a console. Give the exact service process a
+    // stable stage and a numeric OS error, with no actor, path or frame data.
+    let windows_error = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>()?.raw_os_error())
+        .filter(|code| (1..=i32::from(u16::MAX)).contains(code))
+        .unwrap_or(0) as u32;
+    (PARTICIPANT_FAILURE | ((stage as u32) << 16) | windows_error) as i32
 }
 
 async fn participant(channel: Uuid, service_pid: u32, stage: &mut ParticipantStage) -> Result<()> {

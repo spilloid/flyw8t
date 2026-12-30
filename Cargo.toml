@@ -67,3 +67,8 @@ strip = "symbols"
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+
+# The desktop path converts every captured pixel before H.264 encoding.
+# Keep development builds usable for installed-agent timing and input tests.
+[profile.dev.package.flyw8t-helper]
+opt-level = 2

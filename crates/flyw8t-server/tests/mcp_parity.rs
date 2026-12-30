@@ -266,6 +266,14 @@ async fn stdio_mcp_parity() {
     )
     .await;
 
+    desktop_attempt_outcomes(
+        &server,
+        (&mut tech_client, &mut admin_client, &mut readonly_client),
+        technician,
+        (home_org, home.device_id),
+        (foreign_org, foreign.device_id),
+    )
+    .await;
     let session = Uuid::new_v4();
     // Terminal metadata derives from a browser lifecycle event owned by the
     // caller. Simulate an ended session without running a shell.
@@ -394,9 +402,14 @@ async fn stdio_mcp_parity() {
             tx,
             close: CancellationToken::new(),
             physical_console_check: false,
-            capabilities: vec![],
+            capabilities: vec![
+                flyw8t_protocol::desktop::CAP_DESKTOP_LIVE.into(),
+                flyw8t_protocol::desktop::CAP_DESKTOP_RECEIPTS.into(),
+                flyw8t_protocol::desktop::CAP_CONSOLE_STATE.into()
+            ],
         },
     ));
+    desktop_policy_observations(&server, &mut admin_client, foreign.device_id, connection).await;
     let uncertain = success(
         &mut admin_client,
         "device_system_info",
@@ -681,4 +694,136 @@ async fn device_and_job_read_workflow(
     assert_eq!(offline["device"]["connection"]["state"], "disconnected");
     assert_eq!(offline["device"]["latest_inventory"], *inventory);
     assert_eq!(job_count(server).await, scoped_count);
+}
+
+async fn desktop_policy_observations(
+    server: &TestServer,
+    client: &mut Mcp,
+    device_id: Uuid,
+    connection: Uuid,
+) {
+    use flyw8t_protocol::desktop::{AppliedPolicy, ConsentMode, ConsoleState, DesktopStatus};
+    sqlx::query("UPDATE devices SET os_family='windows' WHERE id=$1")
+        .bind(device_id)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let target = Uuid::new_v4();
+    for (console, targets) in [
+        (ConsoleState::SignedOut, vec![]),
+        (ConsoleState::Unlocked, vec![target]),
+    ] {
+        assert!(server.state.registry.apply_desktop_status(
+            device_id,
+            connection,
+            DesktopStatus {
+                policy: AppliedPolicy {
+                    revision: 0,
+                    mode: ConsentMode::AskFirst
+                },
+                opted_in: true,
+                console: Some(console),
+                targets,
+            }
+        ));
+        let detail = success(client, "device_detail", json!({"device_id":device_id})).await;
+        assert_eq!(
+            detail["device"]["desktop"],
+            json!({"source":"default","revision":0,"applied":true,
+                "endpoint_opted_in":true,"console":console,"signer_matched":false,"target_reported":console==ConsoleState::Unlocked,
+                "surface":(console==ConsoleState::Unlocked).then_some("signed_in")})
+        );
+        assert!(!detail.to_string().contains(&target.to_string()));
+        for sign_in in [false, true] {
+            let observed = success(
+                client,
+                "device_desktop_check",
+                json!({"device_id":device_id,"sign_in":sign_in}),
+            )
+            .await;
+            assert_eq!(
+                observed["matches"],
+                !sign_in && console == ConsoleState::Unlocked
+            );
+            assert_eq!(observed["surface"], detail["device"]["desktop"]["surface"]);
+            assert!(!observed.to_string().contains(&target.to_string()));
+        }
+    }
+
+    sqlx::query("UPDATE organizations SET desktop_approval_required=true,desktop_policy_revision=13 WHERE id=(SELECT organization_id FROM devices WHERE id=$1)")
+        .bind(device_id).execute(&server.state.db).await.unwrap();
+    let detail = success(client, "device_detail", json!({"device_id":device_id})).await;
+    let applied = &detail["device"]["desktop"];
+    assert_eq!(applied["source"], "company");
+    assert_eq!(applied["revision"], 13);
+    assert_eq!(applied["applied"], false);
+}
+
+async fn desktop_attempt_outcomes(
+    server: &TestServer,
+    (tech_client, admin_client, readonly_client): (&mut Mcp, &mut Mcp, &mut Mcp),
+    technician: Uuid,
+    (home_org, home): (Uuid, Uuid),
+    (foreign_org, foreign): (Uuid, Uuid),
+) {
+    // Fixture receipts, never a live desktop or credential. Check stored
+    // outcomes without returning any of the internal binding to the tool.
+    for (org, device, expected) in [
+        (home_org, home, json!("outcome_unknown")),
+        (home_org, home, json!({"ended":"local_stop"})),
+        (foreign_org, foreign, json!("started")),
+    ] {
+        let attempt = Uuid::new_v4();
+        sqlx::query("INSERT INTO native_desktop_attempts
+            (organization_id,device_id,attempt_id,connection_id,technician_label,binding,start_before,state)
+            VALUES ($1,$2,$3,$4,'private label',$5,now(),$6)")
+            .bind(org).bind(device).bind(attempt).bind(Uuid::new_v4())
+            .bind(json!({"attempt_id":attempt, "technician":{"user_id":technician,"browser_session_id":Uuid::new_v4()},
+                "desktop":"signed_in","desktop_incarnation":Uuid::new_v4(),"capability":"view_screen","peer_sha256":vec![1;32]}))
+            .bind(&expected).execute(&server.state.db).await.unwrap();
+        let args = json!({"device_id":device,"attempt_id":attempt});
+        if org == home_org {
+            let reply = success(tech_client, "device_desktop_status", args.clone()).await;
+            let stored: Value =
+                sqlx::query_scalar("SELECT state FROM native_desktop_attempts WHERE attempt_id=$1")
+                    .bind(attempt)
+                    .fetch_one(&server.state.db)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, expected);
+            assert_eq!(
+                reply,
+                json!({"device_id":device,"attempt_id":attempt,"state":stored})
+            );
+            denied(
+                tech_client,
+                "device_desktop_status",
+                json!({"device_id":foreign,"attempt_id":attempt}),
+                "unavailable to the credential",
+            )
+            .await;
+        } else {
+            denied(
+                tech_client,
+                "device_desktop_status",
+                args.clone(),
+                "unavailable to the credential",
+            )
+            .await;
+        }
+        denied(
+            admin_client,
+            "device_desktop_status",
+            args.clone(),
+            "unavailable to the credential",
+        )
+        .await;
+        denied(
+            readonly_client,
+            "device_desktop_status",
+            args,
+            "lacks the required",
+        )
+        .await;
+    }
 }

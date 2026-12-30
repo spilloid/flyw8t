@@ -166,6 +166,37 @@ struct DeviceDetail {
     agent_version: Option<String>,
     #[serde(rename(serialize = "latest_inventory"))]
     inventory: Option<InventoryObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<DesktopObservation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DesktopPolicySource {
+    Company,
+    Default,
+    Workstation,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConsoleState {
+    SignedOut,
+    Locked,
+    Unlocked,
+    Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DesktopObservation {
+    source: DesktopPolicySource,
+    revision: i64,
+    applied: bool,
+    endpoint_opted_in: bool,
+    console: Option<ConsoleState>,
+    target_reported: bool,
+    surface: Option<flyw8t_domain::desktop::PhysicalDesktop>,
+    signer_matched: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -241,10 +272,12 @@ pub(crate) enum Tool {
     SystemInfoStatus,
     TerminalHandoff,
     TerminalStatus,
+    DesktopStatus,
+    DesktopCheck,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::List,
         Self::DeviceDetail,
         Self::DeviceJobs,
@@ -253,6 +286,8 @@ impl Tool {
         Self::SystemInfoStatus,
         Self::TerminalHandoff,
         Self::TerminalStatus,
+        Self::DesktopStatus,
+        Self::DesktopCheck,
     ];
 
     pub(crate) fn visible(self, capabilities: &Capabilities) -> bool {
@@ -264,6 +299,7 @@ impl Tool {
             | Self::SystemInfoStatus
             | Self::TerminalHandoff => capabilities.device_read,
             Self::SystemInfo => capabilities.device_run_diagnostics,
+            Self::DesktopStatus | Self::DesktopCheck => capabilities.desktop_status,
             Self::TerminalStatus => capabilities.background_terminal_status,
         }
     }
@@ -281,6 +317,8 @@ impl Tool {
             Self::SystemInfo => "device_system_info",
             Self::SystemInfoStatus => "device_system_info_status",
             Self::TerminalHandoff => "device_terminal_handoff",
+            Self::DesktopCheck => "device_desktop_check",
+            Self::DesktopStatus => "device_desktop_status",
             Self::TerminalStatus => "device_terminal_status",
         }
     }
@@ -330,6 +368,18 @@ impl Tool {
                 &["device_id"][..],
                 true,
             ),
+            Self::DesktopCheck => (
+                "Check whether the current Windows target matches the selected surface before opening the browser. Use sign_in for Windows sign-in. This check grants no access.",
+                json!({"device_id":uuid,"sign_in":{"type":"boolean"}}),
+                &["device_id", "sign_in"][..],
+                true,
+            ),
+            Self::DesktopStatus => (
+                "Read stored endpoint evidence for one desktop attempt you initiated. Requires read scope and current technician access. A start receipt does not prove viewing or input delivery.",
+                json!({"device_id":uuid,"attempt_id":uuid}),
+                &["device_id", "attempt_id"][..],
+                true,
+            ),
             Self::TerminalStatus => (
                 "Read lifecycle status for one explicitly selected background terminal session you initiated. Requires read scope and current technician access.",
                 json!({"device_id":uuid,"session_id":uuid}),
@@ -357,6 +407,8 @@ impl Tool {
             Self::SystemInfo => queue(api, args).await?,
             Self::SystemInfoStatus => status(api, args).await?,
             Self::TerminalHandoff => terminal_handoff(api, args).await?,
+            Self::DesktopCheck => desktop_check(api, args).await?,
+            Self::DesktopStatus => desktop_status(api, args).await?,
             Self::TerminalStatus => terminal_status(api, args).await?,
         };
         let text = data.to_string();
@@ -375,6 +427,52 @@ impl Tool {
             "isError":false
         }))
     }
+}
+
+async fn desktop_check(api: &Api, args: Value) -> Result<Value> {
+    use flyw8t_domain::desktop::PhysicalDesktop;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        device_id: Uuid,
+        sign_in: bool,
+    }
+    let Args { device_id, sign_in } = serde_json::from_value(args)
+        .map_err(|_| anyhow!("Supply device_id and a boolean sign_in."))?;
+    ensure!(!device_id.is_nil(), "Supply a non-nil device UUID.");
+    let desktop = detail(api, device_id).await?.desktop;
+    let surface = desktop.as_ref().and_then(|d| d.surface);
+    let matches = surface.is_some_and(|s| (s == PhysicalDesktop::SignIn) == sign_in);
+    Ok(json!({"device_id":device_id,"surface":surface,"matches":matches}))
+}
+
+async fn desktop_status(api: &Api, args: Value) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        device_id: Uuid,
+        attempt_id: Uuid,
+    }
+    let Args {
+        device_id,
+        attempt_id,
+    } = serde_json::from_value(args)
+        .map_err(|_| anyhow!("Supply device_id and attempt_id UUIDs."))?;
+    ensure!(
+        !device_id.is_nil() && !attempt_id.is_nil(),
+        "Supply non-nil device and attempt UUIDs."
+    );
+    let request = api.diagnostic_request(
+        Method::GET,
+        &format!("/api/v1/devices/{device_id}/desktop/attempts/{attempt_id}/status"),
+    );
+    let reply: flyw8t_domain::desktop::AttemptStatus =
+        read_reply(send(request).await?, 4096, refusal).await?;
+    ensure!(
+        reply.device_id == device_id && reply.attempt_id == attempt_id,
+        "The requested desktop attempt is unavailable."
+    );
+    Ok(serde_json::to_value(reply)?)
 }
 
 async fn terminal_status(api: &Api, args: Value) -> Result<Value> {
