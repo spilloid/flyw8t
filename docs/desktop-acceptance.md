@@ -2,6 +2,62 @@
 
 [Tracking issue #57](https://github.com/spilloid/flyw8t/issues/57) remains open. The original VM pilot used a development build from the working tree based on `fe617e17e433e31dc2fa90362ae3e18e41da6c8e`. The Windows probe originated in the lab worktree based on `03278cfbed5f309b1b75648b98af4453ad8d98f0`. These builds have no release signature. The installed candidate trials below used VM 104 and VM 107. No production endpoint received it.
 
+## Installed sign-in trial · 2026-12-30 UTC
+
+Worktree based on `0cb8350`. Isolated Windows 11 VM 104, Windows GNU x64 development agent with `sign-in-console`, disposable PostgreSQL, server, administrator, virtual WebAuthn authenticator and a separate enrollment with a dedicated signing key. The operator was Chromium on Linux. The guest reported LogonUI without Explorer, RDP disabled and TermService stopped. No hosted changes.
+
+### Latest result · 45-second cold-boot trial
+
+**Passed on VM 104 through signed-out Control and Reconnect. Windows authentication and physical acceptance remain open.** The installed agent SHA-256 was `0f8b4b6fdffe0745bfa3d4fb49ef162d42e801f403977bf331cb328406c2409a`. The guest boot time changed from 06:25:58 to 06:32:47 UTC. Proxmox observed stopped at 06:32:31 and running at 06:32:37. The same enrollment reconnected. The initial device page showed pending policy. It recovered without operator interaction, a desktop socket or an access attempt. During the session a separate Windows check found the same executable hash, the participant alongside LogonUI in session 1, the services in session 0, no Explorer, RDP disabled and TermService stopped.
+
+| Browser operation | Time to three decoded pictures | Endpoint outcome | Audit interval |
+| --- | ---: | --- | ---: |
+| View only | 3,646 ms | VM console shortcut produced `local_stop` | 6.7 s |
+| Request control | 1,378 ms | Browser shortcut produced `local_stop` | 45.7 s |
+| Reconnect with control | 1,415 ms | Browser Close produced `revoked` | 0.4 s |
+
+Control averaged **6.9 decoded fps over 45 seconds**. Every five-second sample delivered at least 22 new pictures. The earlier development baseline was 1.5 fps over four seconds. Sample durations and VM load differed. This measures decoded delivery, without a claim about input latency or hardware acceleration.
+
+The fixture checked all three fresh bindings and exactly one matching successful start and end audit pair per attempt. A separate SQL query confirmed each endpoint identity, outcome and duration. The view-only run caught a frame racing Stop in the service log. The final receipt correctly preserved local Stop. Ask first blocked the signed-out request in both the UI and the server with HTTP 409 and no fourth attempt. The participant exited. The final native agent suite passed 33 desktop tests, including queue pressure and cleanup, with zero ignored and 86 filtered.
+
+The temporary enrollment, service, opt-in and test media were removed. The original service was running before graceful shutdown. VM 104 returned to its original powered-off state and optical image. Windows completed pending servicing during the runs. VM 107 was left running and unmodified. Reproduce with the [installed VM fixture](../scripts/desktop-qa/README.md#signed-out-windows-vm) and `FLYW8T_TEST_SOAK=1`. A human still needs a trusted interactive browser and the physical pilot to verify the visible screen, Windows login, Notepad content, desktop handoff and physical Stop.
+
+### Signed out after installation
+
+The first run missed policy confirmation. A regression reproduced the lack of immediate workstation policy delivery. The server now sends the committed revision to the authenticated connection and retries on heartbeats. The next failure reached notice authorization but stopped at Media Foundation initialization. Providing [system variables only](https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-createenvironmentblock) instead of an empty environment allowed the same signed-out route to encode video.
+
+With installed SHA-256 `8f30cdc40870f1aeb64f7e6b69205a1b22332de4207b605d262ce4cfad9436bc`, an independent guest check saw the service in session 0 and a participant alongside LogonUI in session 1. The [installed browser test](../scripts/desktop-qa/README.md#signed-out-windows-vm) confirmed three decoded pictures and nonuniform canvas output after 3,964 ms for View, 3,839 ms for Control and 2,601 ms for Reconnect. Control sustained 1.5 decoded fps over a four-second sample. All three attempts recorded the expected signed-out binding, capability and a terminal receipt. The viewer cleared on close. Switching to Ask first blocked the next connection.
+
+These observations establish delivery while signed out. They cannot confirm the contents of the Windows screen, keyboard delivery, local Stop, persistence through reboot or the identity of a subsequently logged-in user. The cold-start trial requires an independently confirmed powered-off interval. The first cycle timed out during Windows servicing. The hypervisor later reported stopped at 05:51:04 UTC. After startup the guest reported boot at 05:51:44 UTC with the candidate service running, LogonUI present, Explorer absent and RDP still disabled. The expired browser fixture supplied no post-boot evidence.
+
+### Reproduced cold-boot failures
+
+The next power cycle restored the service but the browser timed out waiting for the device header. A policy check could reuse the old page on a fragment navigation. The installed fixture now retires the previous document, checks the connection ID and requires a fresh server-rendered sign-in target and confirmed policy before opening. The following run showed the pending state first, then delivered three decoded pictures after 2,508 ms. That session ended before the Stop cue could be acted on. The endpoint recorded revocation. The relay cause of this earlier interruption remains unknown.
+
+The next run confirmed the view-only console Stop via the VM keyboard. The browser Control shortcut instead ended with a generic endpoint revocation. Closing the input queue or receiving a late frame could hide the participant’s earlier Stop. The service now transports the observed reason with the release acknowledgment even when cancellation wins the queue race. Missing release evidence still cannot confirm cleanup.
+
+### Integrated cold boot with confirmed Stop
+
+The revised Windows GNU development binary had SHA-256 `79700dc680154ce0b69788b559d2505124a946486fec661a943147ad21386a2b`. Proxmox reported stopped at 06:11:13 UTC, then running at 06:11:20 UTC. Windows reported a new boot at 06:11:30 UTC, the same installed hash, LogonUI in session 1, both services in session 0, no Explorer, RDP disabled and TermService stopped. The isolated server saw the same enrollment on a new authenticated connection. The browser saw pending policy before confirmed opt-in and the signed-out target. The test performed a page refresh during this run.
+
+| Browser operation | Time to three decoded pictures | Independent confirmation |
+| --- | ---: | --- |
+| View only | 3,081 ms | Ctrl + Shift + F11 from the hypervisor console ended the attempt. PostgreSQL recorded `local_stop`. |
+| Request control | 992 ms | The same chord from Chromium ended the attempt. A distinct endpoint receipt recorded `local_stop`. |
+| Reconnect with control | 1,070 ms | A new sign-in binding opened. Close cleared the viewer and the endpoint recorded `revoked`. |
+
+The Control sample yielded 7.5 decoded fps over four seconds versus 1.5 for the earlier development build. The optimized helper, cold-boot timing and VM load all differed. This comparison cannot isolate the effect of any one change. After the policy returned to Ask first, the control button was disabled and direct admission returned HTTP 409 without a ticket, resume value or fourth attempt. This trial exercised a real installed service with a virtual console keyboard, test MFA and a virtual passkey. It did not identify the pictured screen visually or authenticate to Windows.
+
+### Sustained-stream failure and recovery
+
+The first 45-second trial recovered from pending policy on the untouched browser page. The control stream nevertheless ended after 20.7 seconds. On the diagnostic build the participant reported transport loss while the service still held an active grant and its last keepalive was only 1,266 ms old. A frame waiting behind the closure also caused a generic revocation receipt. The private pipe now permits one outstanding picture. The service acknowledges each picture after its live authorization check. The capture pacer slows down when the bounded worker queue fills, leaving the Stop and input paths independent. This acknowledgment only confirms service consumption.
+
+### Native tests
+
+On the signed-out VM, hash-checked Windows GNU x64 test executables ran from read-only media. The agent suite (`desktop_`, including ignored cases, one thread) passed 31 tests with zero failures, zero ignored and 95 filtered. The updated build also passed 32 desktop tests with the Stop regression included, zero failures, zero ignored and 86 filtered. The helper suite (`windows_encoder::`) passed two tests with zero failures, zero ignored and 12 filtered. For 32 synthetic 640 × 360 inputs, the hardware-preferred run emitted 29 pictures in 120 ms and the software run emitted 29 in 112 ms. Both reported **zero** hardware pictures. These are encoder timings without the display, network or browser.
+
+The Chromium replacement-session regression first showed an unusable **Reconnect with control** action after target invalidation. It now shows **Refresh Windows session**. Pressing it loaded an idle page without another desktop attempt or socket. Both desktop browser tests passed using a simulated endpoint. The real MCP adapter passed discovery and calls in both feature configurations. The boundary test rejected private browser actions and the admission suite rejected native receipt IDs as support credentials.
+
 ## Lifecycle verification · 2026-12-26 UTC
 
 See the [pinned reference comparison and implementation order](research/windows-console-continuity.md). Issue #57 remains open. No reboot, policy or account change was needed for this round.
@@ -10,7 +66,7 @@ See the [pinned reference comparison and implementation order](research/windows-
 
 **Windows 11 Pro x64 build 26200.** The installed agent and QEMU guest agent were running automatically, RDP disabled and TermService stopped. Explorer and LogonUI coexisted in session 1. The unsigned GNU library test executable built with Rust 1.100.0 matched SHA-256 `9abfa1ed08cf84019a5c089bf84eb971513146bb5e145af429702b254542794e` on the worker, media and guest. Running `desktop_policy::` and `desktop_media::tests::queued_input_cannot_apply_after_the_monotonic_deadline` with default features, `--include-ignored --test-threads=1` produced 17 passes, no failures, no ignored cases and 87 filtered. This includes a temporary NTFS enrollment, GDI text measurement, signing, clock rollback and a queue callback. After the trial both temporary images and the private guest staging directory were removed. The virtual optical drive was empty, boot time and the installed service PID and binary hash were unchanged, and the final guest check confirmed RDP remained disabled. The earlier 1.101.0 executable faulted with 0xc0000005 before test entry from both optical and private disk staging. Source and toolchain changed between attempts, so the cause is unresolved.
 
-**Evidence limits.** A measured rectangle cannot prove the notice appeared on the interactive desktop. No actual participant, held input, new installed agent, human consent or Windows authentication was exercised here. The current provider still refuses a locked or signed-out console. The authorized alpha server deployment does not distribute an agent, provision a signer or enroll an endpoint.
+**Evidence limits.** A measured rectangle cannot prove the notice appeared on the interactive desktop. No actual participant, held input, new installed agent, human consent or Windows authentication was exercised here. The provider in that trial refused a locked or signed-out console. The authorized alpha server deployment does not distribute an agent, provision a signer or enroll an endpoint.
 
 ## Hosted Flywat alpha · 2026-12-26 UTC
 
@@ -20,7 +76,7 @@ The new pod recorded the existing canary agent reconnect. This verifies manageme
 
 ## Windows console feasibility and evidence
 
-**2026-12-26 UTC · #57 open.** The installed agent cannot complete the reboot-to-desktop story. The first missing capability is a supervised Windows participant that can present a trusted notice and a working local Stop at sign-in, provide continuous video and accept authorized control there. The installed service still refuses this desktop. No Windows security settings, guest accounts, enrolled services, RDP settings or hosted deployments changed in this round.
+**2026-12-26 UTC · #57 open.** The installed agent cannot complete the reboot-to-desktop story. The first missing capability at that revision was a supervised Windows participant that can present a trusted notice and a working local Stop at sign-in, provide continuous video and accept authorized control there. The installed service still refuses this desktop. No Windows security settings, guest accounts, enrolled services, RDP settings or hosted deployments changed in this round.
 
 ### Windows platform findings
 
@@ -76,10 +132,10 @@ The server requires `desktop.prompt_outcome.v1` on the authenticated connection,
 
 | Check | Current limit |
 | --- | --- |
-| Console state | The service can report a Windows observation independently of available targets. The Windows observer still needs a cold-boot run. A state report alone never grants access. |
+| Console state | The service can report a Windows observation independently of available targets. VM 104 restarted with the same installed service and LogonUI active. A state report alone never grants access. |
 | Consent | The device page shows the saved preference and the agent's confirmation separately. Missing local opt-in keeps the request attended. No eligible person means **Ask first** cannot proceed. |
-| Sign-in and lock | The installed participant requires an unlocked user desktop. It cannot provide sign-in or locked-screen video, input, a visible notice or local Stop. The server issues signed-in grants only. |
-| Trust and continuity | The optional pinned grant path has simulated verification only. The installed participant ends the old attempt on change. There is no verified handoff to the intended new desktop within the same viewer. |
+| Sign-in and lock | The default service requires an unlocked user desktop. The x64 sign-in feature adds a separate signed-out target under Notify with Stop. Locked desktops remain unavailable. |
+| Trust and continuity | VM 104 used pinned grants. A desktop change ends the old attempt and requires fresh admission. There is no verified handoff to the intended new desktop within the same viewer. |
 
 For a physical pass, record signed server and agent revisions, Windows build, browser, device and attempt references, connection times, receipt outcomes and an independent confirmation of the intended user session. Verify the local notice, local Stop, loss of technician access, removal of opt-in, policy tightening and release of held input across transitions. Test lock, user switch, Ask first, view-only and reconnect separately. Keep credentials, screen content and typed input out of the record. A disabled button on a signed-out device is a reproducible failure of the unattended milestone.
 
@@ -165,7 +221,7 @@ The first fixture expired before a viewer opened. A fresh fixture received the f
 | Windows sign-in | After the operator signed out, LogonUI was present and the installed service was running in session 0. On refresh the header control was disabled. Requesting it again created no socket, attempt or frame. | Native sign-in unavailable. |
 | Lifecycle and scope | Seven attempts, five visible sessions, zero invitations and no Support navigation. The operator-driven fixture finished with five first-frame observations. A denial or timeout can reach the viewer without a first-frame receipt. The receipt observer records loss of observation as unknown. | Preserve these unknowns until there is separate authenticated evidence for pre-start refusal and cleanup. |
 
-The current agent advertises a target only for an unlocked signed-in console. `desktop_live.rs` rejects other desktop types. The participant in `desktop_policy/local_ui/consent_window.rs` requires the Default input desktop on WinSta0. An inaccessible or changed desktop fails that check. A supported sign-in path needs its own authorization and lifecycle evidence. Keep Windows protections in place.
+The agent in this earlier trial advertised a target only for an unlocked signed-in console. `desktop_live.rs` rejects other desktop types. The participant in `desktop_policy/local_ui/consent_window.rs` requires the Default input desktop on WinSta0. An inaccessible or changed desktop fails that check. A supported sign-in path needs its own authorization and lifecycle evidence. Keep Windows protections in place.
 
 **Restoration.** The original 0.3.0 executable, configuration and enrollment key passed the in-place comparison before test-account removal. The service retained its automatic startup path. The original agent was not started against the shared LAN during cleanup. The test account, profile, staging files, password handoff, private TLS listener, database and disposable worker directory were removed. VM 104 returned to stopped with the operator’s added NIC and the pre-test recovery snapshot retained. The snapshot predates the NIC. A subsequent boot and original-service reconnect have not been tested.
 

@@ -55,6 +55,8 @@ pub struct Capabilities {
     #[serde(default)]
     pub background_terminal_status: bool,
     #[serde(default)]
+    pub desktop_status: bool,
+    #[serde(default)]
     pub device_read: bool,
     #[serde(default)]
     pub device_run_diagnostics: bool,

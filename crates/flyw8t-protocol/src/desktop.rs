@@ -171,6 +171,9 @@ impl std::fmt::Debug for PilotFrame {
 
 /// Negotiated on the authenticated device socket. Older agents receive no new commands.
 pub const CAP_DESKTOP_LIVE: &str = "desktop.signed_in.v1";
+/// A separate provider for the physical Windows sign-in console. Requires a
+/// pinned signing key, confirmed endpoint opt-in and a working local Stop.
+pub const CAP_SIGN_IN: &str = "desktop.sign_in.v1";
 /// Support for reporting physical console state independently of session targets.
 pub const CAP_CONSOLE_STATE: &str = "desktop.console_state.v1";
 /// Declined and Timeout come only from the visible Ask first prompt. Older agents

@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::rc::Rc;
-use windows::core::GUID;
+use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncH264VLevel3_1, eAVEncH264VProfile_Base, eAVEncH264VProfile_ConstrainedBase,
@@ -26,6 +26,12 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_YUV_MATRIX, MF_VERSION,
 };
+use windows::Win32::Media::MediaFoundation::{
+    IMFActivate, IMFMediaEventGenerator, METransformHaveOutput, METransformNeedInput, MFTEnumEx,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE, MF_LOW_LATENCY,
+    MF_TRANSFORM_ASYNC_UNLOCK,
+};
 #[cfg(all(test, feature = "native-encoder-test"))]
 use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
@@ -35,7 +41,6 @@ use windows::Win32::System::Com::{
 };
 
 const FPS: u32 = 8;
-const FRAME_DURATION: i64 = 10_000_000 / FPS as i64;
 const MAX_TRANSFORM_BUFFER: u32 = 4 * 1024 * 1024;
 const MAX_TRANSFORM_SAMPLES: usize = 8;
 
@@ -64,27 +69,123 @@ impl Drop for MediaFoundation {
     }
 }
 
+/// Async hardware transforms issue one credit per input or output event.
+/// Poll without blocking the input loop. Allow only a small pipeline before
+/// falling back to software on a stalled or incompatible driver.
+struct Hardware {
+    activation: IMFActivate,
+    events: IMFMediaEventGenerator,
+    credits: usize,
+    last_picture: std::time::Instant,
+}
+
+impl Drop for Hardware {
+    fn drop(&mut self) {
+        // SAFETY: this activation belongs to this encoder on the current MTA.
+        unsafe {
+            let _ = self.activation.ShutdownObject();
+        }
+    }
+}
+
+impl Hardware {
+    fn open() -> Result<(IMFTransform, Self)> {
+        let media = |subtype| MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+        let mut activations = ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: both media descriptors and the two output slots are live.
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(&media(MFVideoFormat_NV12)),
+                Some(&media(MFVideoFormat_H264)),
+                &mut activations,
+                &mut count,
+            )?;
+        }
+        ensure!(!activations.is_null(), "no hardware encoder");
+        // SAFETY: enumeration transfers one reference per element and the
+        // COM array. Release all entries and free the array before activation.
+        let first = unsafe {
+            let entries = std::slice::from_raw_parts_mut(activations, count as usize);
+            let first = entries.iter().flatten().next().cloned();
+            for entry in entries {
+                drop(entry.take());
+            }
+            windows::Win32::System::Com::CoTaskMemFree(Some(activations.cast()));
+            first.context("no hardware encoder")?
+        };
+        // SAFETY: activate a registered video encoder on the owning MTA.
+        let transform: IMFTransform = unsafe { first.ActivateObject()? };
+        let setup = || -> Result<IMFMediaEventGenerator> {
+            // SAFETY: unlock asynchronous processing before configuring types.
+            unsafe {
+                let attributes = transform.GetAttributes()?;
+                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            Ok(transform.cast()?)
+        };
+        let events = setup().inspect_err(|_| unsafe {
+            let _ = first.ShutdownObject();
+        })?;
+        Ok((
+            transform,
+            Self {
+                activation: first,
+                events,
+                credits: 0,
+                last_picture: std::time::Instant::now(),
+            },
+        ))
+    }
+}
+
 pub(super) struct Encoder {
+    hardware: Option<Hardware>,
     transform: IMFTransform,
     layout: Nv12Layout,
     output: AnnexBOutput,
     next_time: i64,
+    duration: i64,
     _foundation: MediaFoundation,
 }
 
 impl Encoder {
     pub(super) fn new(layout: Nv12Layout) -> Result<Self> {
+        Self::configured(layout, FPS, 1_000_000, false)
+    }
+
+    pub(super) fn interactive(layout: Nv12Layout) -> Result<Self> {
+        Self::configured(layout, 24, 3_000_000, true).or_else(|_| Self::software(layout))
+    }
+
+    fn software(layout: Nv12Layout) -> Result<Self> {
+        Self::configured(layout, 24, 3_000_000, false).or_else(|_| Self::new(layout))
+    }
+
+    fn configured(layout: Nv12Layout, fps: u32, bitrate: u32, accelerated: bool) -> Result<Self> {
         let foundation = MediaFoundation::start()?;
-        // SAFETY: activate the SDK's exact Microsoft software encoder CLSID on the owned MTA.
-        let transform: IMFTransform =
-            unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }
-                .context("Microsoft H.264 Media Foundation encoder unavailable")?;
-        let output = video_type(layout, &MFVideoFormat_H264)?;
-        let input = video_type(layout, &MFVideoFormat_NV12)?;
+        let (transform, hardware) = if accelerated {
+            let (transform, driver) = Hardware::open()?;
+            (transform, Some(driver))
+        } else {
+            // SAFETY: activate the Microsoft software encoder on the owned MTA.
+            let transform: IMFTransform =
+                unsafe { CoCreateInstance(&CMSH264EncoderMFT, None, CLSCTX_INPROC_SERVER) }
+                    .context("Microsoft H.264 Media Foundation encoder unavailable")?;
+            (transform, None)
+        };
+        let output = video_type(layout, &MFVideoFormat_H264, fps)?;
+        let input = video_type(layout, &MFVideoFormat_NV12, fps)?;
         // SAFETY: all media objects remain live, attributes use their documented value types,
         // and this Microsoft encoder exposes one input and one output at stream zero.
         unsafe {
-            output.SetUINT32(&MF_MT_AVG_BITRATE, 1_000_000)?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             output.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel3_1.0 as u32)?;
             output.SetUINT32(
                 &MF_MT_MPEG2_PROFILE,
@@ -108,24 +209,85 @@ impl Encoder {
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
         Ok(Self {
+            hardware,
             transform,
             layout,
             output: AnnexBOutput::default(),
             next_time: 0,
+            duration: 10_000_000 / i64::from(fps),
             _foundation: foundation,
         })
     }
 
     pub(super) fn encode_bgra(&mut self, bgra: &[u8]) -> Result<Vec<AccessUnit>> {
         let nv12 = self.layout.convert_bgra(bgra)?;
-        self.encode_nv12(&nv12)
+        match self.encode_nv12(&nv12) {
+            Err(_) if self.hardware.is_some() => {
+                tracing::warn!("Hardware video unavailable, switching to software H.264");
+                // Reset the Annex B sequence too. The first software picture
+                // must have its own SPS, PPS and IDR before it can be sent.
+                *self = Self::software(self.layout)?;
+                self.encode_nv12(&nv12)
+            }
+            result => result,
+        }
+    }
+
+    fn poll_hardware(&mut self) -> Result<Vec<AccessUnit>> {
+        let mut frames = Vec::new();
+        for _ in 0..32 {
+            let driver = self.hardware.as_mut().context("missing encoder events")?;
+            // SAFETY: the event generator belongs to the active transform.
+            let kind = unsafe {
+                let event = match driver.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => event,
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(e) => return Err(e.into()),
+                };
+                event.GetStatus()?.ok()?;
+                event.GetType()?
+            };
+            if kind == METransformNeedInput.0 as u32 {
+                driver.credits += 1;
+                ensure!(
+                    driver.credits <= MAX_TRANSFORM_SAMPLES,
+                    "excess encoder input requests"
+                );
+            } else if kind == METransformHaveOutput.0 as u32 {
+                let sample = self.output_sample()?.context("missing encoder output")?;
+                if let Some(frame) = self.access_unit(&sample)? {
+                    frames.push(frame);
+                    break;
+                }
+            }
+        }
+        let driver = self.hardware.as_mut().context("missing encoder events")?;
+        if !frames.is_empty() {
+            driver.last_picture = std::time::Instant::now();
+        }
+        ensure!(
+            driver.last_picture.elapsed() < std::time::Duration::from_millis(750),
+            "encoder stalled"
+        );
+        Ok(frames)
     }
 
     fn encode_nv12(&mut self, nv12: &[u8]) -> Result<Vec<AccessUnit>> {
         self.layout.check(nv12)?;
+        let pending = if self.hardware.is_some() {
+            let frames = self.poll_hardware()?;
+            let driver = self.hardware.as_mut().context("missing encoder events")?;
+            if driver.credits == 0 {
+                return Ok(frames);
+            }
+            driver.credits -= 1;
+            Some(frames)
+        } else {
+            None
+        };
         let time = self.next_time;
         let next = time
-            .checked_add(FRAME_DURATION)
+            .checked_add(self.duration)
             .context("encoder timestamp overflow")?;
         let mut info = MFT_INPUT_STREAM_INFO::default();
         // SAFETY: stream zero is configured and info is a writable SDK descriptor.
@@ -151,11 +313,14 @@ impl Encoder {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(time)?;
-            sample.SetSampleDuration(FRAME_DURATION)?;
+            sample.SetSampleDuration(self.duration)?;
             self.transform.ProcessInput(0, &sample, 0)?;
         }
         self.next_time = next;
-        self.collect()
+        match pending {
+            Some(frames) => Ok(frames),
+            None => self.collect(),
+        }
     }
 
     #[cfg(all(test, feature = "native-encoder-test"))]
@@ -180,13 +345,16 @@ impl Encoder {
                 frames.len() < MAX_TRANSFORM_SAMPLES,
                 "H.264 encoder output batch exceeds the limit"
             );
-            self.check_sequence_header()?;
-            let encoded = sample_bytes(&sample)?;
-            if let Some(frame) = self.output.access_unit(&encoded)? {
+            if let Some(frame) = self.access_unit(&sample)? {
                 frames.push(frame);
             }
         }
         anyhow::bail!("H.264 encoder output did not drain within the sample limit")
+    }
+
+    fn access_unit(&mut self, sample: &IMFSample) -> Result<Option<AccessUnit>> {
+        self.check_sequence_header()?;
+        self.output.access_unit(&sample_bytes(sample)?)
     }
 
     fn check_sequence_header(&mut self) -> Result<()> {
@@ -275,7 +443,7 @@ impl Drop for Encoder {
     }
 }
 
-fn video_type(layout: Nv12Layout, subtype: &GUID) -> Result<IMFMediaType> {
+fn video_type(layout: Nv12Layout, subtype: &GUID, fps: u32) -> Result<IMFMediaType> {
     // SAFETY: the caller initialized Media Foundation on this thread. The size and ratios
     // follow the documented 32-bit upper/lower layout for Media Foundation UINT64 attributes.
     unsafe {
@@ -283,7 +451,7 @@ fn video_type(layout: Nv12Layout, subtype: &GUID) -> Result<IMFMediaType> {
         media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         media.SetGUID(&MF_MT_SUBTYPE, subtype)?;
         media.SetUINT64(&MF_MT_FRAME_SIZE, pair(layout.width, layout.height))?;
-        media.SetUINT64(&MF_MT_FRAME_RATE, pair(FPS, 1))?;
+        media.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
         media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
         media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         media.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
@@ -386,6 +554,49 @@ fn encodes_synthetic_bgra_and_nv12_as_chrome_compatible_annex_b() -> Result<()> 
             "FLYW8T_SYNTHETIC_H264_V1 {} {}",
             keyframe.len(),
             hex::encode(keyframe)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-encoder-test")]
+#[test]
+#[ignore = "requires Windows Media Foundation"]
+fn interactive_encoder_emits_self_contained_video_with_software_fallback() -> Result<()> {
+    let layout = Nv12Layout::new(640, 360)?;
+    // Exercise both the preferred backend and the known software path. A
+    // hardware activation without usable output does not count as acceleration.
+    for prefer_hardware in [true, false] {
+        let mut encoder = if prefer_hardware {
+            Encoder::interactive(layout)?
+        } else {
+            Encoder::software(layout)?
+        };
+        let mut receiver = AnnexBOutput::default();
+        let mut delivered = 0;
+        let mut accelerated = 0;
+        let start = std::time::Instant::now();
+        for color in 0..32u8 {
+            let bgra = [color * 7, 125, 72, 255].repeat((layout.width * layout.height) as usize);
+            for output in encoder.encode_bgra(&bgra)? {
+                let decoded = receiver
+                    .access_unit(&output.bytes)?
+                    .context("missing H.264 picture")?;
+                assert!(delivered > 0 || decoded.keyframe);
+                assert_eq!(decoded.keyframe, output.keyframe);
+                delivered += 1;
+                if encoder.hardware.is_some() {
+                    accelerated += 1;
+                }
+            }
+            if encoder.hardware.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(42));
+            }
+        }
+        assert!(delivered >= 12, "no sustained picture output");
+        println!(
+            "synthetic 640x360: {delivered} pictures, {accelerated} hardware, {} ms",
+            start.elapsed().as_millis()
         );
     }
     Ok(())

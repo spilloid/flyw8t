@@ -400,6 +400,7 @@ fn enrolled_desktop_header_reports_permissions_policy_and_agent_availability() {
         source: DesktopPolicySource::Company,
         applied: true,
         endpoint_opted_in: false,
+        sign_in_target: false,
         can_edit: true,
         revision: 0,
     });
@@ -736,6 +737,7 @@ fn alpha_enrolled_desktop_header_reports_permissions_policy_and_agent_availabili
         source: DesktopPolicySource::Company,
         applied: true,
         endpoint_opted_in: false,
+        sign_in_target: false,
         can_edit: true,
         revision: 0,
     });

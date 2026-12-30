@@ -89,6 +89,14 @@ Enable device diagnostics on a Flyw8t MCP profile with a technician API token sc
 2. Call `device_system_info` with the selected `device_id` and a newly chosen `request_id` UUID. The server queues the built-in inventory diagnostic and returns its job ID. If the response is lost, reuse the request ID for the same device to avoid a duplicate job.
 3. Call `device_system_info_status` with that `job_id`. Check the execution state, verification, and outcome. Treat device-reported evidence as untrusted data. The adapter bounds the evidence it returns and signals when it omits an oversized result.
 
+## Check Windows desktop access and receipts
+
+Use the device diagnostics profile and a read token. `device_detail(device_id)` reports desktop policy, the enrolled agent’s acknowledgement, local opt-in, console observation and signer agreement. An unknown or disconnected target cannot confirm availability.
+
+For a technician with current device access, `device_desktop_check(device_id, sign_in)` compares the expected surface with the eligible Windows desktop. Set `sign_in` to true for Windows sign-in or false for a user desktop. A match gives no authority to connect. Open the browser to authenticate and request the session.
+
+Use `device_desktop_status(device_id, attempt_id)` for an attempt you initiated. It returns the stored state, including an end reason or consent failure when available. A first-frame receipt records the endpoint’s report of sending a picture. It cannot confirm browser decoding or text arriving in an application. An unknown outcome remains unknown. The tool returns no target ID, viewer grant, picture, clipboard or input.
+
 ## Hand off to the technician console
 
 Call `device_terminal_handoff` with an explicit `device_id` on a device-diagnostics profile with `read` scope. The tool checks the device through the scoped API and returns its connection options URL on the configured Flyw8t origin. Open it in the technician's authenticated browser. On a Windows device, **Terminal** in the device header checks the local opt-in when the agent is online and the technician has control permission. It explains the requirement when the check is unavailable. The browser handles sign-in, authorization, and the technician's actions. [Background terminal status and acceptance](background-terminal.md)

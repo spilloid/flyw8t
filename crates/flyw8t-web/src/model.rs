@@ -336,7 +336,8 @@ pub struct DeviceDetail {
     pub desktop_policy: Option<DesktopPolicyView>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DesktopPolicySource {
     Company,
     Default,
@@ -360,12 +361,15 @@ impl DesktopPolicySource {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct DesktopPolicyView {
     pub source: DesktopPolicySource,
     pub revision: i64,
     pub applied: bool,
     pub endpoint_opted_in: bool,
+    #[serde(skip)]
+    pub sign_in_target: bool,
+    #[serde(skip)]
     pub can_edit: bool,
 }
 

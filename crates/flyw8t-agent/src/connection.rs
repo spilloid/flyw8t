@@ -273,7 +273,17 @@ impl Agent {
             .unwrap_or(crate::desktop_policy::DesktopAuthority::Unavailable);
         if native {
             #[cfg(all(windows, target_arch = "x86_64"))]
-            authority.advertise(&mut capabilities);
+            {
+                authority.advertise(&mut capabilities);
+                if cfg!(feature = "sign-in-console")
+                    && matches!(
+                        authority,
+                        crate::desktop_policy::DesktopAuthority::Pinned(_)
+                    )
+                {
+                    capabilities.push(flyw8t_protocol::desktop::CAP_SIGN_IN.to_string());
+                }
+            }
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_LIVE.to_string());
             capabilities.push(flyw8t_protocol::desktop::CAP_CONSOLE_STATE.to_string());
             capabilities.push(flyw8t_protocol::desktop::CAP_DESKTOP_PROMPT_OUTCOME.to_string());

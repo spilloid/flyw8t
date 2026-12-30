@@ -1,10 +1,9 @@
 //! One connection, one active physical-console attempt. The service does no
-//! capture or input itself. Its signed-in participant owns all desktop resources.
+//! capture or input itself. Its session participant owns all desktop resources.
 use crate::config::AgentConfig;
 use crate::desktop_policy::{
-    desktop_authority, read_local_opt_in, ConsentAttempt, ConsentTracker, Current,
-    DesktopAuthority, LocalConsentUi, LocalDecision, LocalDesktop, LocalOptIn, LocalUiEvent,
-    SignedInConsole, State,
+    desktop_authority, read_local_opt_in, ConsentAttempt, ConsentTracker, ConsoleTarget, Current,
+    DesktopAuthority, LocalConsentUi, LocalDecision, LocalDesktop, LocalOptIn, LocalUiEvent, State,
 };
 use flyw8t_protocol::desktop::{
     AppliedPolicy, Binding, Capability, ConsentGrant, ConsentMode, ConsoleState, DesktopEvent,
@@ -34,7 +33,7 @@ pub(crate) struct Desktop {
     org: Option<Uuid>,
     dir: PathBuf,
     policy: Option<AppliedPolicy>,
-    console: Option<(SignedInConsole, Uuid)>,
+    console: Option<(ConsoleTarget, Uuid)>,
     report_console: bool,
     last_opt_in: Option<LocalOptIn>,
     authority: DesktopAuthority,
@@ -84,8 +83,8 @@ impl Desktop {
             self.console
                 .as_ref()
                 .filter(|(c, _)| c.is_current())
-                .map(|(_, incarnation)| LocalDesktop {
-                    desktop: PhysicalDesktop::SignedIn,
+                .map(|(console, incarnation)| LocalDesktop {
+                    desktop: console.surface(),
                     incarnation: *incarnation,
                 });
         Some(Current {
@@ -106,12 +105,20 @@ impl Desktop {
         let opt_in = read_local_opt_in(&self.dir, self.org?, self.device);
         // A new opt-in generation invalidates tickets even after a fast off/on cycle.
         let opt_in_changed = self.last_opt_in.replace(opt_in) != Some(opt_in);
+        let sign_in = self.report_console
+            && opt_in.is_enabled()
+            && policy.mode == ConsentMode::NotifyWithStop
+            && matches!(self.authority, DesktopAuthority::Pinned(_));
         if self.authority == DesktopAuthority::Unavailable {
             self.console = None;
-        } else if opt_in_changed || self.console.as_ref().is_none_or(|(c, _)| !c.is_current()) {
+        } else if opt_in_changed
+            || self.console.as_ref().is_none_or(|(c, _)| {
+                !c.is_current() || (c.surface() == PhysicalDesktop::SignIn && !sign_in)
+            })
+        {
             // A failed observation permanently invalidates the previous target,
             // even when Windows reports the same identity again immediately.
-            self.console = SignedInConsole::observe()
+            self.console = ConsoleTarget::observe(sign_in)
                 .ok()
                 .map(|console| (console, Uuid::new_v4()));
         }
@@ -119,8 +126,11 @@ impl Desktop {
             policy,
             opted_in: opt_in.is_enabled(),
             console: self.report_console.then(|| {
-                if self.console.is_some() {
-                    ConsoleState::Unlocked
+                if let Some((target, _)) = &self.console {
+                    match target.surface() {
+                        PhysicalDesktop::SignedIn => ConsoleState::Unlocked,
+                        PhysicalDesktop::SignIn => ConsoleState::SignedOut,
+                    }
                 } else {
                     match crate::terminal::windows_identity::console_state() {
                         // A lock flag alone cannot identify an eligible logon.
@@ -154,7 +164,11 @@ impl Desktop {
         if self.session.is_some()
             || !self.authority_current()
             || self.last_opt_in != Some(current.local_opt_in)
-            || grant.binding.desktop != PhysicalDesktop::SignedIn
+            || grant.binding.desktop != current.desktop?.desktop
+            || (grant.binding.desktop == PhysicalDesktop::SignIn
+                && (!self.report_console
+                    || !matches!(self.authority, DesktopAuthority::Pinned(_))
+                    || grant.policy.mode != ConsentMode::NotifyWithStop))
             || grant.binding.attempt_id.is_nil()
             || grant.start_before > grant.active_until
             || grant.active_until > current.now + crate::desktop_media::MAX_GRANT_LIFETIME
@@ -162,11 +176,13 @@ impl Desktop {
             || grant.binding.technician.browser_session_id.is_nil()
             || grant.binding.peer_sha256 == [0; 32]
         {
+            tracing::warn!(surface=?grant.binding.desktop, "desktop open rejected by binding, lease or authority check");
             return None;
         }
         let attempt = self
             .tracker
             .admit(self.authority, grant, &technician, signature, current)
+            .inspect_err(|reason| tracing::warn!(?reason, "desktop grant rejected"))
             .ok()?;
         let ui = LocalConsentUi::launch(
             &self.console.as_ref()?.0,
@@ -176,6 +192,7 @@ impl Desktop {
             (grant.start_before - current.now).try_into().ok()?,
             grant.active_until,
         )
+        .inspect_err(|_| tracing::warn!("desktop notice preconditions failed"))
         .ok()?;
         Some(Live {
             grant,
@@ -256,6 +273,7 @@ impl Desktop {
     fn check(&mut self) -> Option<AgentMsg> {
         self.session.as_ref()?;
         if !self.authority_current() {
+            tracing::warn!("desktop authority no longer matches enrollment");
             return self.stop(EndReason::Revoked);
         }
         let current = self.current()?;
@@ -264,6 +282,7 @@ impl Desktop {
             return self.stop(EndReason::TransportLost);
         }
         if let Err(reason) = s.attempt.check(current) {
+            tracing::warn!(?reason, "desktop live authorization ended");
             return self.stop(reason.end_reason());
         }
         None
@@ -271,10 +290,16 @@ impl Desktop {
     fn stop(&mut self, reason: EndReason) -> Option<AgentMsg> {
         let mut s = self.session.take()?;
         let started = s.attempt.state() == State::Active || s.ui.started();
+        if !started {
+            tracing::warn!(?reason, state=?s.attempt.state(), "desktop closed before first picture");
+        } else {
+            tracing::info!(?reason, state=?s.attempt.state(), notice_open=s.ui.is_open(),
+                keepalive_age_ms=s.last.elapsed().as_millis() as u64, "desktop closing");
+        }
         s.attempt.stop(reason);
         s.ui.cancel();
         // The participant confirms release before its endpoint can attest cleanup.
-        if started && s.ui.cleaned() {
+        if let Some(reason) = started.then(|| s.ui.confirmed_end(reason)).flatten() {
             Some(AgentMsg::DesktopReceipt {
                 binding: s.grant.binding,
                 report: EndpointReport::Ended(reason),
@@ -316,6 +341,9 @@ impl Desktop {
                     && (!first || s.attempt.start(current).is_ok())
                     && s.attempt.permits(current, Capability::ViewScreen)
                 {
+                    if s.ui.frame_consumed().is_err() {
+                        return self.stop(EndReason::TransportLost).into_iter().collect();
+                    }
                     let mut replies = vec![event(binding, DesktopEvent::Frame { annex_b })];
                     if first {
                         s.ui.mark_started();
@@ -326,6 +354,8 @@ impl Desktop {
                     }
                     return replies;
                 }
+                tracing::warn!(state=?s.attempt.state(), notice_open=s.ui.is_open(),
+                    keepalive_age_ms=s.last.elapsed().as_millis() as u64, "desktop frame no longer authorized");
             }
             LocalUiEvent::Declined | LocalUiEvent::TimedOut => {
                 if s.attempt.state() != State::WaitingForApproval

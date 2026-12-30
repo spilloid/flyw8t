@@ -200,6 +200,44 @@ async fn advertises_diagnostics_only_after_opt_in() {
 }
 
 #[tokio::test]
+async fn desktop_status_rejects_mismatched_ids_and_content() {
+    for (device, attempt, state, extra) in [
+        (DEVICE, REQUEST, json!("outcome_unknown"), false),
+        (JOB, REQUEST, json!("started"), false),
+        (DEVICE, JOB, json!("started"), false),
+        (DEVICE, REQUEST, json!("invalid"), false),
+        (DEVICE, REQUEST, json!("started"), true),
+    ] {
+        let mut payload = json!({"device_id":device,"attempt_id":attempt,"state":state});
+        if extra {
+            payload["data"] = json!("private-placeholder");
+        }
+        let (mut server, thread) = fixture(true, "200 OK", payload, |headers, body| {
+            assert!(headers.starts_with(&format!(
+                "GET /api/v1/devices/{DEVICE}/desktop/attempts/{REQUEST}/status "
+            )));
+            assert!(body.is_empty());
+        });
+        let invalid = call(
+            &mut server,
+            "device_desktop_status",
+            json!({"device_id":DEVICE,"attempt_id":REQUEST,"input":"forbidden"}),
+        )
+        .await;
+        assert_eq!(invalid["result"]["isError"], true);
+        let response = call(
+            &mut server,
+            "device_desktop_status",
+            json!({"device_id":DEVICE,"attempt_id":REQUEST}),
+        )
+        .await;
+        thread.join().unwrap();
+        assert!(!response.to_string().contains("private-placeholder"));
+        assert_eq!(response["result"]["isError"], state != "outcome_unknown");
+    }
+}
+
+#[tokio::test]
 async fn terminal_status_only_reads_matching_lifecycle_metadata() {
     for (returned_device, account, reason) in [
         (DEVICE, "local_system", "closed"),

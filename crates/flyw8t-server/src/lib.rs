@@ -499,6 +499,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/v1/devices", get(api::devices))
         .route("/api/v1/devices/{id}", get(api::device))
         .route(
+            "/api/v1/devices/{device}/desktop/attempts/{attempt}/status",
+            get(desktop_receipts::api_status),
+        )
+        .route(
             "/api/v1/devices/{device}/background-terminal/sessions/{session}/status",
             get(terminal_status::api_status),
         )

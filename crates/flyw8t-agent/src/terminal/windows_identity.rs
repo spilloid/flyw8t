@@ -88,6 +88,19 @@ pub(super) fn console_logon_lost(expected: &Identity) -> bool {
     false
 }
 
+/// Bind positive evidence of a signed-out workstation to one stable console.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn signed_out_session() -> Option<u32> {
+    // SAFETY: the console ID query takes no arguments.
+    let attached = || unsafe { WTSGetActiveConsoleSessionId() };
+    let id = attached();
+    (id != 0
+        && id != u32::MAX
+        && console_state() == flyw8t_protocol::desktop::ConsoleState::SignedOut
+        && attached() == id)
+        .then_some(id)
+}
+
 /// Read-only service observation when there is no eligible desktop participant.
 /// A failed token lookup alone is never proof that Windows is signed out.
 #[cfg(target_arch = "x86_64")]
@@ -202,7 +215,7 @@ pub(super) fn process_identity(process: HANDLE) -> Result<Identity> {
     describe_token(token.as_raw_handle())
 }
 
-pub(super) fn process_session(pid: u32) -> Result<u32> {
+pub(crate) fn process_session(pid: u32) -> Result<u32> {
     let mut session = 0;
     // SAFETY: Windows writes to session and takes no ownership.
     if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {

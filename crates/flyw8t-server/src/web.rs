@@ -568,20 +568,13 @@ pub async fn device(
                 ));
             }
         }
-        let mut response =
-            if let Some(policy) = crate::desktop_policy::visible(&state.db, &p, id).await? {
-                let status = state.registry.desktop_status(id);
-                d.desktop_policy = Some(
-                    policy.view(
-                        status
-                            .as_ref()
-                            .filter(|s| s.policy == policy.applied())
-                            .map(|s| s.policy.revision),
-                        status.as_ref().is_some_and(|s| s.opted_in),
-                        p.can(Permission::ManageDesktopPolicy),
-                    ),
-                );
-                let unavailable = match state.registry.current_conn(id) {
+        let mut response = if let Some(policy) =
+            crate::desktop_policy::visible(&state.db, &p, id).await?
+        {
+            let status = state.registry.desktop_status(id);
+            d.desktop_policy =
+                Some(policy.observation(status.as_ref(), p.can(Permission::ManageDesktopPolicy)));
+            let unavailable = match state.registry.current_conn(id) {
                 Some(conn)
                     if !state.registry.has_capability(
                         id,
@@ -601,16 +594,16 @@ pub async fn device(
                     .err(),
                 None => Some(crate::desktop_admission::WAITING),
             };
-                desktop_html(flyw8t_web::device_page_with_desktop_status(
-                    &context,
-                    d,
-                    &history,
-                    refreshing,
-                    unavailable,
-                ))?
-            } else {
-                html(flyw8t_web::device_page(&context, d, &history, refreshing))?
-            };
+            desktop_html(flyw8t_web::device_page_with_desktop_status(
+                &context,
+                d,
+                &history,
+                refreshing,
+                unavailable,
+            ))?
+        } else {
+            html(flyw8t_web::device_page(&context, d, &history, refreshing))?
+        };
         if can_open_rdp {
             crate::browser_rdp::allow_form_redirect(&state, &mut response)?;
         }

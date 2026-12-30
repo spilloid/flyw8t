@@ -1137,6 +1137,14 @@ async fn console_observation_does_not_authorize_a_desktop() {
             .unwrap(),
         mode: ConsentMode::NotifyWithStop,
     };
+    assert!(
+        matches!(
+            agent.try_recv(),
+            Ok(ServerMsg::DesktopPolicy { device_id, policy, report_console: true, .. })
+                if device_id == device && policy == status.policy
+        ),
+        "a saved revision must reach the online agent before the next heartbeat"
+    );
     status.console = Some(ConsoleState::SignedOut);
     assert!(apply(status.clone()));
     let page = admin.get(&server, &format!("/devices/{device}")).await;
@@ -1244,4 +1252,145 @@ async fn desktop_key_mismatch_never_creates_an_unsigned_fallback() {
         assert_eq!(attempts, 0);
         server.stop().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
+async fn sign_in_requires_a_negotiated_signed_unattended_target() {
+    use flyw8t_agent::desktop_policy::DesktopAuthority;
+    use flyw8t_protocol::desktop::PhysicalDesktop;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::Write;
+    let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+    let authority = DesktopAuthority::Pinned(pair.public_key().as_ref().try_into().unwrap());
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(private.as_ref()).unwrap();
+    let mut config = common::test_config(&common::fresh_database().await);
+    config.desktop_signer = Some(flyw8t_server::config::DesktopSigner::load(file.path()).unwrap());
+    drop(file);
+    let server = common::start(config).await;
+    let (admin, _, endpoint) = enrolled(&server).await;
+    let device = endpoint.device_id;
+    sqlx::query("UPDATE devices SET os_family = 'windows' WHERE id = $1")
+        .bind(device)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    let saved = admin
+        .post(
+            &server,
+            &format!("/devices/{device}/desktop-policy"),
+            &[("policy", "enabled"), ("revision", "0")],
+        )
+        .await;
+    assert!(saved.location().contains("m=desktop-policy-saved"));
+    let revision = sqlx::query_scalar("SELECT desktop_policy_revision FROM devices WHERE id = $1")
+        .bind(device)
+        .fetch_one(&server.state.db)
+        .await
+        .unwrap();
+    let target = Uuid::new_v4();
+    let path = format!("/api/devices/{device}/desktop");
+    let status = DesktopStatus {
+        policy: AppliedPolicy {
+            revision,
+            mode: ConsentMode::NotifyWithStop,
+        },
+        opted_in: true,
+        targets: vec![target],
+        console: Some(ConsoleState::SignedOut),
+    };
+    let mut caps = vec![
+        CAP_DESKTOP_LIVE.into(),
+        CAP_DESKTOP_RECEIPTS.into(),
+        CAP_CONSOLE_STATE.into(),
+        "desktop.sign_in.v1".into(),
+    ];
+    let registry = &server.state.registry;
+    let (unsigned, _) = register_with(&server, device, caps.clone());
+    assert!(!registry.apply_desktop_status(device, unsigned, status.clone()));
+    authority.advertise(&mut caps);
+    let (conn, mut agent) = register_with(&server, device, caps);
+    let apply = |s| registry.apply_desktop_status(device, conn, s);
+    assert!(!apply(DesktopStatus {
+        console: Some(ConsoleState::Locked),
+        ..status.clone()
+    }));
+    assert!(!apply(DesktopStatus {
+        targets: vec![target, Uuid::new_v4()],
+        ..status.clone()
+    }));
+    assert!(apply(DesktopStatus {
+        opted_in: false,
+        ..status.clone()
+    }));
+    assert_eq!(
+        unattended_control(&server, &admin, &path, target)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        apply(status.clone()),
+        "a signed endpoint can advertise its sign-in participant"
+    );
+    let page = admin.get(&server, &format!("/devices/{device}")).await;
+    assert!(page.body.contains(r#"data-sign-in="true""#));
+    assert!(page.body.contains("Connect to Windows sign-in"));
+    assert_eq!(
+        unattended_control(&server, &admin, &path, target)
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    let request_sign_in = || {
+        post_admission(
+            &server,
+            &admin,
+            &path,
+            &server.state.config.public_url,
+            json!({"csrf":admin.csrf,"control":true,"unattended":true,"sign_in":true,"target":target}),
+        )
+    };
+    let ticket = request_sign_in().await;
+    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+    // Reusing a UUID on a different desktop must still invalidate this ticket.
+    assert!(apply(DesktopStatus {
+        console: Some(ConsoleState::Unlocked),
+        ..status.clone()
+    }));
+    assert_eq!(request_sign_in().await.status, StatusCode::CONFLICT);
+    let mut stale = connect(&server, &admin, &path).await.unwrap();
+    send(
+        &mut stale,
+        json!({"type":"open","csrf":admin.csrf,"control":true,"ticket":ticket.json()["ticket"]}),
+    )
+    .await;
+    expect_closed(&mut stale).await;
+    assert!(agent.try_recv().is_err());
+    assert!(apply(status));
+    let admitted = request_sign_in().await;
+    let mut ws = connect(&server, &admin, &path).await.unwrap();
+    send(
+        &mut ws,
+        json!({"type":"open","csrf":admin.csrf,"control":true,"ticket":admitted.json()["ticket"]}),
+    )
+    .await;
+    assert_eq!(message(&mut ws).await["approval"], false);
+    let Some(ServerMsg::DesktopOpen {
+        grant,
+        technician,
+        signature,
+    }) = tokio::time::timeout(Duration::from_secs(5), agent.recv())
+        .await
+        .unwrap()
+    else {
+        panic!("missing open")
+    };
+    assert_eq!(grant.binding.desktop, PhysicalDesktop::SignIn);
+    assert_eq!(grant.policy.mode, ConsentMode::NotifyWithStop);
+    assert!(authority.verifies(&grant, &technician, signature.as_deref()));
+    drop(ws);
+    server.stop().await;
 }

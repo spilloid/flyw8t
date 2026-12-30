@@ -7,6 +7,7 @@
   const control = document.getElementById("desktop-alpha-control");
   const reconnect = document.getElementById("desktop-alpha-reconnect");
   const reauthenticate = document.getElementById("desktop-alpha-reauthenticate");
+  const stats = document.getElementById("desktop-alpha-stats");
   const close = document.getElementById("desktop-alpha-close");
   const canvas = document.getElementById("desktop-alpha-frame");
   const status = document.getElementById("desktop-alpha-status");
@@ -35,6 +36,49 @@
     return;
   }
   endpoint.protocol = "wss:";
+
+  // A new service can register before its first policy acknowledgment.
+  // Recheck an untouched device overview only. Never replace a form being
+  // edited, carry an attempt across the reload or enable controls from a poll.
+  function watchPolicy() {
+    const selector = "#desktop-header-policy";
+    if (available || pending || returning || refresh || location.hash || location.search
+      || document.querySelector(selector)?.dataset.policyPending !== "true") return;
+    const watcher = new AbortController();
+    const { signal } = watcher;
+    const delays = [2000, 4000, 8000, 16000, 30000];
+    let timer;
+    const stop = () => {
+      clearTimeout(timer);
+      clearTimeout(deadline);
+      watcher.abort();
+    };
+    for (const type of ["input", "keydown", "pointerdown", "hashchange", "pagehide"]) {
+      window.addEventListener(type, stop, { capture: true, signal });
+    }
+    const check = async () => {
+      if (document.hidden || location.hash || viewer.attempt) return stop();
+      try {
+        const reply = await fetch(location.href, {
+          signal, credentials: "same-origin", cache: "no-store", redirect: "error",
+        });
+        if (!reply.ok) return stop();
+        const page = new DOMParser().parseFromString(await reply.text(), "text/html");
+        if (signal.aborted) return;
+        if (page.querySelector("#desktop-alpha")?.dataset.device !== panel.dataset.device) return stop();
+        if (page.querySelector(selector)?.dataset.policyPending === "false") {
+          if (!document.hidden && !location.hash && !viewer.attempt) location.reload();
+          return stop();
+        }
+      } catch {
+        if (signal.aborted) return;
+      }
+      if (delays.length === 0) return stop();
+      timer = setTimeout(check, delays.shift());
+    };
+    timer = setTimeout(check, delays.shift());
+    const deadline = setTimeout(stop, 90000);
+  }
 
   // Supplying no decoder description selects Annex B access units.
   const codec = { codec: "avc1.42C01F", optimizeForLatency: true };
@@ -66,8 +110,8 @@
     ["timeout", "The workstation did not approve this request before the prompt timed out."],
     ["start_unconfirmed", "Flyw8t could not confirm whether the desktop started. Check Device Activity before reconnecting."],
     ["unavailable", "The Windows session or approval prompt is unavailable."],
-    ["local_stop", "The person at the workstation stopped the session."],
-    ["session_changed", "The Windows session changed. Connect again to check the current session."],
+    ["local_stop", "Windows stopped the session at the workstation."],
+    ["session_changed", "The Windows session changed. Refresh and choose the current desktop."],
   ]);
 
   function takePendingRequest() {
@@ -95,15 +139,19 @@
     view.disabled = active || !available;
     control.disabled = active || !available || !canControl;
     close.hidden = !active;
-    reauthenticate.hidden = active || !selection?.target || !selection.needsReauthentication;
-    reconnect.hidden = active || !selection?.target || selection.needsReauthentication;
+    const refreshSession = selection?.retry === "refresh";
+    reauthenticate.hidden = active || !selection?.target || selection.retry !== "reauthenticate";
+    reconnect.hidden = active || (!refreshSession && (!selection?.target || selection.retry === "reauthenticate"));
     if (!reconnect.hidden) {
-      reconnect.textContent = selection.requestedControl ? "Reconnect with control" : "Reconnect view-only";
+      reconnect.textContent = refreshSession ? "Refresh Windows session"
+        : selection.requestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
   }
 
   function clearCanvas() {
     canvas.hidden = true;
+    stats.hidden = true;
+    stats.textContent = "";
     canvas.width = 0;
     canvas.height = 0;
     canvas.tabIndex = -1;
@@ -164,7 +212,7 @@
     setControls();
     setStatus(state, message);
     if (restoreFocus && !document.hidden) {
-      const retry = viewer.selection.needsReauthentication ? reauthenticate : reconnect;
+      const retry = viewer.selection.retry === "reauthenticate" ? reauthenticate : reconnect;
       (retry.hidden ? (active.requestedControl ? control : view) : retry).focus();
     }
   }
@@ -182,6 +230,18 @@
       if (active.timeout === timeout) finish(active, "error", message, true);
     }, milliseconds);
     active.timeout = timeout;
+  }
+
+  function updateStats(active, width, height) {
+    const now = performance.now();
+    const elapsed = now - active.sampleTime;
+    if (!stats.hidden && elapsed < 1000) return;
+    const rate = Math.round(1000 * (active.frames - active.sampleFrames) / Math.max(1, elapsed));
+    const timing = stats.hidden ? `First picture in ${Math.round(now - active.started)} ms` : `${rate} fps`;
+    stats.textContent = `${width} × ${height} · H.264 · ${timing} · Gateway relay · Clipboard sharing off · Use browser full screen to expand`;
+    stats.hidden = false;
+    active.sampleTime = now;
+    active.sampleFrames = active.frames;
   }
 
   function displayFrame(active, frame) {
@@ -205,7 +265,10 @@
       active.frames += 1;
       canvas.dataset.frames = String(active.frames);
       canvas.hidden = false;
-      if (active.frames === 1) {
+      updateStats(active, width, height);
+      if (active.frames === 1 || active.recovering) {
+        active.recovering = false;
+        panel.dataset.control = String(active.control);
         if (active.control) {
           canvas.tabIndex = 0;
           canvas.setAttribute("role", "application");
@@ -228,11 +291,6 @@
     if (!active.ready || !(data instanceof ArrayBuffer) || data.byteLength > maxAccessUnitBytes) {
       throw new Error("Invalid desktop access unit");
     }
-    // Dropping a delta unit can invalidate later units. End the overloaded stream and reopen at an IDR.
-    if (active.submitted - active.frames >= maxDecodeQueue) {
-      finish(active, "error", "Video playback fell behind. Reconnect to continue.", true);
-      return;
-    }
     const bytes = new Uint8Array(data);
     let idr = false;
     let sps = false;
@@ -247,8 +305,27 @@
       picture ||= type >= 1 && type <= 5;
     }
     const key = idr && sps && pps;
-    if (!picture || (!active.submitted && !key)) {
+    if (!picture || (!active.submitted && !key && !active.awaitingKey)) {
       throw new Error("Invalid desktop picture");
+    }
+    // Resume only at a self-contained picture on this exact live attempt.
+    // Keep the original watchdog running until a new frame is actually drawn.
+    if (active.submitted - active.frames >= maxDecodeQueue) {
+      if (active.recovering || !releaseInput(active)) {
+        finish(active, "error", "Video playback fell behind. Reconnect to continue.", true);
+        return;
+      }
+      active.recovering = true;
+      active.awaitingKey = true;
+      active.submitted = active.frames;
+      active.decoder.close();
+      clearCanvas();
+      setStatus("connecting", "Recovering video. Input paused until a fresh picture arrives.");
+    }
+    if (active.awaitingKey) {
+      if (!key) return;
+      active.awaitingKey = false;
+      startDecoder(active);
     }
     active.submitted += 1;
     active.timestamp = Math.max(active.timestamp + 1, Math.floor(performance.now() * 1000));
@@ -269,7 +346,8 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        viewer.selection.needsReauthentication = message.reason === "reauthenticate";
+        if (message.reason === "session_changed") viewer.selection.retry = "refresh";
+        if (message.reason === "reauthenticate") viewer.selection.retry = "reauthenticate";
         const text = endMessages.get(message.reason);
         finish(active, "closed", text ?? "The desktop session ended.");
         return;
@@ -306,6 +384,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         csrf: panel.dataset.csrf, control: active.requestedControl, target, resume, unattended,
+        sign_in: panel.dataset.signIn === "true",
       }),
       signal: active.abort.signal,
     });
@@ -314,7 +393,7 @@
     if (response.ok && typeof result.ticket === "string" && typeof result.target === "string"
       && (!target || target === result.target)) {
       viewer.selection.target = result.target;
-      viewer.selection.needsReauthentication = false;
+      viewer.selection.retry = "reconnect";
       return result.ticket;
     }
     if (response.status === 428 && !resume
@@ -347,7 +426,25 @@
       targetSelect.focus();
       return;
     }
+    // A changed desktop, connection or policy needs a fresh page. A reload
+    // must not carry over control intent, a passkey return or a target.
+    if (response.status === 409) viewer.selection.retry = "refresh";
     finish(active, "error", typeof result.error === "string" ? result.error : "The desktop request could not be admitted.");
+  }
+
+  function startDecoder(active) {
+    const decoder = new VideoDecoder({
+      output: frame => {
+        if (active.decoder === decoder && !active.awaitingKey) displayFrame(active, frame);
+        else frame.close();
+      },
+      error: () => {
+        if (active.decoder === decoder && !active.awaitingKey)
+          finish(active, "error", "The desktop video could not be decoded.", true);
+      },
+    });
+    active.decoder = decoder;
+    decoder.configure(codec);
   }
 
   async function open(active, resume) {
@@ -362,11 +459,7 @@
       }
       const ticket = await admit(active, resume);
       if (viewer.attempt !== active || !ticket) return;
-      active.decoder = new VideoDecoder({
-        output: frame => displayFrame(active, frame),
-        error: () => finish(active, "error", "The desktop video could not be decoded.", true),
-      });
-      active.decoder.configure(codec);
+      startDecoder(active);
       const socket = new WebSocket(endpoint);
       active.socket = socket;
       socket.binaryType = "arraybuffer";
@@ -395,6 +488,9 @@
       abort: new AbortController(),
       ready: false,
       control: false,
+      started: performance.now(),
+      sampleTime: performance.now(),
+      sampleFrames: 0,
       submitted: 0,
       timestamp: 0,
       frames: 0,
@@ -413,7 +509,7 @@
 
   function connect(requestedControl, { target, resume } = {}) {
     if (viewer.attempt || !available || (requestedControl && !canControl)) return;
-    viewer.selection = { requestedControl, target, needsReauthentication: false };
+    viewer.selection = { requestedControl, target, retry: "reconnect" };
     beginAttempt(resume);
   }
 
@@ -485,7 +581,9 @@
   view.addEventListener("click", () => connect(false));
   control.addEventListener("click", () => connect(true));
   const resumeTarget = () => {
-    if (!viewer.attempt && viewer.selection?.target) beginAttempt();
+    if (viewer.attempt) return;
+    if (viewer.selection?.retry === "refresh") location.reload();
+    else if (viewer.selection?.target) beginAttempt();
   };
   reconnect.addEventListener("click", resumeTarget);
   reauthenticate.addEventListener("click", resumeTarget);
@@ -499,6 +597,12 @@
   close.addEventListener("click", () => {
     if (viewer.attempt) finish(viewer.attempt, "closed", "Desktop session closed.", true);
   });
+  // Browser and OS full-screen changes can consume key-up events.
+  document.addEventListener("fullscreenchange", releaseFocusedInput);
+  window.matchMedia("(display-mode: fullscreen)").addEventListener("change", releaseFocusedInput);
+  for (const event of ["paste", "copy", "cut"]) {
+    canvas.addEventListener(event, e => e.preventDefault());
+  }
   canvas.addEventListener("keydown", event => keyInput(event, true));
   canvas.addEventListener("keyup", event => keyInput(event, false));
   canvas.addEventListener("blur", releaseFocusedInput);
@@ -550,5 +654,6 @@
     if (event.persisted) takePendingRequest();
   });
   setControls();
+  watchPolicy();
   if (pending) connect(pending.control, { target: pending.target, resume: pending.resume });
 })();

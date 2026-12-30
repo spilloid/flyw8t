@@ -10,6 +10,11 @@
 //! Manual confirmation requires typing-confirmed <attempt UUID> after inspecting Notepad.
 //! For the independent test page use FLYW8T_TEST_TYPING=1. See scripts/desktop-qa/README.md.
 //! FLYW8T_TEST_CONSENT_MATRIX=1 on VM 107 starts in Ask first. See docs/desktop-acceptance.md.
+//! FLYW8T_TEST_COLD_BOOT=1 tests signed-out VM 104 only. Additionally set
+//! FLYW8T_TEST_POWER_CYCLE=1 to pause after policy confirmation for an independently
+//! observed guest shutdown and cold start. A changed connection alone proves no reboot.
+//! FLYW8T_TEST_STOP_SHORTCUT=1 adds an independent console Stop on view and
+//! a browser keyboard Stop on control. Neither action authorizes a session.
 //! Use the Windows notice's Stop button for local Stop. No provider is armed.
 use super::*;
 use crate::common::ADMIN_EMAIL;
@@ -55,6 +60,10 @@ async fn snapshot(cdp: &mut Cdp, tab: &str) -> Value {
       const status=document.querySelector('#desktop-alpha-status')?.textContent;
       const hint=document.querySelector('#desktop-availability')?.textContent;
       return {
+        signIn:root?.dataset.signIn==='true',
+        pending:hint?.includes('Waiting for') || hint?.includes('not applied'),
+        uncertain:hint?.includes('could not verify'),
+        unsupported:hint?.includes('cannot control'),
         signedOut:hint?.includes('Nobody is signed in') || hint?.includes('Windows is signed out'),
         locked:hint?.includes('Windows is locked'),
         offline:hint?.includes('device is offline'),
@@ -69,6 +78,7 @@ async fn snapshot(cdp: &mut Cdp, tab: &str) -> Value {
         sockets:Number(sessionStorage.getItem('openedDesktopSockets')||0),
         support:sessionStorage.getItem('visitedSupport')==='yes',
         approval:sessionStorage.getItem('installedDesktopApproval'),
+        endReason:sessionStorage.getItem('installedDesktopEnd'),
         denied:status?.includes('denied')===true,
         stopped:status?.includes('stopped the session')===true,
         timeout:status?.includes('did not approve')===true,
@@ -92,7 +102,10 @@ async fn set_workstation_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str
 #[ignore = "dedicated VM 104 or opt-in VM 107, isolated network, human approval and disposable PostgreSQL only"]
 async fn installed_windows_console() {
     let vm = InstalledVm::selected();
-    let notify_mode = matches!(vm, InstalledVm::Notify107);
+    let cold = std::env::var("FLYW8T_TEST_COLD_BOOT").is_ok_and(|v| v == "1");
+    assert!(!cold || matches!(vm, InstalledVm::AskFirst104));
+    let power_cycle = cold && std::env::var("FLYW8T_TEST_POWER_CYCLE").is_ok_and(|v| v == "1");
+    let notify_mode = cold || matches!(vm, InstalledVm::Notify107);
     let matrix = std::env::var("FLYW8T_TEST_CONSENT_MATRIX").is_ok_and(|v| v == "1");
     assert!(!matrix || notify_mode, "consent matrix requires VM 107");
     let automated = std::env::var("FLYW8T_TEST_TYPING").is_ok_and(|v| v == "1");
@@ -100,6 +113,7 @@ async fn installed_windows_console() {
         !automated || (notify_mode && !matrix),
         "typing requires the isolated VM 107 Notify run"
     );
+    assert!(!cold || (!matrix && !automated));
     let (hostname, ip, org_name) = vm.identity();
     let ip = match std::env::var("FLYW8T_TEST_AGENT_TLS_IP") {
         Ok(value) if notify_mode => {
@@ -138,6 +152,16 @@ async fn installed_windows_console() {
     config.tls = Some((crt, key));
     config.bootstrap_admin = Some((ADMIN_EMAIL.into(), password.clone()));
     config.require_mfa = true;
+    let public_key = cold.then(|| {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let private = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(private.as_ref()).unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(private.as_ref()).unwrap();
+        config.desktop_signer =
+            Some(flyw8t_server::config::DesktopSigner::load(file.path()).unwrap());
+        STANDARD.encode(key.public_key().as_ref())
+    });
     let server = start(config).await;
     let (admin, _factor) = sign_in(&server, &password).await;
     let (mut cdp, tab, mut child, _profile) = open_browser(base, &pin, &admin).await;
@@ -153,9 +177,13 @@ async fn installed_windows_console() {
                             super(url, ...options);
                             if (!/^\/api\/devices\/[^/]+\/desktop$/.test(new URL(url, location.href).pathname)) return;
                             sessionStorage.removeItem("installedDesktopApproval");
+                            sessionStorage.removeItem("installedDesktopEnd");
                             this.addEventListener("message", ({data}) => {
                                 if (typeof data !== "string") return;
                                 const message = JSON.parse(data);
+                                if (message.type === "ended" && /^[a-z_]{1,32}$/.test(message.reason)) {
+                                    sessionStorage.setItem("installedDesktopEnd", message.reason);
+                                }
                                 if (message.type === "waiting") {
                                     sessionStorage.setItem("installedDesktopApproval", String(message.approval));
                                 }
@@ -201,7 +229,12 @@ async fn installed_windows_console() {
     let org = admin.create_org(&server, org_name).await;
     let token = admin.enrollment_token(&server, org, "15", "1").await;
     let mut handoff = tempfile::NamedTempFile::new_in(dir).unwrap();
-    serde_json::to_writer(&mut handoff, &json!({"token":token,"ca_cert_pem":pem})).unwrap();
+    let mut package = json!({"token":token,"ca_cert_pem":pem});
+    if let Some(key) = public_key {
+        package["public_key"] = json!(key);
+        package["organization_id"] = json!(org);
+    }
+    serde_json::to_writer(&mut handoff, &package).unwrap();
     handoff.flush().unwrap();
     handoff
         .into_temp_path()
@@ -220,7 +253,7 @@ async fn installed_windows_console() {
         !server.state.desktop_alpha.is_armed_for(device)
             && !server.state.desktop_pilot.is_armed_for(device)
     );
-    let connection = server.state.registry.current_conn(device).unwrap();
+    let mut connection = server.state.registry.current_conn(device).unwrap();
     for cap in [CAP_DESKTOP_LIVE, CAP_DESKTOP_RECEIPTS] {
         assert!(server
             .state
@@ -246,8 +279,69 @@ async fn installed_windows_console() {
     } else if notify_mode {
         set_workstation_policy(&mut cdp, &tab, base, &path, true).await;
         println!("LAB Notify with Stop policy applied");
+        if power_cycle {
+            println!("LAB waiting for independent cold start");
+            let deadline = Instant::now() + LONG;
+            loop {
+                if let Some(next) = server
+                    .state
+                    .registry
+                    .current_conn(device)
+                    .filter(|c| *c != connection)
+                {
+                    connection = next;
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no new connection after power cycle"
+                );
+                sleep(Duration::from_millis(250)).await;
+            }
+            // The socket can register while the service is still taking
+            // initial inventory after a cold boot. Wait for actual policy
+            // confirmation before timing the viewer.
+            // Navigating to the same URL with just a fragment change can
+            // reuse the pre-boot document. Prove the policy and sign-in
+            // observation together on a newly fetched page for this device.
+            navigate(&mut cdp, &tab, "about:blank").await;
+            cdp.wait_for(
+                &tab,
+                "old device document retired",
+                "location.href==='about:blank'",
+                WAIT,
+            )
+            .await;
+            navigate(&mut cdp, &tab, &url).await;
+            cdp.wait_for(&tab, "fresh device header", "document.body?.hasAttribute('data-console-ready') && !!document.querySelector('#desktop-alpha')", WAIT).await;
+            let initial = snapshot(&mut cdp, &tab).await;
+            println!(
+                "LAB pending policy on first device page {}",
+                initial["pending"]
+            );
+            // The product itself must recover if the first document precedes
+            // the policy report. The test never refreshes or issues a grant.
+            cdp.wait_for(
+                &tab,
+                "confirmed Windows sign-in target",
+                r#"
+                document.querySelector('#desktop-alpha')?.dataset.signIn === 'true'
+                && document.querySelector('#desktop-alpha')?.dataset.unattended === 'true'
+                && document.querySelector('#desktop-alpha-control')?.disabled === false
+            "#,
+                Duration::from_secs(100),
+            )
+            .await;
+            assert_eq!(server.state.registry.current_conn(device), Some(connection));
+            assert_eq!(snapshot(&mut cdp, &tab).await["sockets"], 0);
+            println!(
+                "LAB same enrollment, sign-in target and opt-in confirmed on a new connection"
+            );
+        }
     }
-    navigate(&mut cdp, &tab, &url).await;
+    if !power_cycle {
+        navigate(&mut cdp, &tab, &url).await;
+    }
     cdp.wait_for(
         &tab,
         "device page",
@@ -255,6 +349,221 @@ async fn installed_windows_console() {
         WAIT,
     )
     .await;
+    if cold {
+        assert!(server.state.registry.has_capability(
+            device,
+            connection,
+            flyw8t_protocol::desktop::CAP_SIGN_IN
+        ));
+        device_ready(&mut cdp, &tab, &path).await;
+        let shortcut = std::env::var("FLYW8T_TEST_STOP_SHORTCUT").is_ok_and(|v| v == "1");
+        let mut observed_ids = Vec::<Uuid>::new();
+        for (button, capability) in [
+            ("view", "view_screen"),
+            ("control", "control_input"),
+            ("reconnect", "control_input"),
+        ] {
+            let started = Instant::now();
+            press(&mut cdp, &tab, &format!("#desktop-alpha-{button}")).await;
+            let mut confirmed = false;
+            let state = loop {
+                let state = snapshot(&mut cdp, &tab).await;
+                if state["page"] == "sudo" && !confirmed {
+                    wait_for_sudo(&mut cdp, &tab).await;
+                    press(&mut cdp, &tab, CONFIRM).await;
+                    confirmed = true;
+                    continue;
+                }
+                if state["state"] == "live" && state["frames"].as_u64().unwrap_or_default() >= 3 {
+                    break state;
+                }
+                assert!(
+                    started.elapsed() < WAIT,
+                    "no decoded sign-in pictures: {state}"
+                );
+                sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(state["control"], button != "view");
+            assert_eq!(state["approval"], "false");
+            assert_eq!(state["visible"], true);
+            assert_eq!(state["support"], false);
+            // A blank capture can still be valid H.264. Reduce in the page,
+            // returning only an assertion, never a pixel or screenshot.
+            let varied = cdp
+                .eval(
+                    &tab,
+                    r#"(() => {
+                const src=document.querySelector('#desktop-alpha-frame');
+                const probe=document.createElement('canvas');
+                probe.width=64;
+                probe.height=36;
+                const ctx=probe.getContext('2d');
+                ctx.drawImage(src,0,0,64,36);
+                const pixels=ctx.getImageData(0,0,64,36).data;
+                let min=765, max=0;
+                for (let i=0;i<pixels.length;i+=4) {
+                    const sum=pixels[i]+pixels[i+1]+pixels[i+2];
+                    min=Math.min(min,sum);
+                    max=Math.max(max,sum);
+                }
+                return max-min > 120;
+            })()"#,
+                )
+                .await;
+            assert_eq!(varied, true, "blank or near-uniform capture");
+            // Reject stale evidence and ambiguous retries, including a second
+            // control receipt that might otherwise be mistaken for reconnect.
+            let attempts: Vec<(Uuid, Value)> = sqlx::query_as(
+                "SELECT attempt_id,binding FROM native_desktop_attempts WHERE device_id=$1 AND NOT (attempt_id = ANY($2))"
+            ).bind(device).bind(&observed_ids).fetch_all(&server.state.db).await.unwrap();
+            assert_eq!(attempts.len(), 1, "expected one fresh attempt");
+            let (id, binding) = attempts.into_iter().next().unwrap();
+            observed_ids.push(id);
+            assert_eq!(binding["desktop"], "sign_in");
+            assert_eq!(binding["capability"], capability);
+            println!(
+                "LAB {button} three decoded sign-in frames in {} ms",
+                started.elapsed().as_millis()
+            );
+            if button == "control" {
+                let start = Instant::now();
+                let soak = std::env::var("FLYW8T_TEST_SOAK").is_ok_and(|v| v == "1");
+                let (samples, seconds) = if soak { (9, 5) } else { (1, 4) };
+                let initial = state["frames"].as_u64().unwrap();
+                let mut previous = initial;
+                let mut minimum = u64::MAX;
+                for _ in 0..samples {
+                    sleep(Duration::from_secs(seconds)).await;
+                    let later = snapshot(&mut cdp, &tab).await;
+                    let frames = later["frames"].as_u64().unwrap();
+                    assert!(
+                        frames > previous && later["control"] == true && later["visible"] == true,
+                        "stream failed after {:?}: {later}",
+                        start.elapsed()
+                    );
+                    minimum = minimum.min(frames - previous);
+                    previous = frames;
+                }
+                println!(
+                    "LAB sustained control {:.1} decoded fps, minimum {minimum} pictures per {seconds}s sample",
+                    (previous - initial) as f64 / start.elapsed().as_secs_f64()
+                );
+            }
+            let expect_stop = shortcut && button != "reconnect";
+            if expect_stop {
+                if button == "view" {
+                    println!("LAB waiting for console Stop shortcut");
+                } else {
+                    // Focus the canvas without clicking anything in Windows.
+                    assert_eq!(cdp.eval(&tab,"(() => {const c=document.querySelector('#desktop-alpha-frame'); c.focus(); return document.hasFocus() && document.activeElement === c;})()").await, true);
+                    for (kind, code, key, modifiers) in [
+                        ("rawKeyDown", "ControlLeft", "Control", 2),
+                        ("rawKeyDown", "ShiftLeft", "Shift", 10),
+                        ("rawKeyDown", "F11", "F11", 10),
+                        ("keyUp", "F11", "F11", 10),
+                        ("keyUp", "ShiftLeft", "Shift", 2),
+                        ("keyUp", "ControlLeft", "Control", 0),
+                    ] {
+                        cdp.call(
+                            Some(&tab),
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type":kind,"key":key,"code":code,"modifiers":modifiers
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                let deadline = Instant::now()
+                    + if button == "view" {
+                        Duration::from_secs(150)
+                    } else {
+                        WAIT
+                    };
+                loop {
+                    let now = snapshot(&mut cdp, &tab).await;
+                    if now["stopped"] == true {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline && now["state"] == "live",
+                        "no Stop confirmation: {now}"
+                    );
+                    sleep(Duration::from_millis(100)).await;
+                }
+            } else {
+                press(&mut cdp, &tab, "#desktop-alpha-close").await;
+            }
+            let closed = snapshot(&mut cdp, &tab).await;
+            assert_eq!(closed["visible"], false);
+            assert_eq!(closed["frames"], 0);
+            let end = Instant::now() + WAIT;
+            loop {
+                let state: Value = sqlx::query_scalar("SELECT state FROM native_desktop_attempts WHERE device_id=$1 AND attempt_id=$2")
+                    .bind(device).bind(id).fetch_one(&server.state.db).await.unwrap();
+                if let Ok(flyw8t_domain::desktop::State::Ended(reason)) =
+                    serde_json::from_value::<flyw8t_domain::desktop::State>(state)
+                {
+                    if expect_stop {
+                        assert_eq!(reason, flyw8t_domain::desktop::EndReason::LocalStop);
+                        println!("LAB {button} Stop and endpoint cleanup confirmed");
+                    }
+                    break;
+                }
+                assert!(Instant::now() < end, "no endpoint cleanup receipt");
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        set_workstation_policy(&mut cdp, &tab, base, &path, false).await;
+        navigate(&mut cdp, &tab, &url).await;
+        cdp.wait_for(&tab,"signed-out Ask first blocked","document.querySelector('#desktop-alpha-control')?.disabled && document.querySelector('#desktop-availability')?.textContent.includes('Nobody is signed in')",WAIT).await;
+        // Also exercise admission itself from the same authorized browser
+        // with stale unattended intent. Never open a socket for this check.
+        let denied = cdp
+            .eval(
+                &tab,
+                r#"(async () => {
+            const {endpoint,csrf} = document.querySelector('#desktop-alpha').dataset;
+            const reply = await fetch(endpoint + '/admit', {
+                method: 'POST', headers: {'Content-Type':'application/json'},
+                body: JSON.stringify({csrf, control:true, sign_in:true, unattended:true})
+            });
+            const body = await reply.json();
+            return reply.status === 409 && body.error?.includes('Nobody is signed in')
+                && !body.ticket && !body.resume;
+        })()"#,
+            )
+            .await;
+        assert_eq!(
+            denied, true,
+            "Ask first must reject a stale unattended request"
+        );
+        let total: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM native_desktop_attempts WHERE device_id=$1")
+                .bind(device)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+        assert_eq!(total as usize, observed_ids.len());
+        let audited: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+              SELECT d.attempt_id FROM native_desktop_attempts d
+                JOIN audit_events a ON a.organization_id=d.organization_id
+                    AND a.target_id=d.device_id AND a.actor_id=d.device_id
+                    AND a.detail->>'attempt_id'=d.attempt_id::text
+              WHERE d.device_id=$1 AND a.outcome='success'
+              GROUP BY d.attempt_id
+              HAVING count(*)=2 AND count(*) FILTER (WHERE a.action='device.native_desktop.started')=1
+                  AND count(*) FILTER (WHERE a.action='device.native_desktop.ended'
+                     AND a.detail->>'reason'=d.state->>'ended')=1
+            ) observed"
+        ).bind(device).fetch_one(&server.state.db).await.unwrap();
+        assert_eq!(audited, total, "every receipt needs its own audit pair");
+        println!("LAB Ask first rejected signed-out admission without a new attempt");
+        child.kill().await.unwrap();
+        server.stop().await;
+        return;
+    }
     let mut prior_attempts: Option<Vec<Uuid>> = None;
     let mut saw_timeout = false;
     let mut saw_attended = false;

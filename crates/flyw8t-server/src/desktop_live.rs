@@ -67,7 +67,7 @@ pub(crate) async fn run(
             user_id: viewer.user_id,
             browser_session_id: r.session,
         },
-        desktop: PhysicalDesktop::SignedIn,
+        desktop: r.desktop,
         desktop_incarnation: r.target,
         capability: if r.control {
             Capability::ControlInput
@@ -139,6 +139,10 @@ pub(crate) async fn run(
         ended(&mut ws, "unavailable").await;
         return;
     };
+    if r.desktop == PhysicalDesktop::SignIn && signature.is_none() {
+        ended(&mut ws, "unavailable").await;
+        return;
+    }
     let open = ServerMsg::DesktopOpen {
         signature,
         grant: Box::new(grant),

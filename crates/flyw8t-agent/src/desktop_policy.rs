@@ -15,9 +15,9 @@ mod local_ui;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use local_ui::{note_session_change, ordinary_desktop};
+pub(crate) use local_ui::{note_session_change, ordinary_desktop, sign_in_desktop};
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use local_ui::{run_desktop_participant, LocalConsentUi, LocalUiEvent, SignedInConsole};
+pub use local_ui::{run_desktop_participant, ConsoleTarget, LocalConsentUi, LocalUiEvent};
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) use windows::desktop_authority;
 #[cfg(all(windows, target_arch = "x86_64"))]

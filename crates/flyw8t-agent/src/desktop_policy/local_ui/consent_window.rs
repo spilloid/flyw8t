@@ -21,11 +21,15 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetProcessWindowStation, GetUserObjectInformationW, OpenInputDesktop,
     DESKTOP_READOBJECTS, UOI_NAME,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F11,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const ALLOW: usize = 100;
 const DENY: usize = 101;
 const STOP: usize = 102;
+const STOP_HOTKEY: i32 = 103;
 const DESKTOP_CHECK: usize = 1;
 const PADDING: i32 = 16;
 const BUTTON_WIDTH: i32 = 100;
@@ -40,6 +44,7 @@ struct Window {
     desktop: DesktopPermit,
     events: mpsc::Sender<Observation>,
     connected: Cell<bool>,
+    shortcut: Cell<bool>,
     prompted: Cell<Option<Instant>>,
     connected_text: Vec<u16>,
     message: Cell<HWND>,
@@ -74,6 +79,7 @@ pub(super) fn show(
         desktop,
         events,
         connected: Cell::new(false),
+        shortcut: Cell::new(false),
         prompted: Cell::new(None),
         connected_text,
         message: Cell::new(null_mut()),
@@ -115,8 +121,22 @@ pub(super) fn show(
             !window.is_null(),
             "could not create the desktop consent window"
         );
+        // This window deliberately does not take focus from Windows sign-in.
+        // Offer a keyboard Stop even if the sign-in UI owns keyboard focus.
+        if offer.surface == flyw8t_protocol::desktop::PhysicalDesktop::SignIn
+            && RegisterHotKey(
+                window,
+                STOP_HOTKEY,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                u32::from(VK_F11),
+            ) != 0
+        {
+            state.shortcut.set(true);
+            let title = wide("Flyw8t Remote Desktop   ·   Stop: Ctrl + Shift + F11");
+            SetWindowTextW(window, title.as_ptr());
+        }
         let font = GetStockObject(SYSTEM_FONT);
-        let layout = notice_layout(window, font, &message, &state.connected_text);
+        let layout = notice_layout(window, font, &message, &state.connected_text, ask);
         let (notice_width, notice_height) = match layout {
             Ok(size) => size,
             Err(error) => {
@@ -277,6 +297,7 @@ fn notice_layout(
     font: HGDIOBJ,
     prompt: &[u16],
     connected: &[u16],
+    prompt_for_approval: bool,
 ) -> Result<(i32, i32)> {
     let work = monitor_work_area(window)
         .ok_or_else(|| anyhow::anyhow!("could not locate the desktop consent monitor"))?;
@@ -307,8 +328,15 @@ fn notice_layout(
 
     let width = frame_width + 2 * PADDING + notice_width;
     let height = frame_height + 3 * PADDING + notice_height + BUTTON_HEIGHT;
-    let x = work.left + (work.right - work.left - width) / 2;
-    let y = work.top + (work.bottom - work.top - height) / 2;
+    // Keep an unattended notice away from Windows' centered sign-in controls.
+    let (x, y) = if prompt_for_approval {
+        (
+            work.left + (work.right - work.left - width) / 2,
+            work.top + (work.bottom - work.top - height) / 2,
+        )
+    } else {
+        (work.right - width, work.top)
+    };
     let mut client = RECT::default();
     // SAFETY: the top-level window is live and client is writable.
     unsafe {
@@ -422,6 +450,9 @@ unsafe extern "system" fn window_proc(
         let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Window;
         if message == WM_DESTROY {
             if let Some(state) = state.as_ref() {
+                if state.shortcut.replace(false) {
+                    UnregisterHotKey(window, STOP_HOTKEY);
+                }
                 state.desktop.stop();
             }
             KillTimer(window, DESKTOP_CHECK);
@@ -471,7 +502,11 @@ unsafe extern "system" fn window_proc(
             {
                 Some(Observation::TimedOut)
             } else if state.connected.get()
-                && (message == WM_CLOSE || (command == STOP && lparam as HWND == state.stop.get()))
+                && (message == WM_CLOSE
+                    || (state.shortcut.get()
+                        && message == WM_HOTKEY
+                        && wparam == STOP_HOTKEY as usize)
+                    || (command == STOP && lparam as HWND == state.stop.get()))
             {
                 Some(Observation::Stopped)
             } else if command == DENY && prompt.is_some() && lparam as HWND == state.deny.get() {
@@ -508,19 +543,37 @@ pub(crate) fn ordinary_desktop(session: u32) -> bool {
     if require_unlocked_console(session).is_err() {
         return false;
     }
+    active_desktop("Default") && require_unlocked_console(session).is_ok()
+}
+
+pub(crate) fn sign_in_desktop(session: u32) -> bool {
+    use crate::terminal::windows_identity::signed_out_session;
+    signed_out_session() == Some(session)
+        && active_desktop("Winlogon")
+        && signed_out_session() == Some(session)
+}
+
+fn active_desktop(expected: &str) -> bool {
+    use windows_sys::Win32::System::{
+        StationsAndDesktops::GetThreadDesktop, Threading::GetCurrentThreadId,
+    };
+    // SAFETY: both handles are borrowed from the calling thread.
+    if !object_named(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, expected) {
+        return false;
+    }
     // SAFETY: the process window station handle is borrowed.
     if !object_named(unsafe { GetProcessWindowStation() }, "WinSta0") {
         return false;
     }
-    // SAFETY: request read-only access. Inaccessible or non-Default desktops fail closed.
+    // SAFETY: request read-only access. Inaccessible or unexpected desktops fail closed.
     let input = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if input.is_null() {
         return false;
     }
-    let default = object_named(input, "Default");
+    let matches = object_named(input, expected);
     // SAFETY: OpenInputDesktop transferred one desktop handle.
     unsafe { CloseDesktop(input) };
-    default && require_unlocked_console(session).is_ok()
+    matches
 }
 
 fn object_named(handle: HANDLE, expected: &str) -> bool {

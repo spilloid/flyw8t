@@ -397,6 +397,29 @@ meter:-moz-meter-sub-sub-optimum::-moz-meter-bar { background: var(--bad-fg); }
   border-radius: 6px;
 }
 #desktop-alpha[data-control="true"] #desktop-alpha-frame { touch-action: none; }
+/* Honor the browser's native full-screen command. Keep the session controls
+   and input escape instructions in the same viewport as the picture. */
+@media (display-mode: fullscreen) {
+  .desktop-alpha[data-state="live"] {
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    overflow: auto;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto auto minmax(0, 1fr);
+  }
+  .desktop-alpha[data-state="live"] #desktop-alpha-frame {
+    grid-row: 5;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    place-self: center;
+  }
+}
 #desktop-alpha-frame:focus { outline: 3px solid var(--accent); outline-offset: 3px; }
 .device-diagnostics .action {
   border: 0;

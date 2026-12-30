@@ -182,10 +182,17 @@ async fn verify_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled
         if cdp.eval(tab, &effective).await == true {
             return;
         }
-        assert!(
-            tokio::time::Instant::now() < wait,
-            "agent did not apply saved policy"
-        );
+        if tokio::time::Instant::now() >= wait {
+            let state = cdp.eval(tab, &format!(r#"({{
+                checked:document.querySelector('{TOGGLE}')?.checked,
+                notify:document.querySelector('#desktop-alpha')?.dataset.unattended,
+                mode:document.querySelector('#desktop-policy-status')?.textContent.includes('{expected}'),
+                applied:document.querySelector('#desktop-header-policy')?.textContent.includes('Applied by the agent.'),
+                offline:document.querySelector('#desktop-availability')?.textContent.includes('offline'),
+                localMissing:document.querySelector('#desktop-policy-status')?.textContent.includes('has not confirmed')
+            }})"#)).await;
+            panic!("agent did not apply saved policy: {state}");
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -573,9 +580,8 @@ impl Endpoint {
         cfg: &AgentConfig,
         device: Uuid,
         org: Uuid,
-        target: Uuid,
         authority: flyw8t_agent::desktop_policy::DesktopAuthority,
-    ) -> Self {
+    ) -> (Self, AppliedPolicy) {
         let tls = flyw8t_agent::tls::client_config(cfg.ca_cert_pem.as_deref()).unwrap();
         let (socket, _) = tokio_tungstenite::connect_async_tls_with_config(
             cfg.ws_url().unwrap(),
@@ -615,50 +621,35 @@ impl Endpoint {
         assert!(
             matches!(endpoint.recv().await,Some(ServerMsg::Welcome{device_id,..}) if device_id==device)
         );
-        for round in 0..2 {
-            endpoint
-                .send(AgentMsg::Heartbeat {
-                    agent_version: "desktop-fixture".into(),
-                    uptime_secs: round,
-                    running_jobs: 0,
-                })
-                .await;
-            loop {
-                let Some(msg) = endpoint.recv().await else {
-                    panic!("fixture disconnected")
-                };
-                if let ServerMsg::DesktopPolicy {
-                    organization_id,
-                    device_id,
+        endpoint
+            .send(AgentMsg::Heartbeat {
+                agent_version: "desktop-fixture".into(),
+                uptime_secs: 0,
+                running_jobs: 0,
+            })
+            .await;
+        loop {
+            let Some(msg) = endpoint.recv().await else {
+                panic!("fixture disconnected")
+            };
+            if let ServerMsg::DesktopPolicy {
+                organization_id,
+                device_id,
+                policy,
+                report_console: true,
+            } = msg
+            {
+                assert_eq!((organization_id, device_id), (org, device));
+                assert_eq!(
                     policy,
-                    report_console: true,
-                } = msg
-                {
-                    assert_eq!((organization_id, device_id), (org, device));
-                    assert_eq!(
-                        policy,
-                        AppliedPolicy {
-                            revision: 0,
-                            mode: ConsentMode::AskFirst
-                        }
-                    );
-                    if round == 0 {
-                        endpoint
-                            .send(AgentMsg::DesktopStatus {
-                                status: DesktopStatus {
-                                    policy,
-                                    opted_in: false,
-                                    targets: vec![target],
-                                    console: Some(ConsoleState::Unlocked),
-                                },
-                            })
-                            .await;
+                    AppliedPolicy {
+                        revision: 0,
+                        mode: ConsentMode::AskFirst
                     }
-                    break;
-                }
+                );
+                return (endpoint, policy);
             }
         }
-        endpoint
     }
 }
 
@@ -873,16 +864,32 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
 
     let target = Uuid::new_v4();
     let cfg = AgentConfig::load(dir.path()).unwrap();
-    let mut endpoint = tokio::time::timeout(
-        WAIT,
-        Endpoint::handshake(&cfg, device, org, target, authority),
-    )
-    .await
-    .unwrap();
+    let (mut endpoint, policy) =
+        tokio::time::timeout(WAIT, Endpoint::handshake(&cfg, device, org, authority))
+            .await
+            .unwrap();
     let (mut cdp, tab, mut child, _profile) = open_browser(&base, &spki_pin, &admin).await;
     let device_path = format!("/devices/{device}");
     navigate(&mut cdp, &tab, &format!("{base}{device_path}")).await;
+    cdp.wait_for(&tab, "pending policy disables control before acknowledgment",
+        "document.querySelector('#desktop-header-policy')?.dataset.policyPending === 'true' && document.querySelector('#desktop-alpha-control')?.disabled === true", WAIT).await;
+    endpoint
+        .send(AgentMsg::DesktopStatus {
+            status: DesktopStatus {
+                policy,
+                opted_in: false,
+                targets: vec![target],
+                console: Some(ConsoleState::Unlocked),
+            },
+        })
+        .await;
+    // A late report must recover the untouched page without opening a socket.
     device_ready(&mut cdp, &tab, &device_path).await;
+    assert_eq!(
+        cdp.eval(&tab, "sessionStorage.getItem('openedDesktopSockets')")
+            .await,
+        Value::Null
+    );
 
     // The header uses the live registry. Inventory is intentionally older.
     cdp.wait_for(&tab, "independent live and report signals",
@@ -968,10 +975,31 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
                 }
                 return original.call(this, url, ...args);
             };
+            const BrowserSocket = window.WebSocket;
+            window.WebSocket = class extends BrowserSocket {
+                constructor(...args) {
+                    super(...args);
+                    if (new URL(this.url).pathname.endsWith('/desktop')) {
+                        this.addEventListener('message', event => {
+                            if (event.data instanceof ArrayBuffer && !window.stallDecoder) {
+                                window.testDesktopSocket = this;
+                                window.testKeyPicture = event.data;
+                            }
+                        });
+                    }
+                }
+            };
             const BrowserDecoder = window.VideoDecoder;
             window.VideoDecoder = class extends BrowserDecoder {
                 static isConfigSupported(config) {
                     return BrowserDecoder.isConfigSupported(config);
+                }
+                decode(chunk) {
+                    if (window.stallDecoder) {
+                        window.stalledDecodes++;
+                        return;
+                    }
+                    super.decode(chunk);
                 }
                 constructor({output, error}) {
                     super({output: frame => {
@@ -1035,6 +1063,23 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         ConsentMode::AskFirst,
     )
     .await;
+    assert_eq!(cdp.eval(&tab, "document.querySelector('#desktop-alpha-stats').textContent.includes('64 × 48') && document.querySelector('#desktop-alpha-stats').textContent.includes('Clipboard sharing off')").await,true);
+    cdp.call(Some(&tab),"Runtime.evaluate",json!({"expression":"document.documentElement.requestFullscreen()","userGesture":true,"awaitPromise":true})).await;
+    cdp.wait_for(
+        &tab,
+        "native full screen keeps Close reachable",
+        r#"(() => {
+        const panel=document.querySelector('#desktop-alpha');
+        const button=document.querySelector('#desktop-alpha-close').getBoundingClientRect();
+        return document.fullscreenElement && getComputedStyle(panel).position==='fixed' &&
+          button.width>0 && button.top>=0 && button.bottom<=innerHeight;
+    })()"#,
+        WAIT,
+    )
+    .await;
+    cdp.eval(&tab, "document.exitFullscreen().then(()=>true)")
+        .await;
+    cdp.wait_for(&tab,"returned to embedded mode","!document.fullscreenElement && getComputedStyle(document.querySelector('#desktop-alpha')).position!=='fixed'",WAIT).await;
     press(&mut cdp, &tab, "#desktop-alpha-frame").await;
     let focused = "document.hasFocus() && document.activeElement === document.querySelector('#desktop-alpha-frame')";
     assert_eq!(cdp.eval(&tab, focused).await, true);
@@ -1151,6 +1196,25 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
     })
     .await
     .expect("ordered key burst and blur release");
+
+    // Withhold decoder output. The viewer must erase the stale frame, ignore
+    // deltas, and restore control only after a real key picture is decoded.
+    assert_eq!(cdp.eval(&tab, r#"(() => {
+        const canvas = document.querySelector('#desktop-alpha-frame');
+        const viewer = document.querySelector('#desktop-alpha');
+        const deliver = data => testDesktopSocket.dispatchEvent(new MessageEvent('message', {data}));
+        const delta = new Uint8Array([0,0,1,1,0]).buffer;
+        window.stallDecoder = true;
+        window.stalledDecodes = 0;
+        for (let i = 0; i < 14; i++) deliver(delta);
+        const paused = window.stalledDecodes === 12 && canvas.hidden
+            && viewer.dataset.control === 'false' && viewer.dataset.state === 'connecting';
+        window.stallDecoder = false;
+        deliver(window.testKeyPicture);
+        return paused && canvas.hidden;
+    })()"#).await,true);
+    cdp.wait_for(&tab, "fresh picture after decoder recovery",
+        "document.querySelector('#desktop-alpha').dataset.control === 'true' && !document.querySelector('#desktop-alpha-frame').hidden", WAIT).await;
 
     cdp.eval(&tab, "window.holdDesktopFrame = true").await;
     endpoint
@@ -1332,6 +1396,19 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         "Reconnect crossed into a replacement desktop"
     );
     cleared(&mut cdp, &tab, "expired or changed").await;
+    assert_eq!(
+        cdp.eval(
+            &tab,
+            "document.querySelector('#desktop-alpha-reconnect').innerText"
+        )
+        .await,
+        "Refresh Windows session"
+    );
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
+    cdp.wait_for(&tab, "fresh device page without a carried request",
+        "document.querySelector('#desktop-alpha')?.dataset.state === 'idle' && document.querySelector('#desktop-alpha-view')?.matches(':enabled')",
+        WAIT).await;
+    assert_eq!(cdp.eval(&tab, sockets).await, before);
     assert_eq!(attempts().await.unwrap(), count);
     press(&mut cdp, &tab, "#desktop-alpha-view").await;
     let view = next_grant(&mut endpoint).await;

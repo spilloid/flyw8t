@@ -1094,7 +1094,7 @@ fn workstation_desktop_policy(
     let effective = if !policy.applied {
         "Waiting for the enrolled agent to confirm this policy and its local opt-in."
     } else if enabled && policy.endpoint_opted_in {
-        "Notify with Stop · Administrators may connect without approval on an unlocked Windows desktop. This agent cannot control sign-in or lock screens."
+        "Notify with Stop · Administrators may connect without approval. Windows sign-in requires a compatible agent and a signed grant. Locked sessions remain unavailable."
     } else if enabled {
         "Ask first · The workstation has not confirmed local opt-in. A signed-in user must approve each request."
     } else {
@@ -1809,13 +1809,14 @@ fn desktop_alpha_section(
     available: bool,
     allow_control: bool,
     unattended: bool,
+    sign_in: bool,
     refresh_pending: bool,
 ) -> impl IntoView {
     view! {
         <section class="device-section desktop-alpha" id="desktop-alpha" aria-labelledby="desktop-alpha-title" hidden=true
             data-endpoint=format!("/api/devices/{device}/desktop") data-csrf=ctx.csrf.clone()
             data-device=device.to_string() data-available=available.to_string()
-            data-unattended=unattended.to_string()
+            data-unattended=unattended.to_string() data-sign-in=sign_in.to_string()
             data-can-control=allow_control.to_string() data-refresh-pending=refresh_pending.to_string()
             data-state="idle" data-control="false">
             <div class="desktop-alpha-header">
@@ -1834,6 +1835,7 @@ fn desktop_alpha_section(
                 <button id="desktop-alpha-close" class="device-button" type="button" hidden=true
                     aria-controls="desktop-alpha-frame">"Close session"</button>
             </div>
+            <p class="muted small" id="desktop-alpha-stats" hidden=true></p>
             <p id="desktop-alpha-input-hint" class="muted small" hidden=true>
                 "Focus the desktop to send input. Press Ctrl+Shift+Enter to release input and focus Close session."
             </p>
@@ -1933,6 +1935,7 @@ fn render_device_page(
     } else {
         desktop_pilot.as_ref().map(|_| "/static/desktop-pilot.js")
     };
+    let policy_pending = connected && d.desktop_policy.is_some_and(|policy| !policy.applied);
     let desktop_policy = d.desktop_policy.map_or_else(
         || "Desktop policy has not been confirmed by the agent.".to_string(),
         |policy| {
@@ -1956,10 +1959,13 @@ fn render_device_page(
             }
         },
     );
+    let sign_in = desktop_available && d.desktop_policy.is_some_and(|policy| policy.sign_in_target);
     let desktop_availability = if !connected {
         "Windows desktop is unavailable while this device is offline.".to_owned()
     } else if let Some(reason) = desktop_unavailable {
         reason.to_owned()
+    } else if sign_in {
+        "Windows is signed out. Connect to Windows sign-in, then request the desktop again after signing in.".to_owned()
     } else if !ctx.can_control {
         "View only is available. Control permission is required to request control.".to_owned()
     } else if !alpha_control {
@@ -2109,7 +2115,7 @@ fn render_device_page(
                     })}
                 </div>
                 {enrolled_desktop.then(|| view! {
-                    <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy">{icon("ShieldCheck")}{desktop_policy}</p>
+                    <p class="muted small desktop-header-note device-access-policy" id="desktop-header-policy" data-policy-pending=policy_pending.to_string()>{icon("ShieldCheck")}{desktop_policy}</p>
                     <p class="muted small desktop-header-note" id="desktop-availability">{desktop_availability}</p>
                     <noscript><p class="muted small">"The desktop viewer needs JavaScript."</p></noscript>
                 })}
@@ -2130,7 +2136,7 @@ fn render_device_page(
                 {enrolled_desktop.then(|| desktop_alpha_section(
                     ctx, d.row.id, desktop_available, desktop_control,
                     d.desktop_policy.is_some_and(|p| p.applied && p.endpoint_opted_in && ctx.is_admin
-                        && p.source == DesktopPolicySource::Workstation), refreshing && connected,
+                        && p.source == DesktopPolicySource::Workstation), sign_in, refreshing && connected,
                 ))}
                 {desktop_pilot}
                 <div id="device-overview" data-device-panel="">

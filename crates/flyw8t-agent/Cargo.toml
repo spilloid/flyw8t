@@ -13,6 +13,8 @@ name = "flyw8t-agent"
 path = "src/main.rs"
 
 [features]
+# Separate installed lab build until the physical Stop and transition trial passes.
+sign-in-console = []
 desktop-pilot = ["flyw8t-protocol/desktop-pilot"]
 
 [dependencies]
