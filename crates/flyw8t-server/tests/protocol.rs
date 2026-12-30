@@ -2453,7 +2453,10 @@ fn maskable_art_fits_the_install_safe_zone() {
     assert_eq!(frame.color_type, png::ColorType::Rgba);
     // Installers may crop everything beyond the centered circle of radius 40%.
     let mut artwork = false;
-    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+    let (rgba, remainder) = pixels[..frame.buffer_size()].as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(rgba.len(), 512 * 512);
+    for (i, pixel) in rgba.iter().enumerate() {
         assert_eq!(pixel[3], 255, "transparent mask background");
         if pixel[..3] != [0x12, 0x13, 0x19] {
             artwork = true;
