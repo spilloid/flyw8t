@@ -13,6 +13,7 @@ const version = /\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"/m.exec(ma
 assert.ok(version, 'Missing workspace version');
 const html = await readFile(new URL('index.html', site), 'utf8');
 assert.ok(html.includes('Console tour · v' + version + '<'), 'Refresh the console tour for v' + version);
+assert.ok(html.includes('/releases/tag/v' + version + '"><span>v' + version + '</span>'), 'Update the release link');
 const browsers = process.platform === 'win32'
   ? [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map(root => path.join(root, 'Google/Chrome/Application/chrome.exe'))
   : ['/usr/bin/google-chrome', '/usr/bin/chromium'];
@@ -66,12 +67,33 @@ try {
     if (document.readyState !== 'complete') await new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
     const home = document.querySelector('.bar a.brand');
     const logo = home.querySelector('img');
-    await new Promise(resolve => requestAnimationFrame(resolve));
+    // Media emulation can change before <picture> swaps its selected resource.
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const expectedLogo = new URL(reduced ? 'brand-static.svg' : 'brand.svg', location.href).href;
+    const deadline = performance.now() + 3000;
+    while (logo.currentSrc !== expectedLogo && performance.now() < deadline) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    }
     await logo.decode();
-    const asset = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'brand-static.svg' : 'brand.svg';
-    const brand = home.getAttribute('aria-label') === 'flyw8t home' && home.tabIndex >= 0 &&
-      home.href === new URL('./', location.href).href && logo.currentSrc === new URL(asset, location.href).href &&
-      logo.clientHeight === 34 && logo.clientWidth === 105;
+    await document.fonts.ready;
+    const inter = [...document.fonts].some(font => font.family === 'Inter' && font.status === 'loaded');
+    const scenery = document.querySelector('.landscape img');
+    await scenery.decode();
+    const bounds = scenery.getBoundingClientRect();
+    const beacon = { x: bounds.left + .862 * bounds.width, y: bounds.top + .2106 * bounds.height };
+    const pulse = getComputedStyle(scenery.parentElement, '::before');
+    const blink = scenery.parentElement.getAnimations({ subtree: true }).find(animation => animation.animationName === 'beacon');
+    let flashes = false;
+    if (blink) {
+      blink.pause();
+      blink.currentTime = 330;
+      const lit = pulse.opacity;
+      blink.currentTime = 1500;
+      flashes = lit === '1' && pulse.opacity === '0';
+      blink.play();
+    }
+    const landscape = beacon.x > 0 && beacon.x < innerWidth && beacon.y > home.getBoundingClientRect().bottom &&
+      (reduced ? !blink && pulse.animationName === 'none' : flashes && pulse.animationDuration === '3s');
     const figures = [...document.querySelectorAll('main figure')];
     const images = await Promise.all(figures.map(async figure => {
       const img = figure.querySelector('img');
@@ -82,9 +104,64 @@ try {
       return { file: img.getAttribute('src'), decoded: img.naturalWidth > 0 && img.naturalHeight > 0,
         alt: !!img.alt.trim(), linked: !!name && link.tabIndex >= 0 && link.href === img.currentSrc && link.getClientRects().length > 0 };
     }));
-    return { brand, images, width: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches,
+    const brand = home.getAttribute('aria-label') === 'flyw8t home' && home.tabIndex >= 0 &&
+      home.href === new URL('./', location.href).href && logo.currentSrc === expectedLogo &&
+      logo.clientWidth === (innerWidth <= 510 ? 105 : innerWidth <= 1000 ? 120 : 138) &&
+      Math.abs(logo.clientWidth * 34 / 105 - logo.clientHeight) <= 1;
+    const logoInfo = [logo.currentSrc.split('/').pop(), logo.clientWidth, logo.clientHeight];
+    return { brand, logoInfo, inter, landscape, images, width: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches,
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       sections: [...document.querySelectorAll('a[href^="#"]')].every(a => document.getElementById(a.hash.slice(1))) };
+  }
+
+  // Exercise local state and keyboard navigation without contacting a real console.
+  function tour() {
+    const get = selector => document.querySelector(selector);
+    const menu = get('.menu');
+    if (menu.clientWidth) {
+      menu.click();
+      if (!get('#navigation').clientWidth || document.activeElement !== get('#navigation a')) return 'open menu';
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      if (get('#navigation').clientWidth || document.activeElement !== menu) return 'dismiss menu';
+    } else if (!get('#navigation').clientWidth) return 'missing navigation';
+    const rows = () => [...document.querySelectorAll('.device:not([hidden])')];
+    const search = get('.search input');
+    const filter = get('#fleet select');
+    if (!search.clientWidth || rows().length !== 6) return 'initial fleet';
+    const set = (control, value, type) => {
+      control.value = value;
+      control.dispatchEvent(new Event(type, { bubbles: true }));
+    };
+    set(filter, 'disk', 'change');
+    if (rows().length !== 1 || !rows()[0].textContent.includes('Print station')) return 'disk filter';
+    set(search, 'Meeting', 'input');
+    if (rows().length || !get('.summary').textContent.includes('No matching')) return 'empty filter';
+    set(filter, 'offline', 'change');
+    if (rows().length !== 1) return 'offline search';
+    const row = rows()[0];
+    row.querySelector('summary').click();
+    if (!row.open || !row.querySelector('p').clientWidth) return 'report';
+    get('#tab-fleet').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    if (get('#history').hidden || !get('#fleet').hidden || document.activeElement !== get('#tab-history')) return 'keyboard tabs';
+    get('#tab-sharing').click();
+    if (!get('#sharing a').clientWidth) return 'support';
+    get('#tab-fleet').click();
+    const enlarge = get('#enlarge');
+    enlarge.click();
+    if (!get('#wide').open || !get('#wide').contains(row) || document.activeElement !== enlarge) return 'expand demo';
+    enlarge.click();
+    if (get('#wide').open || !get('#preview').contains(row) || document.activeElement !== enlarge) return 'restore demo';
+    if (!row.open || rows().length !== 1) return 'lost filter';
+    row.querySelector('summary').click();
+    set(search, '', 'input');
+    set(filter, 'all', 'change');
+    const link = get('figcaption a');
+    link.click();
+    if (!get('#gallery').open || get('#gallery img').src !== link.href) return 'open screenshot';
+    get('#gallery [data-step="1"]').click();
+    if (get('#gallery img').src !== document.querySelectorAll('figcaption a')[1].href) return 'next screenshot';
+    get('#gallery').close();
+    return 'passed';
   }
 
   await command('Network.enable');
@@ -97,15 +174,19 @@ try {
       { name: 'prefers-reduced-motion', value: theme === 'dark' ? 'reduce' : 'no-preference' },
     ] });
     const result = await command('Runtime.evaluate', { expression: '(' + inspect.toString() + ')()', awaitPromise: true, returnByValue: true });
-    assert.ok(!result.exceptionDetails, 'Page inspection failed at ' + width + 'px (check image decoding)');
+    assert.ok(!result.exceptionDetails, 'Page inspection failed at ' + width + 'px ' + result.exceptionDetails?.exception?.description);
     const { images, overflow, sections } = result.result.value;
-    assert.ok(result.result.value.brand, 'Missing or broken Lookout home link at ' + width + 'px');
+    assert.ok(result.result.value.brand, 'Missing or broken Lookout home link at ' + width + 'px ' + result.result.value.logoInfo);
+    assert.ok(result.result.value.inter && result.result.value.landscape, 'Check Inter and the lookout beacon at ' + width + 'px');
     assert.equal(result.result.value.width, width);
     assert.equal(result.result.value.dark, theme === 'dark');
     assert.deepEqual(images.map(i => i.file).sort(), [...captures].sort(), 'Expected the complete console tour');
     for (const i of images) assert.ok(i.decoded && i.alt && i.linked, i.file + ' needs an image description and full-size caption link');
     assert.ok(!overflow && sections, 'Horizontal overflow or a broken in-page link at ' + width + 'px');
-    console.log(width + 'px ' + theme + ': screenshots, full-size links and layout passed');
+    const walkthrough = await command('Runtime.evaluate', { expression: '(' + tour.toString() + ')()', returnByValue: true });
+    assert.ok(!walkthrough.exceptionDetails, 'Tour error at ' + width + 'px ' + walkthrough.exceptionDetails?.exception?.description);
+    assert.equal(walkthrough.result.value, 'passed', 'Tour failure at ' + width + 'px in ' + walkthrough.result.value);
+    console.log(width + 'px ' + theme + ' passed layout, branding, demo and screenshots');
   }
 } finally {
   if (ws?.readyState === WebSocket.OPEN) {

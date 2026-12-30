@@ -3,260 +3,253 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>flyw8t | Self-hosted remote support</title>
-<meta name="description" content="Manage Windows PCs and guide someone through a problem on their phone from your own Flyw8t console.">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#121319">
-<meta property="og:title" content="flyw8t | Self-hosted remote support">
-<meta property="og:description" content="See an iPhone or Android screen with permission, manage Windows devices and review diagnostic results.">
+<title>Flyw8t · Self-hosted remote support</title>
+<meta name="description" content="Monitor Windows PCs, run diagnostics and help people share their phone screens. Host Flyw8t on your own server and explore the console with sample data.">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0c0b14">
+<meta property="og:title" content="Flyw8t · Self-hosted remote support">
+<meta property="og:description" content="Manage Windows PCs and guide someone through a problem on their phone from one browser console.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://spilloid.github.io/flyw8t/">
+<meta property="og:image" content="https://spilloid.github.io/flyw8t/lookout.png">
+<meta property="og:image:alt" content="A pixel-art fire lookout above a mountain valley at sunset">
 <link rel="icon" href="icon.svg?v=lookout-1" type="image/svg+xml">
-<style>
-:root {
-  --bg: #f6f7f9; --surface: #ffffff; --text: #16191d; --muted: #5d6670; --line: #dde1e6;
-  --accent: #5836b9; --hero: #18142b; --hero-text: #eef2ff; --hero-muted: #c7c3d8;
-  --good-bg: #e3f5e9; --good-fg: #11643a;
-  --bad-bg: #fde8e8; --bad-fg: #a3191f;
-  --unk-bg: #fff2d6; --unk-fg: #7a4d00;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #111418; --surface: #1a1e24; --text: #e6e9ed; --muted: #9aa4af; --line: #2c333b;
-    --accent: #bda6ff; --hero: #100e1b; --hero-text: #eef2ff; --hero-muted: #bbb7d1;
-    --good-bg: #13321f; --good-fg: #7fdca2;
-    --bad-bg: #3a1618; --bad-fg: #ff9a9e;
-    --unk-bg: #3a2c0c; --unk-fg: #ffcf73;
-  }
-}
-* { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
-a { color: var(--accent); }
-a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
-.wrap { max-width: 1120px; margin: 0 auto; padding: 0 16px; }
-
-/* top bar */
-.bar { background: var(--hero); color: var(--hero-text); }
-.bar .wrap { display: flex; align-items: center; gap: 1rem; padding-top: 14px; padding-bottom: 14px; flex-wrap: wrap; }
-.brand { display: block; color: inherit; text-decoration: none; }
-.brand img { display: block; width: 104.595px; height: 34px; }
-.bar nav { display: flex; gap: 1.1rem; margin-left: auto; flex-wrap: wrap; }
-.bar nav a { color: var(--hero-muted); text-decoration: none; font-size: 0.95rem; }
-.bar nav a:hover { color: var(--hero-text); }
-
-/* hero */
-.hero { background: var(--hero); color: var(--hero-text); padding: 48px 0 72px; overflow: hidden; }
-.hero .wrap { display: grid; grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr); gap: 36px; align-items: center; }
-.pill { display: inline-block; font-size: 0.8rem; font-weight: 600; padding: 0.2rem 0.65rem; border-radius: 999px; background: rgba(255, 207, 115, 0.14); color: #ffcf73; border: 1px solid rgba(255, 207, 115, 0.35); }
-.hero h1 { font-size: clamp(2.2rem, 5vw, 3.4rem); line-height: 1.08; margin: 18px 0 16px; letter-spacing: -0.02em; }
-.hero h1 span { color: #c9b8ff; }
-.hero p.lead { font-size: 1.15rem; color: var(--hero-muted); margin: 0 0 28px; max-width: 34em; }
-.cta { display: flex; gap: 12px; flex-wrap: wrap; }
-.btn { display: inline-flex; align-items: center; gap: 0.5rem; padding: 0.7rem 1.15rem; border-radius: 8px; font-weight: 600; text-decoration: none; border: 1px solid transparent; }
-.btn.primary { background: #bda6ff; color: #0d1424; }
-.btn.primary:hover { background: #9dbbff; }
-.btn.ghost { color: var(--hero-text); border-color: rgba(238, 242, 255, 0.28); }
-.btn.ghost:hover { border-color: rgba(238, 242, 255, 0.6); }
-
-.screen { margin: 0; min-width: 0; }
-.screen img { display: block; width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--line); }
-.screen figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.75rem; }
-.screen a { display: block; }
-.screen figcaption a { display: inline; white-space: nowrap; }
-.hero .screen img { box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.5); }
-.hero .screen figcaption { color: var(--hero-muted); }
-.hero .screen a { color: #c9b8ff; }
-.badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 999px; font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
-.good { background: var(--good-bg); color: var(--good-fg); }
-.bad { background: var(--bad-bg); color: var(--bad-fg); }
-.unk { background: var(--unk-bg); color: var(--unk-fg); }
-
-/* sections */
-section.band { padding: 64px 0; }
-section.band.alt { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
-h2 { font-size: clamp(1.6rem, 3.2vw, 2.2rem); line-height: 1.15; margin: 0 0 14px; letter-spacing: -0.01em; }
-.intro { color: var(--muted); font-size: 1.08rem; max-width: 42em; margin: 0 0 36px; }
-
-.rule { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.rule div { border-radius: 12px; padding: 22px; border: 1px solid var(--line); background: var(--surface); }
-.rule h3 { margin: 10px 0 6px; font-size: 1.1rem; }
-.rule p { margin: 0; color: var(--muted); }
-
-.features { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
-.feature { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 22px; }
-.feature h3 { margin: 0 0 6px; font-size: 1.05rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-.feature p { margin: 0; color: var(--muted); }
-.trial { list-style: decimal; padding-inline-start: 1.55rem; margin: 0; }
-.trial li { padding-inline-start: 0.3rem; margin-bottom: 0.85rem; }
-.trial li::marker { color: var(--accent); font-weight: 700; }
-.trial-links { display: flex; gap: 0.6rem 1.4rem; flex-wrap: wrap; margin-top: 1.25rem; }
-.trial-screen { margin-top: 1.5rem; }
-.session-layout { display: grid; gap: 24px; }
-
-.checks { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 40px; align-items: start; }
-.checks h3 { margin-top: 0; }
-
-footer { padding: 36px 0 48px; color: var(--muted); font-size: 0.9rem; }
-footer .wrap { display: flex; gap: 1rem 2rem; flex-wrap: wrap; align-items: center; }
-footer nav { display: flex; gap: 1.2rem; flex-wrap: wrap; margin-left: auto; }
-
-@media (max-width: 900px) {
-  .hero .wrap, .checks { grid-template-columns: minmax(0, 1fr); }
-  .rule { grid-template-columns: minmax(0, 1fr); }
-  .hero { padding: 32px 0 56px; }
-  section.band { padding: 56px 0; }
-}
-@media (max-width: 560px) {
-  .bar nav { margin-left: 0; width: 100%; gap: 0.8rem; }
-}
-</style>
+<link rel="preload" href="inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
 </head>
 <body>
-
-<header class="bar">
-  <div class="wrap">
-    <a class="brand" href="./" aria-label="flyw8t home">
-      <picture>
-        <source media="screen and (prefers-reduced-motion: no-preference)" srcset="brand.svg">
-        <img src="brand-static.svg" width="105" height="34" alt="flyw8t">
-      </picture>
-    </a>
-    <nav aria-label="Site">
-      <a href="#phone">Phone sharing</a>
-      <a href="#try">Windows setup</a>
-      <a href="#features">Device tools</a>
-      <a href="#status">Self-hosting</a>
-    </nav>
+<a class="skip" href="#main">Skip to content</a>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="symbols" aria-hidden="true">
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4z" fill="currentColor" stroke-width="1"/></symbol>
+  <symbol id="pc" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+  <symbol id="jobs" viewBox="0 0 24 24"><path d="m2 6 2 2 4-5m3 3h11M2 17l2 2 4-5m3 3h11"/></symbol>
+  <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="4"/><path d="m5 5 4 4m6 6 4 4M5 19l4-4m6-6 4-4"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="expand" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24">
+    <path fill="currentColor" stroke="none" d="M12 .7A11.6 11.6 0 0 0 8.3 23.3c.6.1.8-.2.8-.6v-2.2c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.1.1 1.7 1.2 1.7 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.7.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.4-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.2c0 .4.2.7.8.6A11.6 11.6 0 0 0 12 .7Z"/>
+  </symbol>
+</svg>
+<header class="bar wrap">
+  <a class="brand" href="./" aria-label="flyw8t home">
+    <picture>
+      <source media="screen and (prefers-reduced-motion: no-preference)" srcset="brand.svg">
+      <img src="brand-static.svg" width="105" height="34" alt="flyw8t">
+    </picture>
+  </a>
+  <nav aria-label="Site" id="navigation">
+    <a href="#tour">Console tour</a>
+    <a href="#features">Features</a>
+    <a href="#phone">Phone support</a>
+    <a href="#status">Self-hosting</a>
+  </nav>
+  <div class="tools">
+    <a class="source" href="https://github.com/spilloid/flyw8t" aria-label="Flyw8t on GitHub"><svg aria-hidden="true"><use href="#github"/></svg><span>GitHub</span></a>
+    <a class="btn download" href="https://github.com/spilloid/flyw8t/releases"><svg aria-hidden="true"><use href="#down"/></svg>Download</a>
+    <button class="menu" hidden aria-controls="navigation" aria-expanded="false" aria-label="Menu"><span></span><span></span></button>
   </div>
 </header>
 
-<main>
-<section class="hero">
-  <div class="wrap">
+<main id="main">
+  <section class="hero" aria-labelledby="headline">
+    <div class="landscape" aria-hidden="true">
+      <img src="lookout.png" width="2172" height="724" alt="" fetchpriority="high">
+    </div>
+    <div class="wrap">
+      <a class="release" href="https://github.com/spilloid/flyw8t/releases/tag/v0.5.0"><span>v0.5.0</span>Open-source RMM <svg aria-hidden="true"><use href="#external"/></svg></a>
+      <h1 id="headline">Remote support<br><em>you host.</em></h1>
+      <p>Monitor Windows PCs, run diagnostics, and see a shared phone screen from one browser console.</p>
+      <div class="actions">
+        <a class="btn primary" href="#status">Get started <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        <a class="btn secondary" href="#tour"><svg aria-hidden="true"><use href="#play"/></svg>Explore the console</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="tour" class="wrap tour" aria-label="Interactive console tour">
+    <noscript><a href="screenshots/devices.png"><img alt="View the Devices list with six sample Windows PCs" width="1400" height="944" src="screenshots/devices.png"></a></noscript>
+    <div id="preview" hidden>
+      <div class="demo">
+        <div class="demo-bar">
+          <span class="lights" aria-hidden="true"></span>
+          <div class="tabs" role="tablist" aria-label="Sample console">
+            <button role="tab" aria-selected="true" aria-controls="fleet" id="tab-fleet"><svg aria-hidden="true"><use href="#pc"/></svg>Devices</button>
+            <button role="tab" aria-selected="false" tabindex="-1" aria-controls="history" id="tab-history"><svg aria-hidden="true"><use href="#jobs"/></svg>Jobs</button>
+            <button role="tab" aria-selected="false" tabindex="-1" aria-controls="sharing" id="tab-sharing"><svg aria-hidden="true"><use href="#help"/></svg>Support</button>
+          </div>
+          <button id="enlarge" aria-label="Expand demo" title="Expand demo"><svg aria-hidden="true"><use href="#expand"/></svg></button>
+        </div>
+        <section role="tabpanel" id="fleet" aria-labelledby="tab-fleet">
+          <div class="fleet-bar">
+            <h2>Devices <span class="sample">Demo</span></h2>
+            <label class="search"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" placeholder="Search devices" aria-label="Search sample devices" autocomplete="off"></label>
+            <select aria-label="Filter sample devices"><option value="all">All devices</option><option value="online">Online</option><option value="offline">Offline</option><option value="disk">Disk over 90%</option></select>
+          </div>
+          <div class="columns labels" aria-hidden="true"><span>Device</span><span>Status</span><span>Memory</span><span>Disk usage</span><span>Last report</span></div>
+          <div id="devices"></div>
+          <p class="summary" role="status"></p>
+        </section>
+        <section role="tabpanel" id="history" aria-labelledby="tab-history" hidden>
+          <h2>Recent jobs</h2>
+          <p>Select a sample job to see what the agent reported.</p>
+          <details open>
+            <summary>System information <span class="ok">Succeeded</span></summary>
+            <p>Design desk returned its Windows 11 Pro build and uptime. The latest report shows 5 hours since boot.</p>
+          </details>
+          <details>
+            <summary>Storage check <span class="bad">Failed</span></summary>
+            <p>Print station reported 91% disk usage. The check required at least 10% free space. Review storage before retrying.</p>
+          </details>
+          <details>
+            <summary>System information <span class="warn">Outcome unknown</span></summary>
+            <p>Meeting room disconnected after delivery. Its report may arrive later. Check the job history before running the diagnostic again.</p>
+          </details>
+          <a href="#rule">How to read a job result <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        </section>
+        <section role="tabpanel" id="sharing" aria-labelledby="tab-sharing" hidden>
+          <h2>Help someone</h2>
+          <p>Walk through a view-only phone session. This example stays in your browser and never sends an invitation.</p>
+          <ol>
+            <li>Share a private invitation with the person on the call.</li>
+            <li>Wait for them to review the request and start sharing.</li>
+            <li>Compare the six security digits aloud before continuing.</li>
+          </ol>
+          <a href="#phone">See the sharing guide <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+        </section>
+      </div>
+    </div>
+    <div class="tour-note"><span>Console tour · v0.5.0</span><span>Sample data</span><a href="screenshots/devices.png">Full screenshot <svg aria-hidden="true"><use href="#external"/></svg></a></div>
+  </section>
+
+  <section class="chapter wrap" id="features">
     <div>
-      <span class="pill">Console tour · v0.5.0</span>
-      <h1>Remote support<br><span>you host.</span></h1>
-      <p class="lead">See what someone sees on their phone, check which PCs are online and run diagnostics from one browser console.</p>
-      <div class="cta">
-        <a class="btn primary" href="#phone">Share a phone screen</a>
-        <a class="btn ghost" href="https://github.com/spilloid/flyw8t/releases">Downloads</a>
-      </div>
+      <span class="eyebrow">Device tools</span>
+      <h2>From fleet to desktop.</h2>
+      <p>See who’s online, then open a PC to check its last report. Memory, disk space and uptime sit beside the tools you can use next.</p>
+      <details open>
+        <summary>Remote desktop</summary>
+        <p>Choose <strong>View only</strong> or <strong>Request control</strong> on a supported Windows agent. Check the desktop policy first. The agent enforces the device’s consent requirements.</p>
+      </details>
+      <details>
+        <summary>Terminal and scripts</summary>
+        <p>On an opted-in PC, check which account will run PowerShell. A signed-in user must approve use of their account. You can also run an approved script on a device in scope and check the account and output in the job history.</p>
+        <p><a href="https://github.com/spilloid/flyw8t/blob/main/docs/background-terminal.md">Terminal permissions</a> · <a href="https://github.com/spilloid/flyw8t/blob/main/docs/running-scripts.md">Running scripts</a></p>
+      </details>
+      <details>
+        <summary>Windows sign-in</summary>
+        <p>Use a LAN or VPN route for native RDP, or configure a Guacamole gateway for browser RDP. Signing in can lock the local screen.</p>
+      </details>
     </div>
-    <figure class="screen">
-      <a href="screenshots/devices.png" tabindex="-1" aria-label="Open full-size Devices screenshot"><img src="screenshots/devices.png" alt="Six example Windows PCs in Devices, with live connections, an offline PC and a disk at 91% capacity." fetchpriority="high"></a>
-      <figcaption><strong>Devices</strong> shows live connections beside the most recent inventory. All screenshots use sample data. <a href="screenshots/devices.png" aria-label="View Devices screenshot at full size">View full size</a></figcaption>
+    <figure>
+      <a href="screenshots/windows-device.png" tabindex="-1" aria-label="Open full-size Device overview screenshot">
+        <img src="screenshots/windows-device.png" alt="Design desk is connected with an Ask first policy. Its Overview shows memory, disk use and uptime." loading="lazy" width="1364" height="562">
+      </a>
+      <figcaption>Device overview<a href="screenshots/windows-device.png" aria-label="View Device overview screenshot at full size">Full size <svg aria-hidden="true"><use href="#expand"/></svg></a></figcaption>
     </figure>
-  </div>
-</section>
-
-<section class="band alt" id="phone">
-  <div class="wrap">
-    <h2>See a phone screen with permission</h2>
-    <p class="intro">On a compatible iPhone, open the invitation directly in Safari. No app is needed when Safari offers screen capture. On Android, use the support app for your server.</p>
-    <div class="checks">
-      <figure class="screen">
-        <a href="screenshots/support.png" tabindex="-1" aria-label="Open full-size Support screenshot"><img src="screenshots/support.png" alt="The Help someone panel offers a view-only invitation for up to two hours." loading="lazy"></a>
-        <figcaption>On a server with phone sharing enabled, open <strong>Support → Help someone</strong>. <a href="screenshots/support.png" aria-label="View Support screenshot at full size">View full size</a></figcaption>
-      </figure>
-      <div>
-        <ol class="trial">
-          <li>Stay on a voice call. The technician selects <strong>Create invitation</strong> and shares the single-use link privately.</li>
-          <li>The person on the phone closes private apps, reviews the request and decides whether to share. Once connected, compare the six security digits aloud. Stop immediately if they differ.</li>
-          <li>The technician can see the screen without controlling the phone. Tap <strong>Stop sharing</strong> to end the session and check that the picture clears. Sharing ends automatically after two hours.</li>
-        </ol>
-        <nav class="trial-links" aria-label="Phone sharing resources">
-          <a href="https://github.com/spilloid/flyw8t/blob/main/docs/phone-sharing.md">Phone setup and testing</a>
-          <a href="https://github.com/spilloid/flyw8t/blob/main/docs/turn.md">Configure TURN fallback</a>
-        </nav>
-      </div>
+  </section>
+  <section class="chapter wrap reverse" id="rule">
+    <div>
+      <span class="eyebrow">Job history</span>
+      <h2>Know what ran.</h2>
+      <p>Spot a full disk in Devices, run a diagnostic, then open the job to see the evidence from the PC.</p>
+      <dl>
+        <dt class="ok">Succeeded</dt><dd>The agent returned the expected evidence, such as an operating system build and uptime.</dd>
+        <dt class="bad">Failed</dt><dd>Read the reported error before deciding whether to try again.</dd>
+        <dt class="warn">Outcome unknown</dt><dd>The PC may have disconnected after delivery. Check the last confirmed step. A result can still arrive later.</dd>
+      </dl>
     </div>
-  </div>
-</section>
-
-<section class="band" id="try">
-  <div class="wrap">
-    <h2>Try it on one Windows PC</h2>
-    <p class="intro">Sign in to your console as an administrator or assigned technician. Choose a Windows x64 PC you manage.</p>
-    <div class="checks">
-      <div>
-        <h3>Prepare the installer</h3>
-        <figure class="screen trial-screen">
-          <a href="screenshots/enrollment.png" tabindex="-1" aria-label="Open full-size enrollment screenshot"><img src="screenshots/enrollment.png" alt="Windows enrollment form with Main office selected, a one-hour lifetime and one device." loading="lazy"></a>
-          <figcaption>In <strong>Devices → Enroll a Windows device</strong>, choose the organization, site, validity and device count. The installer contains a private enrollment token. <a href="screenshots/enrollment.png" aria-label="View enrollment screenshot at full size">View full size</a></figcaption>
-        </figure>
-      </div>
-      <div>
-        <h3>Verify your first device</h3>
-        <ol class="trial">
-          <li>Download the Windows installer from your console. Check the destination in Setup before approving the Windows prompt. The personalized installer is unsigned. For signed binaries, follow the <a href="https://github.com/spilloid/flyw8t/blob/main/docs/beta-trial.md">manual installation guide</a>.</li>
-          <li>Look for <strong>Connected · live</strong> in Devices. Open the computer, run <strong>System information</strong> and check the job result.</li>
-          <li>For a native session, install Flyw8t Technician on your workstation and choose <strong>Browser links → Enable for this Windows user</strong>. Open <strong>More device actions</strong> on a PC and select <strong>Help a Windows session through Technician</strong>. Confirm the target in the app.</li>
-        </ol>
-        <nav class="trial-links" aria-label="Windows resources">
-          <a href="https://github.com/spilloid/flyw8t/releases">Agent, Technician and SHA256SUMS</a>
-        </nav>
-      </div>
+    <figure>
+      <a href="screenshots/devices.png" tabindex="-1" aria-label="Open full-size Devices screenshot">
+        <img src="screenshots/devices.png" alt="Six example Windows PCs in Devices, with live connections, an offline PC and a disk at 91% capacity." loading="lazy" width="1400" height="944">
+      </a>
+      <figcaption>Devices<a href="screenshots/devices.png" aria-label="View Devices screenshot at full size">Full size <svg aria-hidden="true"><use href="#expand"/></svg></a></figcaption>
+    </figure>
+  </section>
+  <section class="chapter wrap" id="phone">
+    <div>
+      <span class="eyebrow">Phone support</span>
+      <h2>See what they see.</h2>
+      <p>Guide someone through a problem on their phone while they stay in control. On compatible iPhones, open the invitation directly in Safari if it offers screen capture. On Android, use the support app for your server.</p>
+      <ol>
+        <li>Stay on a voice call. In <strong>Support → Help someone</strong>, select <strong>Create invitation</strong> and share the single-use link privately.</li>
+        <li>Ask them to close private apps and review the request. They decide whether to share. Compare the six security digits aloud and stop immediately if they differ.</li>
+        <li>Sharing is view-only. Ask them to tap <strong>Stop sharing</strong> and check that the picture clears. Sessions end automatically after two hours.</li>
+      </ol>
+      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/phone-sharing.md">Phone setup and testing <svg aria-hidden="true"><use href="#external"/></svg></a>
     </div>
-  </div>
-</section>
-
-<section class="band alt" id="features">
-  <div class="wrap">
-    <h2>Work from the device page</h2>
-    <p class="intro">Check when the PC last reported its memory, disk use and uptime. Review the desktop policy before requesting access.</p>
-    <div class="session-layout">
-      <figure class="screen">
-        <a href="screenshots/windows-device.png" tabindex="-1" aria-label="Open full-size Windows device screenshot"><img src="screenshots/windows-device.png" alt="Design desk is connected with an Ask first policy. Its Overview shows memory, disk use and uptime." loading="lazy"></a>
-        <figcaption>The <strong>Overview</strong> shows the last reported performance alongside desktop, terminal and script actions. <a href="screenshots/windows-device.png" aria-label="View Windows device screenshot at full size">View full size</a></figcaption>
-      </figure>
-      <div class="features">
-        <div class="feature"><h3>Desktop</h3><p>Choose <strong>View only</strong> or <strong>Request control</strong> on a supported Windows agent. The session must meet the device policy and consent requirements.</p></div>
-        <div class="feature"><h3>Terminal</h3><p>On an opted-in PC, check which account will run PowerShell. A signed-in user must approve a request to use their account. <a href="https://github.com/spilloid/flyw8t/blob/main/docs/background-terminal.md">Terminal permissions</a></p></div>
-        <div class="feature"><h3>Windows sign-in</h3><p>Use a LAN or VPN route for native RDP, or configure a Guacamole gateway for browser RDP. Signing in can lock the local screen.</p></div>
-        <div class="feature"><h3>Scripts</h3><p>Choose an approved script for a scoped device. Review the job history to see what ran and the account the agent reported.</p></div>
+    <figure>
+      <a href="screenshots/support.png" tabindex="-1" aria-label="Open full-size Phone invitation screenshot">
+        <img src="screenshots/support.png" alt="The Help someone panel offers a view-only invitation for up to two hours." loading="lazy" width="1324" height="412">
+      </a>
+      <figcaption>Phone invitation<a href="screenshots/support.png" aria-label="View Phone invitation screenshot at full size">Full size <svg aria-hidden="true"><use href="#expand"/></svg></a></figcaption>
+    </figure>
+  </section>
+  <section class="chapter wrap reverse" id="try">
+    <div>
+      <span class="eyebrow">Windows setup</span>
+      <h2>Start with one PC.</h2>
+      <p>Sign in as an administrator or assigned technician. Choose a Windows x64 PC you manage.</p>
+      <ol>
+        <li>Choose <strong>Devices → Enroll a Windows device</strong>. Set the organization, site, validity and device count.</li>
+        <li>Download the personalized installer. It’s unsigned and contains a private enrollment token. Verify the destination in Setup before approving the Windows prompt. For signed binaries, use the <a href="https://github.com/spilloid/flyw8t/blob/main/docs/beta-trial.md">manual installation guide</a>.</li>
+        <li>Find <strong>Connected · live</strong> in Devices. Open the PC, run <strong>System information</strong> and check the job result.</li>
+      </ol>
+      <details>
+        <summary>Start a native session</summary>
+        <p>Install Flyw8t Technician on your Windows workstation. Select <strong>Browser links → Enable for this Windows user</strong>. In <strong>More device actions</strong>, choose <strong>Help a Windows session through Technician</strong>. Confirm the target in the app.</p>
+        <p><a href="https://github.com/spilloid/flyw8t/releases">Agent, Technician and SHA256SUMS <svg aria-hidden="true"><use href="#external"/></svg></a></p>
+      </details>
+    </div>
+    <figure>
+      <a href="screenshots/enrollment.png" tabindex="-1" aria-label="Open full-size Windows enrollment screenshot">
+        <img src="screenshots/enrollment.png" alt="Windows enrollment form with Main office selected, a one-hour lifetime and one device." loading="lazy" width="916" height="570">
+      </a>
+      <figcaption>Windows enrollment<a href="screenshots/enrollment.png" aria-label="View Windows enrollment screenshot at full size">Full size <svg aria-hidden="true"><use href="#expand"/></svg></a></figcaption>
+    </figure>
+  </section>
+  <section id="status">
+    <div class="wrap">
+      <span class="eyebrow">Self-hosting</span>
+      <h2>Host your own console.</h2>
+      <p>You’ll need PostgreSQL, the Flyw8t server and a trusted HTTPS address. Once your console is running, enroll your first Windows device.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/spilloid/flyw8t/blob/main/docs/deployment.md">Installation guide <svg aria-hidden="true"><use href="#external"/></svg></a>
+        <a class="btn secondary" href="#try">Enroll a PC <svg aria-hidden="true"><use href="#arrow"/></svg></a>
       </div>
+      <details>
+        <summary>Enable phone sharing</summary>
+        <p>Enable <a href="https://github.com/spilloid/flyw8t/blob/main/docs/attended-support.md">attended support</a> separately. For calls across networks, <a href="https://github.com/spilloid/flyw8t/blob/main/docs/turn.md">configure temporary TURN credentials</a> with coturn or Cloudflare and check the provider’s usage terms.</p>
+      </details>
+      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/migration-lineages.md">Upgrading an existing database? <svg aria-hidden="true"><use href="#external"/></svg></a>
     </div>
-  </div>
-</section>
-
-<section class="band" id="rule">
-  <div class="wrap">
-    <h2>What a job result means</h2>
-    <p class="intro">Open a job to see what the agent ran, what it reported and whether the result met that diagnostic’s criteria.</p>
-    <div class="rule">
-      <div><span class="badge good">succeeded</span><h3>The evidence checks out</h3><p>The device ran the diagnostic and returned the evidence it promised, such as an operating system build and uptime.</p></div>
-      <div><span class="badge bad">failed</span><h3>There’s a reason</h3><p>The job records what went wrong. Read the reported error before deciding whether to try again.</p></div>
-      <div><span class="badge unk">outcome unknown</span><h3>The result is missing</h3><p>If a device disconnects after delivery, its result can still arrive later. The job history shows the last confirmed step.</p></div>
-    </div>
-  </div>
-</section>
-
-<section class="band alt" id="status">
-  <div class="wrap">
-    <h2>Host your own console</h2>
-    <p class="intro">Start with PostgreSQL, the Flyw8t server and a trusted HTTPS address. Enable phone support separately. For calls across networks, configure temporary TURN credentials with coturn or Cloudflare and check the provider’s usage terms.</p>
-    <nav class="trial-links" aria-label="Operator documentation">
-      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/deployment.md">Installation and HTTPS</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/attended-support.md">Attended support</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/migration-lineages.md">Upgrade an existing database</a>
-    </nav>
-  </div>
-</section>
+  </section>
 </main>
-
-<footer>
-  <div class="wrap">
-    <span>flyw8t · MIT licensed · built in the open</span>
-    <nav aria-label="Footer">
-      <a href="https://github.com/spilloid/flyw8t">Source</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/architecture.md">Architecture</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/docs/roadmap.md">Roadmap</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/spilloid/flyw8t/blob/main/SECURITY.md">Security</a>
-    </nav>
-  </div>
+<footer class="wrap">
+  <a href="./" aria-label="flyw8t home"><img alt="flyw8t" src="brand-static.svg" width="105" height="34"></a>
+  <span>MIT licensed</span>
+  <nav aria-label="Footer">
+    <a href="https://github.com/spilloid/flyw8t">Source</a>
+    <a href="https://github.com/spilloid/flyw8t/blob/main/docs/architecture.md">Architecture</a>
+    <a href="https://github.com/spilloid/flyw8t/blob/main/docs/roadmap.md">Roadmap</a>
+    <a href="https://github.com/spilloid/flyw8t/blob/main/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/spilloid/flyw8t/blob/main/SECURITY.md">Security</a>
+  </nav>
 </footer>
+<dialog aria-label="Console demo" id="wide"></dialog>
+<dialog aria-labelledby="slide-name" id="gallery">
+  <div>
+    <h2 id="slide-name" aria-live="polite"></h2>
+    <button aria-label="Previous screenshot" data-step="-1"><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+    <button aria-label="Next screenshot" data-step="1"><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+    <form method="dialog"><button aria-label="Close screenshot" autofocus><svg aria-hidden="true"><use href="#close"/></svg></button></form>
+  </div>
+  <img alt="" hidden>
+  <a>Open original image <svg aria-hidden="true"><use href="#external"/></svg></a>
+</dialog>
 </body>
 </html>
