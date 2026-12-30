@@ -161,9 +161,10 @@ async fn save_policy(cdp: &mut Cdp, tab: &str, path: &str, enabled: bool) {
 
 async fn verify_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled: bool) {
     let wait = tokio::time::Instant::now() + WAIT;
+    navigate(cdp, tab, &format!("{base}{path}#device-management")).await;
     loop {
-        navigate(cdp, tab, &format!("{base}{path}#device-management")).await;
-        let ready = "location.hash === '#device-management' && !location.search
+        let ready = "!window.previousPolicyPage
+            && location.hash === '#device-management' && !location.search
             && document.body?.hasAttribute('data-console-ready')
             && document.querySelector('#device-management')?.hidden===false";
         cdp.wait_for(tab, "reloaded device management", ready, WAIT)
@@ -194,6 +195,11 @@ async fn verify_policy(cdp: &mut Cdp, tab: &str, base: &str, path: &str, enabled
             panic!("agent did not apply saved policy: {state}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+        // Navigating to the same fragment reuses the pending document. Reload
+        // the GET and wait for a new window before reading the agent report.
+        cdp.eval(tab, "window.previousPolicyPage = true").await;
+        cdp.call(Some(tab), "Page.reload", json!({"ignoreCache": true}))
+            .await;
     }
 }
 
@@ -1532,14 +1538,16 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
                 })
                 .await;
             cleared(&mut cdp, &viewer, "could no longer confirm").await;
+            // The Stop reader may have consumed the policy push. Exercise
+            // heartbeat recovery on revocation, immediate delivery on enable.
+            endpoint
+                .send(AgentMsg::Heartbeat {
+                    agent_version: "desktop-fixture".into(),
+                    uptime_secs: 10,
+                    running_jobs: 0,
+                })
+                .await;
         }
-        endpoint
-            .send(AgentMsg::Heartbeat {
-                agent_version: "desktop-fixture".into(),
-                uptime_secs: 10,
-                running_jobs: 0,
-            })
-            .await;
         let policy = tokio::time::timeout(WAIT, async {
             while let Some(msg) = endpoint.recv().await {
                 if let ServerMsg::DesktopPolicy { policy, .. } = msg {
@@ -1551,6 +1559,20 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         .await
         .unwrap();
         assert_eq!(policy.mode == ConsentMode::NotifyWithStop, enabled);
+        if enabled {
+            // Force the page to win the race against the endpoint report.
+            let url = format!("{base}{device_path}#device-management");
+            navigate(&mut cdp, &tab, &url).await;
+            cdp.wait_for(
+                &tab,
+                "saved preference still awaiting endpoint confirmation",
+                "location.hash === '#device-management' && !location.search
+                 && document.querySelector('#desktop-header-policy')?.dataset.policyPending === 'true'
+                 && document.querySelector('#desktop-alpha')?.dataset.unattended === 'false'",
+                WAIT,
+            )
+            .await;
+        }
         endpoint
             .send(AgentMsg::DesktopStatus {
                 status: DesktopStatus {
