@@ -59,6 +59,16 @@ def verify(args):
         require(any(f"https://{host}".encode() in z.read(name) for name in dex),
                 "Compiled API origin missing")
     if args.candidate:
+        # The screen-sharing notification keeps its own monochrome drawable.
+        resources = output("aapt2", "dump", "resources", apk)
+        icons = dict(re.findall(r"resource (0x[0-9a-f]+) ((?:mipmap|drawable)/\w+)", resources))
+        launcher = "drawable/screen" if alpha else "mipmap/lookout"
+        require([icons.get(ref.removeprefix("@")) for ref in values("icon")] == [launcher],
+                "Wrong launcher icon for channel")
+        require("drawable/screen" in icons.values(), "Missing sharing notification drawable")
+        artwork = {"mipmap/lookout", "drawable/lookout_art"}
+        require(artwork.intersection(icons.values()) == (set() if alpha else artwork),
+                "Wrong Lookout resources for channel")
         require(subprocess.run(["apksigner", "verify", apk], capture_output=True).returncode != 0,
                 "Build candidate unexpectedly signed")
         print("Unsigned build check only. Do not distribute.")

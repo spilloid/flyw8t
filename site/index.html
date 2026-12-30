@@ -6,12 +6,12 @@
 <title>flyw8t | Self-hosted remote support</title>
 <meta name="description" content="Manage Windows PCs and guide someone through a problem on their phone from your own Flyw8t console.">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#5836b9">
+<meta name="theme-color" content="#121319">
 <meta property="og:title" content="flyw8t | Self-hosted remote support">
 <meta property="og:description" content="See an iPhone or Android screen with permission, manage Windows devices and review diagnostic results.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://spilloid.github.io/flyw8t/">
-<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="icon" href="icon.svg?v=lookout-1" type="image/svg+xml">
 <style>
 :root {
   --bg: #f6f7f9; --surface: #ffffff; --text: #16191d; --muted: #5d6670; --line: #dde1e6;
@@ -40,8 +40,8 @@ a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-
 /* top bar */
 .bar { background: var(--hero); color: var(--hero-text); }
 .bar .wrap { display: flex; align-items: center; gap: 1rem; padding-top: 14px; padding-bottom: 14px; flex-wrap: wrap; }
-.brand { display: flex; align-items: center; gap: 0.55rem; color: inherit; text-decoration: none; font-weight: 700; font-size: 1.15rem; letter-spacing: 0.02em; }
-.brand img { width: 30px; height: 30px; }
+.brand { display: block; color: inherit; text-decoration: none; }
+.brand img { display: block; width: 104.595px; height: 34px; }
 .bar nav { display: flex; gap: 1.1rem; margin-left: auto; flex-wrap: wrap; }
 .bar nav a { color: var(--hero-muted); text-decoration: none; font-size: 0.95rem; }
 .bar nav a:hover { color: var(--hero-text); }
@@ -117,7 +117,12 @@ footer nav { display: flex; gap: 1.2rem; flex-wrap: wrap; margin-left: auto; }
 
 <header class="bar">
   <div class="wrap">
-    <a class="brand" href="./"><img src="icon.svg" alt="">flyw8t</a>
+    <a class="brand" href="./" aria-label="flyw8t home">
+      <picture>
+        <source media="screen and (prefers-reduced-motion: no-preference)" srcset="brand.svg">
+        <img src="brand-static.svg" width="105" height="34" alt="flyw8t">
+      </picture>
+    </a>
     <nav aria-label="Site">
       <a href="#phone">Phone sharing</a>
       <a href="#try">Windows setup</a>

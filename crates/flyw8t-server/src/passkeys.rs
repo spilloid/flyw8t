@@ -560,6 +560,7 @@ async fn sign_in_page(
             error,
         },
         &token,
+        state.config.is_alpha,
     );
     let mut r = ceremony_page(html);
     *r.status_mut() = status;

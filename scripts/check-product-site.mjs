@@ -64,6 +64,14 @@ try {
   // caption's keyboard-accessible link to the same full-size image.
   async function inspect() {
     if (document.readyState !== 'complete') await new Promise(resolve => window.addEventListener('load', resolve, { once: true }));
+    const home = document.querySelector('.bar a.brand');
+    const logo = home.querySelector('img');
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    await logo.decode();
+    const asset = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'brand-static.svg' : 'brand.svg';
+    const brand = home.getAttribute('aria-label') === 'flyw8t home' && home.tabIndex >= 0 &&
+      home.href === new URL('./', location.href).href && logo.currentSrc === new URL(asset, location.href).href &&
+      logo.clientHeight === 34 && logo.clientWidth === 105;
     const figures = [...document.querySelectorAll('main figure')];
     const images = await Promise.all(figures.map(async figure => {
       const img = figure.querySelector('img');
@@ -74,7 +82,7 @@ try {
       return { file: img.getAttribute('src'), decoded: img.naturalWidth > 0 && img.naturalHeight > 0,
         alt: !!img.alt.trim(), linked: !!name && link.tabIndex >= 0 && link.href === img.currentSrc && link.getClientRects().length > 0 };
     }));
-    return { images, width: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches,
+    return { brand, images, width: innerWidth, dark: matchMedia('(prefers-color-scheme: dark)').matches,
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
       sections: [...document.querySelectorAll('a[href^="#"]')].every(a => document.getElementById(a.hash.slice(1))) };
   }
@@ -84,10 +92,14 @@ try {
   await command('Page.navigate', { url: new URL('index.html', site).href });
   for (const [width, theme] of [[320, 'dark'], [390, 'light'], [768, 'dark'], [1440, 'light']]) {
     await command('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
-    await command('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+    await command('Emulation.setEmulatedMedia', { features: [
+      { name: 'prefers-color-scheme', value: theme },
+      { name: 'prefers-reduced-motion', value: theme === 'dark' ? 'reduce' : 'no-preference' },
+    ] });
     const result = await command('Runtime.evaluate', { expression: '(' + inspect.toString() + ')()', awaitPromise: true, returnByValue: true });
     assert.ok(!result.exceptionDetails, 'Page inspection failed at ' + width + 'px (check image decoding)');
     const { images, overflow, sections } = result.result.value;
+    assert.ok(result.result.value.brand, 'Missing or broken Lookout home link at ' + width + 'px');
     assert.equal(result.result.value.width, width);
     assert.equal(result.result.value.dark, theme === 'dark');
     assert.deepEqual(images.map(i => i.file).sort(), [...captures].sort(), 'Expected the complete console tour');

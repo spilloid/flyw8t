@@ -60,14 +60,14 @@ fn head(title: String, refresh: Option<u32>, script: Option<&'static str>) -> im
             <meta name="color-scheme" content="light dark"/>
             {refresh.map(|s| view! { <meta http-equiv="refresh" content=s.to_string()/> })}
             <title>{title}</title>
-            <link rel="icon" href="/static/icon.svg" type="image/svg+xml"/>
-            <link rel="manifest" href="/manifest.webmanifest"/>
-            <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png"/>
-            <meta name="theme-color" content="#2456c7"/>
+            <link rel="icon" href="/static/icon.svg?v=lookout-1" type="image/svg+xml"/>
+            <link rel="manifest" href="/manifest.webmanifest?v=lookout-1"/>
+            <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png?v=lookout-1"/>
+            <meta name="theme-color" content="#121319"/>
             <meta name="mobile-web-app-capable" content="yes"/>
             <meta name="apple-mobile-web-app-title" content="flyw8t"/>
             {uses_terminal.then(|| view! { <link rel="stylesheet" href="/static/xterm.css"/> })}
-            <link rel="stylesheet" href="/static/app.css"/>
+            <link rel="stylesheet" href="/static/app.css?v=lookout-1"/>
             {uses_terminal.then(|| view! { <script src="/static/xterm.js" defer=true></script> })}
             {script.map(|src| view! { <script src=src defer=true></script> })}
         </head>
@@ -82,6 +82,27 @@ pub(crate) fn shell(
     body: impl IntoView + 'static,
 ) -> String {
     shell_with(title, ctx, active, refresh, None, body)
+}
+
+fn lookout_mark() -> impl IntoView {
+    view! {
+        <span class="fw-lookout" aria-hidden="true">
+            <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
+        </span>
+    }
+}
+
+fn login_brand(is_alpha: bool) -> impl IntoView {
+    view! {
+        <h1 class="fw-login-lockup">
+            {lookout_mark()}
+            <picture class="fw-word">
+                <source media="(prefers-color-scheme: dark)" srcset="/static/console/wordmark.svg"/>
+                <img src="/static/console/wordmark-ink.svg" width="117" height="35" alt="flyw8t"/>
+            </picture>
+            {is_alpha.then(alpha_marker)}
+        </h1>
+    }
 }
 
 fn alpha_marker() -> impl IntoView {
@@ -219,8 +240,10 @@ fn console_frame(
                 <a class="skip" href="#main">"Skip to content"</a>
                 <aside id="console-sidebar" class="console-sidebar" aria-label="Workspace">
                     <a class="brand console-brand" href="/" aria-label="flyw8t home">
-                        <img src="/static/console/mark.svg" alt="" width="34" height="34"/>
-                        <span class="console-collapse">"flyw8t"</span>
+                        {lookout_mark()}
+                        <span class="fw-word console-collapse">
+                            <img src="/static/console/wordmark.svg" alt="" width="117" height="35"/>
+                        </span>
                         {ctx.is_alpha.then(alpha_marker)}
                     </a>
                     <nav class="console-routes" aria-label="Main">
@@ -478,7 +501,7 @@ pub fn login_page(
             {head("Sign in · flyw8t".into(), None, None)}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"{is_alpha.then(alpha_marker)}</h1>
+                    {login_brand(is_alpha)}
                     <p class="muted">"Lightweight agents. Heavyweight control."</p>
                     {note}
                     {err}
@@ -497,13 +520,17 @@ pub fn login_page(
 }
 
 /// Signing in with a passkey. `login_token` is the sign-in cookie's value; the ceremony form carries it as its CSRF token.
-pub fn passkey_sign_in_page(ceremony: WebAuthnCeremony, login_token: &str) -> String {
+pub fn passkey_sign_in_page(
+    ceremony: WebAuthnCeremony,
+    login_token: &str,
+    is_alpha: bool,
+) -> String {
     render(view! {
         <html lang="en">
             {head("Sign in with a passkey · flyw8t".into(), None, Some("/static/passkey.js"))}
             <body class="login">
                 <main class="card narrow">
-                    <h1>"flyw8t"</h1>
+                    {login_brand(is_alpha)}
                     <p class="muted">"Your browser or security key shows the passkeys it holds for this console. Choose yours, then unlock it."</p>
                     {ceremony_form(ceremony, login_token.to_string(), (), "Sign in with a passkey")}
                     <p class="muted">"A security key added only for confirmations, without a passkey stored on it, cannot be offered here: sign in with your password."</p>
@@ -5465,6 +5492,38 @@ mod tests {
         session.observer = false;
         session.state = "authorizing";
         assert!(!render(session).contains(&invitation.code));
+    }
+
+    #[test]
+    fn lookout_brand_keeps_the_home_name_and_login_heading() {
+        let page = shell(
+            "Overview",
+            &ctx(),
+            Nav::Overview,
+            None,
+            view! { <p>"Fleet"</p> },
+        );
+        assert!(page.contains("aria-label=\"flyw8t home\""));
+        assert!(page.contains("/static/console/mark.svg"));
+        assert!(page.contains("/static/console/wordmark.svg"));
+        assert!(page.contains("fw-word console-collapse"));
+        for alpha in [false, true] {
+            let ceremony = WebAuthnCeremony {
+                action: "/login/passkey".into(),
+                options: "{}".into(),
+                error: None,
+            };
+            for login in [
+                login_page(None, false, "", false, alpha),
+                passkey_sign_in_page(ceremony, "", alpha),
+            ] {
+                assert_eq!(login.matches("<h1").count(), 1);
+                assert_eq!(login.matches("alt=\"flyw8t\"").count(), 1);
+                assert_eq!(login.contains("alpha-marker"), alpha);
+                assert!(login.contains("/static/console/wordmark-ink.svg"));
+                assert!(login.contains("/static/console/wordmark.svg"));
+            }
+        }
     }
 
     #[test]

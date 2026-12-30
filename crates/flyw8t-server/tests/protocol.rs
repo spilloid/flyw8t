@@ -2438,6 +2438,33 @@ async fn cross_origin_posts_are_refused() {
     server.stop().await;
 }
 
+#[test]
+fn maskable_art_fits_the_install_safe_zone() {
+    let (_, _, bytes) = flyw8t_web::APP_ICONS
+        .iter()
+        .find(|(name, _, _)| *name == "icon-maskable-512.png")
+        .unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(*bytes))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((frame.width, frame.height), (512, 512));
+    assert_eq!(frame.color_type, png::ColorType::Rgba);
+    // Installers may crop everything beyond the centered circle of radius 40%.
+    let mut artwork = false;
+    for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        assert_eq!(pixel[3], 255, "transparent mask background");
+        if pixel[..3] != [0x12, 0x13, 0x19] {
+            artwork = true;
+            let x = (i % 512) as f64 - 255.5;
+            let y = (i / 512) as f64 - 255.5;
+            assert!(x.hypot(y) <= 0.4 * 512., "art outside safe zone at {x},{y}");
+        }
+    }
+    assert!(artwork);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL (FLYW8T_TEST_DATABASE_URL)"]
 async fn the_console_is_installable_as_a_mobile_app() {
@@ -2448,22 +2475,51 @@ async fn the_console_is_installable_as_a_mobile_app() {
     let m = server.request(get("/manifest.webmanifest")).await;
     assert_eq!(m.status, StatusCode::OK);
     assert_eq!(m.headers[header::CONTENT_TYPE], "application/manifest+json");
+    assert_eq!(m.headers[header::CACHE_CONTROL], "max-age=3600");
     let manifest = m.json();
+    assert_eq!(manifest["id"], "/");
+    assert_eq!(manifest["scope"], "/");
     assert_eq!(manifest["display"], "standalone");
+    assert_eq!(manifest["theme_color"], "#121319");
     assert_eq!(manifest["start_url"], "/");
     // Every icon the manifest names is served, with its declared type and, for PNGs, its
     // declared size (read from the PNG header, not trusted from the file name).
-    let mut purposes = vec![];
-    for icon in manifest["icons"].as_array().unwrap() {
+    let icons = manifest["icons"].as_array().unwrap();
+    assert!(icons
+        .iter()
+        .any(|icon| icon["src"] == "/static/icons/app.svg"
+            && icon["sizes"] == "any"
+            && icon["purpose"] == "any"));
+    assert!(icons.iter().any(|icon| icon["purpose"] == "maskable"));
+    for icon in icons {
         let r = server.request(get(icon["src"].as_str().unwrap())).await;
         assert_eq!(r.status, StatusCode::OK, "{icon}");
         assert_eq!(
             r.headers[header::CONTENT_TYPE],
             icon["type"].as_str().unwrap()
         );
-        purposes.push(icon["purpose"].as_str().unwrap().to_string());
+        assert_eq!(r.headers[header::CACHE_CONTROL], "max-age=86400");
     }
-    assert!(purposes.contains(&"maskable".to_string()));
+    for path in ["/favicon.ico", "/static/icon.svg"] {
+        let icon = server.request(get(path)).await;
+        assert_eq!(icon.status, StatusCode::OK);
+        assert_eq!(icon.headers[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(icon.headers[header::CACHE_CONTROL], "max-age=86400");
+        assert_eq!(icon.body, flyw8t_web::ICON_SVG);
+    }
+    for name in ["mark.svg", "wordmark.svg", "wordmark-ink.svg"] {
+        let asset = server
+            .request(get(&format!("/static/console/{name}")))
+            .await;
+        assert_eq!(asset.status, StatusCode::OK);
+        assert_eq!(asset.headers[header::CONTENT_TYPE], "image/svg+xml");
+        assert_eq!(asset.headers[header::CACHE_CONTROL], "no-cache");
+        assert!(!asset.body.contains("animation"));
+    }
+    assert_eq!(
+        server.request(get("/static/console/nope.svg")).await.status,
+        StatusCode::NOT_FOUND
+    );
     // Sizes from the PNG headers (the test client returns bodies as text; read raw bytes).
     // The served bodies come back as text here, so check the embedded PNGs directly.
     for (name, _, bytes) in flyw8t_web::APP_ICONS

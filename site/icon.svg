@@ -1,4 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 36" fill="none">
-<defs><linearGradient id="sky" x1="32" x2="12" y1="34" y2="2" gradientUnits="userSpaceOnUse"><stop stop-color="#7454ff"/><stop offset=".7" stop-color="#a885ff"/><stop offset="1" stop-color="#dbcafa"/></linearGradient></defs>
-<path d="M2 4h36L26.8 14H13.5L2 4zm8.9 12.8h21.3l-9.4 8.3H20l-9.1-8.3zM18 28h7L18 34z" fill="url(#sky)" transform="skewX(-13) translate(4)"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-label="Flyw8t lookout"><title>Flyw8t lookout</title>
+
+<rect width="16" height="16" rx="3" fill="#121319"/>
+<g shape-rendering="crispEdges">
+<path fill="#b47aff" d="M3 3h1v1H3ZM9 3h3v1H9ZM6 8h9v1H6ZM9 10h1v1H9ZM11 10h1v1H11ZM9 12h1v1H9ZM11 12h1v1H11ZM5 13h2v1H5Z"/>
+<path fill="#8f4edd" d="M10 2h1v1H10ZM7 4h7v1H7ZM2 9h1v1H2ZM7 9h1v1H7ZM13 9h1v1H13ZM1 10h2v1H1ZM7 10h1v1H7ZM13 10h1v1H13ZM2 11h1v1H2ZM7 11h1v1H7ZM10 11h1v1H10ZM13 11h1v1H13ZM1 12h3v1H1ZM7 12h1v1H7ZM13 12h1v1H13ZM7 13h6v1H7ZM3 14h3v1H3Z"/>
+<path fill="#6c31b8" d="M6 5h9v1H6ZM3 10h1v1H3ZM2 13h1v1H2ZM13 13h2v1H13ZM6 14h1v1H6Z"/>
+<path fill="#ff6772" d="M10 1h1v1H10Z"/>
+<path fill="#ffe58b" d="M3 6h2v1H3ZM2 7h4v1H2ZM2 8h1v1H2Z"/>
+<path fill="#ffac53" d="M3 8h3v1H3ZM3 9h3v1H3Z"/>
+<path fill="#ff816c" d="M4 10h2v1H4ZM4 11h2v1H4Z"/>
+<path fill="#ffcc6d" d="M7 6h2v1H7ZM10 6h1v1H10ZM12 6h2v1H12ZM7 7h2v1H7ZM10 7h1v1H10ZM12 7h2v1H12Z"/>
+</g>
 </svg>
