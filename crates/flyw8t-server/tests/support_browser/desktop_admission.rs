@@ -916,6 +916,54 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         Value::Null
     );
 
+    // Keep an edited form open across a real authenticated transport change.
+    // The status must recover without replacing the page or starting a viewer.
+    press(&mut cdp, &tab, MANAGE).await;
+    let notes = "#device-management textarea[name=notes]";
+    press(&mut cdp, &tab, notes).await;
+    cdp.call(
+        Some(&tab),
+        "Input.insertText",
+        json!({"text":"unsaved fixture"}),
+    )
+    .await;
+    endpoint.0.close(None).await.unwrap();
+    cdp.wait_for(
+        &tab,
+        "transport closed while editing",
+        "document.querySelector('[data-device-presence]').innerText.includes('Offline')
+         && document.querySelector('[data-device-connection]').innerText.includes('Last authenticated')
+         && document.querySelector('#desktop-alpha-control').disabled",
+        WAIT,
+    )
+    .await;
+    let (mut endpoint, policy) =
+        tokio::time::timeout(WAIT, Endpoint::handshake(&cfg, device, org, authority))
+            .await
+            .unwrap();
+    endpoint
+        .send(AgentMsg::DesktopStatus {
+            status: DesktopStatus {
+                policy,
+                opted_in: false,
+                targets: vec![target],
+                console: Some(ConsoleState::Unlocked),
+            },
+        })
+        .await;
+    cdp.wait_for(
+        &tab,
+        "live status recovered with edit and focus intact",
+        "document.querySelector('[data-device-presence]').innerText.includes('Connected · live')
+         && document.activeElement?.name==='notes'
+         && document.activeElement.value.includes('unsaved fixture')
+         && !document.querySelector('.device-refresh').hidden
+         && !sessionStorage.getItem('openedDesktopSockets')",
+        WAIT,
+    )
+    .await;
+    press(&mut cdp, &tab, ".device-refresh").await;
+    device_ready(&mut cdp, &tab, &device_path).await;
     // The header uses the live registry. Inventory is intentionally older.
     cdp.wait_for(&tab, "independent live and report signals",
         "document.body.hasAttribute('data-console-ready') && document.querySelector('.device-heading').textContent.includes('Connected · live') && document.querySelector('.device-snapshot time').textContent.includes('24 min ago')", WAIT).await;

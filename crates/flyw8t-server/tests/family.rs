@@ -9,7 +9,7 @@ use flyw8t_server::config::FamilyLink;
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: set FLYW8T_TEST_DATABASE_URL"]
-async fn configured_products_are_plain_links_in_the_frame_of_every_page() {
+async fn configured_links_are_in_preferences_and_the_footer_identifies_the_server() {
     let mut config = test_config(&fresh_database().await);
     config.family_links = vec![
         FamilyLink {
@@ -32,7 +32,21 @@ async fn configured_products_are_plain_links_in_the_frame_of_every_page() {
         } else {
             assert_eq!(page.status, StatusCode::OK, "{path}");
         }
-        assert!(page.body.contains(">Products<"), "{path}");
+        assert!(!page.body.contains(">Products<"), "{path}");
+        let (navigation, _) = page.body.split_once("</nav>").unwrap();
+        assert!(!navigation.contains("desk.example.com"), "{path}");
+        let preferences = page
+            .body
+            .split_once(r#"<dialog id="console-preferences""#)
+            .unwrap()
+            .1
+            .split_once("</dialog>")
+            .unwrap()
+            .0;
+        assert!(preferences.contains("desk.example.com"), "{path}");
+        assert!(page.body.contains("Privacy notice"), "{path}");
+        let version = concat!("Flyw8t Server ", env!("CARGO_PKG_VERSION"));
+        assert!(page.body.contains(version), "{path}");
         // Check the link and its accessible name independently of sidebar layout and icons.
         let link = page
             .body

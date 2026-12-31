@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Update connection status on open device pages. Keep edits in place across agent restarts, move external links to Preferences and show the server version and privacy notice in the footer.
 - Clear stale desktop selections after a session change or revoked access. Refreshing checks availability without reconnecting. Warn against entering credentials in the experimental sign-in viewer.
 - Bring the Lookout to sign-in, the console, installation icons and the production Android artwork. Keep Flywat’s separate Android identity. Respect reduced motion.
 - Explore a synthetic fleet and job history on the product site without an account.

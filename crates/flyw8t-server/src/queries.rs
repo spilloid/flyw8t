@@ -244,6 +244,19 @@ pub(crate) struct PaletteDevice {
     name: String,
     hostname: String,
     organization: OrgRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<Connection>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PaletteRow {
+    id: Uuid,
+    name: String,
+    hostname: String,
+    org_id: Uuid,
+    org_name: String,
+    last_seen_at: Option<OffsetDateTime>,
+    last_connected_at: Option<OffsetDateTime>,
 }
 
 /// Minimal device links for the palette, scoped like the device details page.
@@ -255,8 +268,9 @@ pub(crate) async fn palette_devices(
     organization: Option<Uuid>,
 ) -> sqlx::Result<Vec<PaletteDevice>> {
     let (all, orgs) = p.scope();
-    let rows: Vec<(Uuid, String, String, Uuid, String)> = sqlx::query_as(
-        "SELECT d.id, coalesce(d.display_name, d.hostname), d.hostname, o.id, o.name
+    let rows: Vec<PaletteRow> = sqlx::query_as(
+        "SELECT d.id, coalesce(d.display_name, d.hostname) AS name, d.hostname,
+                o.id AS org_id, o.name AS org_name, d.last_seen_at, d.last_connected_at
            FROM devices d JOIN organizations o ON o.id = d.organization_id
           WHERE ($1 OR d.organization_id = ANY($2))
             AND ($3::uuid IS NULL OR d.organization_id = $3)
@@ -292,14 +306,16 @@ pub(crate) async fn palette_devices(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, name, hostname, org_id, org_name)| PaletteDevice {
-            id,
-            name,
-            hostname,
+        .map(|row| PaletteDevice {
+            id: row.id,
+            name: row.name,
+            hostname: row.hostname,
             organization: OrgRef {
-                id: org_id,
-                name: org_name,
+                id: row.org_id,
+                name: row.org_name,
             },
+            connection: (ids.is_some() && organization.is_some())
+                .then(|| connection(state, row.id, row.last_seen_at, row.last_connected_at)),
         })
         .collect())
 }

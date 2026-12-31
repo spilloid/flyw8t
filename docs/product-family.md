@@ -25,9 +25,8 @@ controller UI. Common appearance does not imply a common component implementatio
 - Introduce capabilities where they complete work: discovery and PortGlass access on a
   network asset, endpoint diagnostics on an endpoint, ticket context through AnchorDesk.
   The network workspace already identifies its NetViz and PortGlass capabilities.
-- Product identity remains visible inside a shared shell. The first step exists: `FLYW8T_FAMILY_LINKS` lists the
-  operator's other products as plain links in the console's navigation (a **Products** group, each marked as
-  leaving the console). It passes no context and shares no sign-in. A fuller configured app switcher
+- `FLYW8T_FAMILY_LINKS` lists the operator's other products under **Preferences → External links**.
+  It passes no context and shares no sign-in. A fuller configured app switcher
   should list deployed products the operator can actually open, preserve authorized context
   through supported links, and show unavailable capabilities honestly. Do not guess customer
   URLs, pretend to share sign-in, or add disconnected marketing cards to operational screens.

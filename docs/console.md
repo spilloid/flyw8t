@@ -2,6 +2,10 @@
 
 Open **Devices** and choose a workstation. Its badge shows whether the agent is connected. **Last reported** shows when the server received the latest report. Inventory lists both collection and receipt times. A PC can be online with an older report. **Refresh data** requests a new report through the normal inventory job.
 
+The visible device page checks the authenticated agent connection every five seconds. A failed check shows **Status unavailable** and retries with a longer delay. After a reconnect an untouched overview can reload to check permissions. If you are editing, finish or save your work before choosing **Refresh actions**. A connection check never opens a desktop.
+
+The footer shows the server version. Open **Privacy notice** for a summary of what this installation handles. Configured links to other products are in **Preferences → External links**.
+
 ## Work from the device page
 
 - Choose **Request control** or **View only** for the signed-in Windows desktop. If elevated access expires, confirm your passkey to resume the requested action. Each connection lasts up to five minutes. **Reconnect** checks permission again. The Windows user can choose **Stop** at any time.
