@@ -55,7 +55,10 @@ enum Phase {
 pub(crate) struct Requests(Mutex<HashMap<Uuid, Pending>>);
 
 fn expired() -> AppError {
-    AppError::Conflict("Desktop request expired or changed. Request access again.".into())
+    AppError::Conflict(
+        "Desktop request expired or changed. Refresh Windows session, then request access again."
+            .into(),
+    )
 }
 impl Requests {
     // A confirmed return is single use even when the fresh observation is no

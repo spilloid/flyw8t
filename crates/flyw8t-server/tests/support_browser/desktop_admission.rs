@@ -743,14 +743,33 @@ async fn send_key(cdp: &mut Cdp, tab: &str, down: bool) {
 }
 
 async fn cleared(cdp: &mut Cdp, tab: &str, reason: &str) {
+    check_cleared(cdp, tab, reason, false).await;
+}
+
+async fn check_cleared(cdp: &mut Cdp, tab: &str, reason: &str, refresh: bool) {
     let condition = format!(
         "document.querySelector('#desktop-alpha-status').innerText.includes('{reason}')
         && document.querySelector('#desktop-alpha').dataset.control==='false'
         && document.querySelector('#desktop-alpha-frame').hidden
         && document.querySelector('#desktop-alpha-frame').dataset.frames==='0'
-        && document.querySelector('#desktop-alpha-control').matches(':enabled')"
+        && document.querySelector('#desktop-alpha-frame').width===0
+        && document.querySelector('#desktop-alpha-control').disabled==={refresh}
+        && document.querySelector('#desktop-alpha-view').disabled==={refresh}"
     );
     cdp.wait_for(tab, reason, &condition, WAIT).await;
+    if refresh {
+        assert_eq!(
+            cdp.eval(
+                tab,
+                "document.querySelector('#desktop-alpha-reauthenticate').hidden
+                 && !document.querySelector('#desktop-alpha-reconnect').hidden
+                 && document.querySelector('#desktop-alpha-reconnect').innerText==='Refresh Windows session'
+                 && !document.querySelector('#desktop-alpha-target').options.length"
+            )
+            .await,
+            true
+        );
+    }
 }
 
 async fn approve_and_render(
@@ -1401,14 +1420,10 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
         before,
         "Reconnect crossed into a replacement desktop"
     );
-    cleared(&mut cdp, &tab, "expired or changed").await;
+    check_cleared(&mut cdp, &tab, "expired or changed", true).await;
     assert_eq!(
-        cdp.eval(
-            &tab,
-            "document.querySelector('#desktop-alpha-reconnect').innerText"
-        )
-        .await,
-        "Refresh Windows session"
+        cdp.eval(&tab, "document.activeElement.id").await,
+        "desktop-alpha-reconnect"
     );
     press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
     cdp.wait_for(&tab, "fresh device page without a carried request",
@@ -1461,6 +1476,37 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
             .await,
         Value::Null
     );
+    // A live Windows session change must retire input and the selection even
+    // when no new status has arrived. Refresh itself must not start a grant.
+    press(&mut cdp, &tab, "#desktop-alpha-control").await;
+    let changed = next_grant(&mut endpoint).await;
+    approve_and_render(
+        &mut endpoint,
+        changed,
+        &mut cdp,
+        &tab,
+        true,
+        ConsentMode::AskFirst,
+    )
+    .await;
+    press(&mut cdp, &tab, "#desktop-alpha-frame").await;
+    let count = attempts().await.unwrap();
+    let before = cdp.eval(&tab, sockets).await;
+    endpoint
+        .send(AgentMsg::DesktopReceipt {
+            binding: changed.binding,
+            report: EndpointReport::Ended(EndReason::DesktopChanged),
+        })
+        .await;
+    check_cleared(&mut cdp, &tab, "Windows session changed", true).await;
+    assert_eq!(
+        cdp.eval(&tab, "document.activeElement.id").await,
+        "desktop-alpha-reconnect"
+    );
+    press(&mut cdp, &tab, "#desktop-alpha-reconnect").await;
+    device_ready(&mut cdp, &tab, &device_path).await;
+    assert_eq!(cdp.eval(&tab, sockets).await, before);
+    assert_eq!(attempts().await.unwrap(), count);
     for (event, reason, outcome) in [
         (DesktopEvent::Declined, "denied", "consent_declined"),
         (
@@ -1537,7 +1583,7 @@ async fn enrolled_desktop_header_decodes_video_relays_control_and_reconnects() {
                     report: EndpointReport::Ended(EndReason::Revoked),
                 })
                 .await;
-            cleared(&mut cdp, &viewer, "could no longer confirm").await;
+            check_cleared(&mut cdp, &viewer, "could no longer confirm", true).await;
             // The Stop reader may have consumed the policy push. Exercise
             // heartbeat recovery on revocation, immediate delivery on enable.
             endpoint

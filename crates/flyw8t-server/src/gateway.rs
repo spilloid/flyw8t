@@ -898,7 +898,12 @@ async fn on_message(
             {
                 let signer_matches =
                     crate::desktop_admission::check_signer(state, device_id, conn_id).is_ok();
-                tracing::info!(%device_id, %conn_id, ?console, targets, opted_in, signer_matches, "desktop status accepted");
+                let sign_in_advertised = state.registry.has_capability(
+                    device_id,
+                    conn_id,
+                    flyw8t_protocol::desktop::CAP_SIGN_IN,
+                );
+                tracing::info!(%device_id, %conn_id, ?console, targets, opted_in, signer_matches, sign_in_advertised, "desktop status accepted");
             }
         }
         AgentMsg::DesktopEvent { binding, event } => {

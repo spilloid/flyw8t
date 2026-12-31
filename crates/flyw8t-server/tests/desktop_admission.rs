@@ -1337,7 +1337,8 @@ async fn sign_in_requires_a_negotiated_signed_unattended_target() {
     );
     let page = admin.get(&server, &format!("/devices/{device}")).await;
     assert!(page.body.contains(r#"data-sign-in="true""#));
-    assert!(page.body.contains("Connect to Windows sign-in"));
+    assert!(page.body.contains("The relay can read keystrokes"));
+    assert!(page.body.contains("Do not enter a Windows password or PIN"));
     assert_eq!(
         unattended_control(&server, &admin, &path, target)
             .await

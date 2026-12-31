@@ -1992,7 +1992,7 @@ fn render_device_page(
     } else if let Some(reason) = desktop_unavailable {
         reason.to_owned()
     } else if sign_in {
-        "Windows is signed out. Connect to Windows sign-in, then request the desktop again after signing in.".to_owned()
+        "Windows is signed out. The relay can read keystrokes. Do not enter a Windows password or PIN. A session change requires a new request.".to_owned()
     } else if !ctx.can_control {
         "View only is available. Control permission is required to request control.".to_owned()
     } else if !alpha_control {

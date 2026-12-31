@@ -99,19 +99,19 @@
   // admission, socket, decoder, timeouts and input for that selection.
   const viewer = { selection: undefined, attempt: undefined };
   const endMessages = new Map([
-    ["access_revoked", "Flywat could no longer confirm access to this desktop. Check the device policy before reconnecting."],
+    ["access_revoked", "Flywat could no longer confirm access to this desktop. Refresh Windows session to check the current policy and availability."],
     ["verification_unavailable", "Flywat could not complete the access check. Reconnect to try again."],
     ["media_stalled", "The desktop stopped sending frames. Reconnect to continue."],
     ["transport_lost", "The desktop lost its connection to the Windows agent. Reconnect when the agent is online."],
     ["worker_exited", "The Windows desktop helper exited. Check that Windows is unlocked and reconnect."],
     ["endpoint_stopped", "The Windows agent ended this desktop session. Reconnect to request a new session."],
-    ["reauthenticate", "Desktop authorization expired. Reauthenticate to request access again."],
+    ["reauthenticate", "Desktop authorization expired. Choose Reauthenticate to request the same desktop again. Confirm your passkey if prompted."],
     ["denied", "The person at the workstation denied this request."],
     ["timeout", "The workstation did not approve this request before the prompt timed out."],
     ["start_unconfirmed", "Flyw8t could not confirm whether the desktop started. Check Device Activity before reconnecting."],
     ["unavailable", "The Windows session or approval prompt is unavailable."],
     ["local_stop", "Windows stopped the session at the workstation."],
-    ["session_changed", "The Windows session changed. Refresh and choose the current desktop."],
+    ["session_changed", "The Windows session changed. Choose Refresh Windows session, then request access to the current desktop. Refreshing alone won’t connect."],
   ]);
 
   function takePendingRequest() {
@@ -136,16 +136,23 @@
   function setControls() {
     const active = Boolean(viewer.attempt);
     const selection = viewer.selection;
-    view.disabled = active || !available;
-    control.disabled = active || !available || !canControl;
-    close.hidden = !active;
     const refreshSession = selection?.retry === "refresh";
+    view.disabled = active || !available || refreshSession;
+    control.disabled = view.disabled || !canControl;
+    close.hidden = !active;
     reauthenticate.hidden = active || !selection?.target || selection.retry !== "reauthenticate";
     reconnect.hidden = active || (!refreshSession && (!selection?.target || selection.retry === "reauthenticate"));
     if (!reconnect.hidden) {
       reconnect.textContent = refreshSession ? "Refresh Windows session"
         : selection.requestedControl ? "Reconnect with control" : "Reconnect view-only";
     }
+  }
+
+  // Discard the old target and control intent together. Only a new device
+  // document can restore the launch actions after a session or policy change.
+  function requireRefresh() {
+    viewer.selection = { retry: "refresh" };
+    targetSelect.replaceChildren();
   }
 
   function clearCanvas() {
@@ -346,7 +353,7 @@
       if (data.length > 1024) throw new Error("Invalid desktop response");
       const message = JSON.parse(data);
       if (message.type === "ended") {
-        if (message.reason === "session_changed") viewer.selection.retry = "refresh";
+        if (message.reason === "session_changed" || message.reason === "access_revoked") requireRefresh();
         if (message.reason === "reauthenticate") viewer.selection.retry = "reauthenticate";
         const text = endMessages.get(message.reason);
         finish(active, "closed", text ?? "The desktop session ended.");
@@ -428,7 +435,7 @@
     }
     // A changed desktop, connection or policy needs a fresh page. A reload
     // must not carry over control intent, a passkey return or a target.
-    if (response.status === 409) viewer.selection.retry = "refresh";
+    if (response.status === 409) requireRefresh();
     finish(active, "error", typeof result.error === "string" ? result.error : "The desktop request could not be admitted.");
   }
 
@@ -508,7 +515,7 @@
   }
 
   function connect(requestedControl, { target, resume } = {}) {
-    if (viewer.attempt || !available || (requestedControl && !canControl)) return;
+    if (viewer.attempt || viewer.selection?.retry === "refresh" || !available || (requestedControl && !canControl)) return;
     viewer.selection = { requestedControl, target, retry: "reconnect" };
     beginAttempt(resume);
   }
