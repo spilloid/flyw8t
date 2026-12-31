@@ -5557,7 +5557,10 @@ mod tests {
         };
         let context = ctx();
         let console = render_console(&context);
-        assert!(console.contains("flyw8t 9.9.9"));
+        let (_, footer) = console.split_once("<footer ").unwrap();
+        let (footer, _) = footer.split_once("</footer>").unwrap();
+        assert!(footer.contains("Flyw8t Server 9.9.9"));
+        assert!(footer.contains("Privacy notice"));
         assert!(!console.contains("pre-release"));
         assert!(!console.contains("alpha-marker"));
         assert!(!login_page(None, false, "", false, false).contains("alpha-marker"));
