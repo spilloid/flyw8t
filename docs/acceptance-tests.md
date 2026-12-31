@@ -6,6 +6,8 @@ Run `node scripts/check-product-site.mjs` for the sample fleet, filters, keyboar
 controls and gallery. Verify the default Windows build separately from the
 opt-in [lab procedure](../scripts/desktop-qa/README.md#signed-out-windows-vm).
 
+Run the [enrolled browser test](../scripts/desktop-qa/README.md#routine-linux-run) with a simulated endpoint. After an admission conflict, a Windows session change or revocation, expect a blank canvas, disabled launch controls and **Refresh Windows session**. Refresh must create neither a socket nor a database attempt. Check that an ordinary local Stop still permits a new request for the same target.
+
 For [desktop consent evidence](desktop-acceptance.md), verify each browser outcome against its own database receipt. Inject mismatched bindings, ambiguous old-agent events and attempted decisions on unattended or started sessions. A prompt expiry, participant denial, endpoint-confirmed end and lost observation must remain distinct. The MCP check rejects native IDs at both attended support calls.
 
 The reference [MCP read workflow](mcp.md#inspect-a-device-and-recent-work) exercises `device_list`, `device_detail`, `device_jobs` and `job_detail` through the executable. Compare with the database and enrolled fixture before and after disconnect. Verify a second job type, an unacknowledged dispatch, access refusal and zero extra jobs from reads.

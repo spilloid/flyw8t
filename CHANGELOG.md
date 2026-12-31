@@ -4,6 +4,7 @@ All notable changes to flyw8t. Dates are UTC.
 
 ## Unreleased
 
+- Clear stale desktop selections after a session change or revoked access. Refreshing checks availability without reconnecting. Warn against entering credentials in the experimental sign-in viewer.
 - Bring the Lookout to sign-in, the console, installation icons and the production Android artwork. Keep Flywat’s separate Android identity. Respect reduced motion.
 - Explore a synthetic fleet and job history on the product site without an account.
 - Report desktop policy and attempt outcomes through scoped MCP reads. Improve stale-session rejection, video pacing and Stop handling.
