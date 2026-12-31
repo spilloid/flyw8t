@@ -814,6 +814,7 @@
   "ui:pages::render_device_page::a[href=/devices/{}/join]": ["crates/flyw8t-web/src/pages.rs", "support.device-join"],
   "ui:pages::render_device_page::a[href=/devices/{}/schedules]": ["crates/flyw8t-web/src/pages.rs", "schedules.list"],
   "ui:pages::render_device_page::a[href=/devices/{}/scripts]": ["crates/flyw8t-web/src/pages.rs", "runs.options"],
+  "ui:pages::render_device_page::a[href=/devices/{}]": ["crates/flyw8t-web/src/pages.rs", "devices.detail"],
   "ui:pages::render_device_page::a[href=/jobs/{}]": ["crates/flyw8t-web/src/pages.rs", "jobs.detail", "jobs.events", "jobs.inventory-status", "jobs.output"],
   "ui:pages::render_device_page::button[data-console-action=terminal]": ["crates/flyw8t-web/src/pages.rs", "terminal.check"],
   "ui:pages::render_device_page::button[data-device-copy=*]": ["crates/flyw8t-web/src/pages.rs", "devices.detail"],

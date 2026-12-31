@@ -103,6 +103,15 @@ async fn palette_searches_latest_addresses_and_rechecks_favorite_scope() {
     let favorites = tech.get(&server, &favorite).await.json();
     assert_eq!(favorites.as_array().unwrap().len(), 1);
     assert_eq!(favorites[0]["id"], devices[0].to_string());
+    let presence = format!("/console/devices?ids={}&org={visible}", devices[0]);
+    let response = tech.get(&server, &presence).await;
+    assert_eq!(response.headers["cache-control"], "no-store");
+    assert_eq!(response.json()[0]["connection"]["state"], "never_connected");
+    let wrong_org = format!("/console/devices?ids={}&org={hidden}", devices[0]);
+    assert_eq!(
+        tech.get(&server, &wrong_org).await.json(),
+        serde_json::json!([])
+    );
     let oversized = vec![devices[0].to_string(); 51].join(",");
     assert_eq!(
         tech.get(&server, &format!("/console/devices?ids={oversized}"))
@@ -121,6 +130,10 @@ async fn palette_searches_latest_addresses_and_rechecks_favorite_scope() {
     .unwrap();
     assert_eq!(
         tech.get(&server, &favorite).await.json(),
+        serde_json::json!([])
+    );
+    assert_eq!(
+        tech.get(&server, &presence).await.json(),
         serde_json::json!([])
     );
 }

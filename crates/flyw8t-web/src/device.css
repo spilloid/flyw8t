@@ -71,6 +71,9 @@
   border: 1px solid #245044;
 }
 
+.device-refresh { font-size: .8125rem; }
+.device-refresh[hidden] { display: none; }
+
 .device-console .device-location {
   margin: 8px 0 18px;
   color: #c3c5d1;

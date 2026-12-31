@@ -146,7 +146,7 @@ async fn console_renders_cleanly_everywhere() {
     let docs_img = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/img");
 
     // Real state to look at.
-    // With the operator's other products configured, so the frame shows its Products group.
+    // Configure the external links in console preferences.
     let mut config = test_config(&fresh_database().await);
     config.family_links = vec![
         flyw8t_server::config::FamilyLink {
@@ -587,6 +587,14 @@ async fn console_renders_cleanly_everywhere() {
             const tabs = document.querySelector(".device-tabs");
             const header = document.querySelector(".device-action-group");
             if (!tabs || !header || !document.body.hasAttribute("data-console-ready")) return false;
+            const footer = document.querySelector(".console-footer");
+            if (!footer?.textContent.includes("Flyw8t Server ") ||
+                document.querySelector(".console-routes").textContent.includes("Products")) return false;
+            const summary = footer.querySelector("summary");
+            summary.click();
+            if (!footer.querySelector("details").open || !footer.innerText.includes("session cookie") ||
+                document.documentElement.scrollWidth > innerWidth) return false;
+            summary.click();
             if (document.documentElement.scrollWidth > innerWidth ||
                 [...tabs.children].some(tab => tab.scrollWidth > tab.clientWidth + 1) ||
                 getComputedStyle(document.querySelector(".device-scenery > div"), "::after").animationName !== "none")

@@ -575,6 +575,29 @@ struct ScopedReadFixture {
     unknown_job: Uuid,
 }
 
+// Re-reading device_detail must observe the authenticated connection at the
+// time of the call, independently of the age of the inventory snapshot.
+async fn refreshed_connection(server: &TestServer, client: &mut Mcp, id: Uuid) {
+    use time::format_description::well_known::Rfc3339;
+    let read = success(client, "device_detail", json!({"device_id":id})).await;
+    let connection = &read["device"]["connection"];
+    if let Some(since) = server.state.registry.connected_since(id) {
+        assert_eq!(connection["state"], "connected");
+        assert_eq!(connection["since"], since.format(&Rfc3339).unwrap());
+        assert!(connection["last_seen"].is_null());
+    } else {
+        let last: time::OffsetDateTime =
+            sqlx::query_scalar("SELECT last_seen_at FROM devices WHERE id = $1")
+                .bind(id)
+                .fetch_one(&server.state.db)
+                .await
+                .unwrap();
+        assert_eq!(connection["state"], "disconnected");
+        assert_eq!(connection["last_seen"], last.format(&Rfc3339).unwrap());
+        assert!(connection["since"].is_null());
+    }
+}
+
 async fn device_and_job_read_workflow(
     server: &TestServer,
     scoped: &mut Mcp,
@@ -586,6 +609,7 @@ async fn device_and_job_read_workflow(
     let home = json!({"device_id":fixture.home});
     let foreign = json!({"device_id":fixture.foreign});
     let scoped_count = job_count(server).await;
+    refreshed_connection(server, scoped, fixture.home).await;
     let live = success(scoped, "device_detail", home.clone()).await;
     assert_eq!(live["device"]["display_name"], "First MCP device");
     assert_eq!(live["device"]["connection"]["state"], "connected");
@@ -693,6 +717,7 @@ async fn device_and_job_read_workflow(
     let offline = success(scoped, "device_detail", home).await;
     assert_eq!(offline["device"]["connection"]["state"], "disconnected");
     assert_eq!(offline["device"]["latest_inventory"], *inventory);
+    refreshed_connection(server, scoped, fixture.home).await;
     assert_eq!(job_count(server).await, scoped_count);
 }
 

@@ -185,13 +185,15 @@ fn console_frame(
         let links = ctx
             .family
             .iter()
-            .map(|l| view! {
-                <a href=l.url.clone() rel="noopener noreferrer" class="side-item" title=l.label.clone() aria-label=l.label.clone()>
-                    {icon("Globe")}<span class="console-collapse">{l.label.clone()}</span>
-                </a>
+            .map(|l| {
+                view! {
+                    <a href=l.url.clone() rel="noopener noreferrer" aria-label=l.label.clone()>
+                        {icon("Globe")}<span>{l.label.clone()}</span>
+                    </a>
+                }
             })
             .collect_view();
-        view! { <div class="console-nav-group"><span class="console-nav-label">"Products"</span>{links}</div> }
+        view! { <section class="console-links"><h3>"External links"</h3>{links}</section> }
     });
     let nav = groups
         .into_iter()
@@ -211,7 +213,7 @@ fn console_frame(
             view! { <div class="console-nav-group"><span class="console-nav-label">{group}</span>{links}</div> }
         })
         .collect_view();
-    let version = format!("flyw8t {}", ctx.version);
+    let version = format!("Flyw8t Server {}", ctx.version);
     let flash = ctx.flash.clone().map(|f| {
         let class = if f.ok {
             "console-flash flash ok"
@@ -247,7 +249,7 @@ fn console_frame(
                         {ctx.is_alpha.then(alpha_marker)}
                     </a>
                     <nav class="console-routes" aria-label="Main">
-                        {nav}{family}
+                        {nav}
                         <div class="console-nav-group console-pins">
                             <span class="console-nav-label">"Favorites"</span>
                             <div data-console-favorites=""></div>
@@ -266,7 +268,6 @@ fn console_frame(
                                 <input type="hidden" name="csrf" value=csrf/>
                                 <button type="submit">{icon("LogOut")}"Sign out"</button>
                             </form>
-                            <p class="console-version">{version}</p>
                         </div>
                     </details>
                 </aside>
@@ -293,6 +294,15 @@ fn console_frame(
                         {flash}
                         {body}
                     </main>
+                    <footer class="console-footer">
+                        <details>
+                            <summary>"Privacy notice"</summary>
+                            <p>"This console uses a session cookie to keep you signed in. Your browser stores favorites and display preferences on this device."</p>
+                            <p>"The server stores device inventory, job results and activity records. People with the appropriate permissions can review them. During remote desktop sessions the server relays screen images and can read input."</p>
+                            <p>"Ask your administrator about access, retention and deletion for this installation."</p>
+                        </details>
+                        <span>{version}</span>
+                    </footer>
                 </div>
                 <dialog id="console-palette" class="console-dialog" aria-label="Find devices and actions">
                     <div class="palette-input">
@@ -312,6 +322,7 @@ fn console_frame(
                             <button class="ghost" value="close" aria-label="Close preferences">{icon("X")}</button></header>
                         <div class="console-dialog-body">
                             <label class="inline"><input type="checkbox" data-console-hide-artwork=""/>"Hide device artwork"</label>
+                                {family}
                         </div>
                     </form>
                 </dialog>
@@ -1882,6 +1893,10 @@ fn render_device_page(
 ) -> String {
     let now = ctx.now;
     let connected = matches!(d.row.connection, Connection::Connected { .. });
+    let live_since = match &d.row.connection {
+        Connection::Connected { since } => fmt::iso(*since),
+        _ => String::new(),
+    };
     let conn_detail = match &d.row.connection {
         Connection::Connected { since } => format!(
             "Live authenticated connection since {} ({}).",
@@ -2101,7 +2116,10 @@ fn render_device_page(
                 <div class="scenery device-scenery" aria-hidden="true"><div></div></div>
                 <div class="device-heading">
                     <h1>{title.clone()}</h1>
-                    {connection_badge(&d.row.connection, now)}
+                    <span data-device-presence=live_since role="status" aria-atomic="true">
+                        {connection_badge(&d.row.connection, now)}
+                    </span>
+                    <a class="device-refresh" href=format!("/devices/{}", d.row.id) hidden=true>"Refresh actions"</a>
                     <button type="button" class="device-button device-favorite" aria-label="Add to favorites" aria-pressed="false"
                         data-favorite-device=d.row.id.to_string() data-favorite-org=d.row.organization.id.to_string()>
                         {icon("Star")}
@@ -2185,7 +2203,7 @@ fn render_device_page(
                             <dl class="facts">
                                 <dt>"Hostname"</dt><dd>{d.row.hostname.clone()}</dd>
                                 <dt>"Organization"</dt><dd>{org_line}</dd>
-                                <dt>"Agent connection"</dt><dd>{conn_detail}</dd>
+                                <dt>"Agent connection"</dt><dd data-device-connection="">{conn_detail}</dd>
                                 <dt>"Agent version"</dt><dd>{d.row.agent_version.clone().unwrap_or_else(|| "—".into())}</dd>
                                 <dt>"Enrolled"</dt><dd>{fmt::timestamp(d.enrolled_at)}</dd>
                                 <dt>"External remote access"</dt><dd>{d.remote_access.clone()}</dd>
@@ -5539,7 +5557,10 @@ mod tests {
         };
         let context = ctx();
         let console = render_console(&context);
-        assert!(console.contains("flyw8t 9.9.9"));
+        let (_, footer) = console.split_once("<footer ").unwrap();
+        let (footer, _) = footer.split_once("</footer>").unwrap();
+        assert!(footer.contains("Flyw8t Server 9.9.9"));
+        assert!(footer.contains("Privacy notice"));
         assert!(!console.contains("pre-release"));
         assert!(!console.contains("alpha-marker"));
         assert!(!login_page(None, false, "", false, false).contains("alpha-marker"));
@@ -5849,7 +5870,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_products_are_links_that_leave_the_console() {
+    fn configured_links_live_in_preferences_outside_navigation() {
         let mut c = ctx();
         assert!(!jobs_page(&c, vec![], first_page()).contains("Products"));
         c.family = vec![FamilyLink {
@@ -5857,7 +5878,10 @@ mod tests {
             url: "https://desk.example.com/?a=1&b=2".into(),
         }];
         let html = jobs_page(&c, vec![], first_page());
-        assert!(html.contains("Products"));
+        assert!(!html.contains("Products"));
+        assert!(html.contains("Privacy notice"));
+        assert!(html.contains(&format!("Flyw8t Server {}", c.version)));
+        assert!(html.contains("External links"));
         assert!(html.contains("Desk &lt;b&gt;"));
         assert!(html
             .contains(r#"href="https://desk.example.com/?a=1&amp;b=2" rel="noopener noreferrer""#));
