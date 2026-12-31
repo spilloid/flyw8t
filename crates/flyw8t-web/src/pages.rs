@@ -185,10 +185,12 @@ fn console_frame(
         let links = ctx
             .family
             .iter()
-            .map(|l| view! {
-                <a href=l.url.clone() rel="noopener noreferrer" aria-label=l.label.clone()>
-                    {icon("Globe")}<span>{l.label.clone()}</span>
-                </a>
+            .map(|l| {
+                view! {
+                    <a href=l.url.clone() rel="noopener noreferrer" aria-label=l.label.clone()>
+                        {icon("Globe")}<span>{l.label.clone()}</span>
+                    </a>
+                }
             })
             .collect_view();
         view! { <section class="console-links"><h3>"External links"</h3>{links}</section> }
