@@ -12,6 +12,9 @@ const manifest = await readFile(new URL('../Cargo.toml', site), 'utf8');
 const version = /\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
 assert.ok(version, 'Missing workspace version');
 const html = await readFile(new URL('index.html', site), 'utf8');
+const publicPage = 'https://spilloid.github.io/flyw8t/';
+assert.ok(html.includes(`<link rel="canonical" href="${publicPage}">`), 'Check the public canonical');
+assert.ok(html.includes(`<meta property="og:image" content="${publicPage}screenshots/devices.png">`), 'Check the preview screenshot');
 assert.ok(html.includes('Console tour · v' + version + '<'), 'Refresh the console tour for v' + version);
 assert.ok(html.includes('/releases/tag/v' + version + '"><span>v' + version + '</span>'), 'Update the release link');
 const browsers = process.platform === 'win32'
